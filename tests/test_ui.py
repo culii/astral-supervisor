@@ -288,7 +288,7 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(self.window.current_page, self.window.history_page)
         self.assertEqual(self.window.tasks.selection(), (task_id,))
-        self.assertEqual(self.window.attempt_picker.current(), 1)
+        self.assertEqual(self.window.attempts.selection(), ("2",))
 
     def test_usage_routes_totals_and_attempt_navigation(self):
         with closing(connect(self.app, create=True)) as connection, connection:
@@ -343,11 +343,11 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.current_page, self.window.history_page)
         self.assertEqual(self.window.page_title.get(), "Task History")
         self.assertEqual(self.window.tasks.selection(), ("retried",))
-        self.assertEqual(self.window.attempt_picker.current(), 0)
+        self.assertEqual(self.window.attempts.selection(), ("1",))
         self.assertIn("First answer", self.window.answer.get("1.0", "end"))
         self.window.nav_buttons[self.window.command].invoke()
         self.window.nav_buttons[self.window.history_page].invoke()
-        self.assertEqual(self.window.attempt_picker.current(), 0)
+        self.assertEqual(self.window.attempts.selection(), ("1",))
 
     def test_empty_usage_and_reported_zero_after_refresh(self):
         self.open_window(self.fail)
@@ -527,19 +527,73 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
         self.root = None
         self.open_window(self.fail)
         self.assertEqual(self.window.tasks.get_children(), (task_id,))
-        self.assertEqual(tuple(self.window.attempt_picker["values"]), ("Attempt 1 · tool_failure", "Attempt 2 · success"))
+        self.assertEqual(self.window.attempts.get_children(), ("1", "2"))
+        self.assertEqual(self.window.attempts.set("1", "outcome"), "tool_failure")
+        self.assertEqual(self.window.attempts.set("2", "outcome"), "success")
+        self.assertIn("success · Attempt 2", self.window.latest_result.get())
         second = get_task(self.app, task_id).attempts[1]
         updated = second["finished_at"][:19].replace("T", " ")
         self.assertEqual(self.window.tasks.item(task_id, "values")[1:4], (self.repo.name, "success", updated))
         self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
         self.assertIn("Edited the README on retry.", self.window.answer.get("1.0", "end"))
         self.assertIn("Reusing the requested model from attempt 1.", self.window.summary.get("1.0", "end"))
-        self.window.attempt_picker.current(0)
+        self.window.attempts.selection_set("1")
         self.window.show_attempt()
         summary = self.window.summary.get("1.0", "end")
         self.assertIn("Codex reported a sandbox startup failure.", summary)
         self.assertIn("Verification: missing_change", summary)
         self.assertNotIn("private process detail", summary)
+        self.assertIn("success · Attempt 2", self.window.latest_result.get())
+
+    def test_task_history_reopens_deployment_and_older_evidence(self):
+        world = self.app / ".astral" / "worlds" / "example" / "park"
+        link = "https://www.spawn.co/@example/park@dev"
+        with closing(connect(self.app, create=True)) as connection, connection:
+            connection.executemany("INSERT INTO tasks (task_id, workspace, prompt) VALUES (?, ?, ?)", [
+                ("parkour", str(world), "Stagger platform gaps"),
+                ("older", str(self.repo), "An earlier objective"),
+            ])
+            connection.executemany("""
+                INSERT INTO attempts (task_id, number, started_at, finished_at, outcome, objective_stage,
+                                      verification, diagnostic, diff)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                ("parkour", 1, "2026-01-02T10:02:00+00:00", "2026-01-02T10:04:00+00:00", "needs_review",
+                 "Trail spacing", "local layout checks passed; playtest pending",
+                 "Playtest the route at normal speed before publishing.", "+Adjusted gaps"),
+                ("parkour", 2, "2026-01-02T10:05:00+00:00", "2026-01-02T10:06:00+00:00", "needs_review",
+                 "Spawn dev", "local layout checks passed; playtest pending",
+                 f"Spawn dev updated to 74a8a6783dc6. {link}", "+Adjusted gaps"),
+                ("older", 1, "2025-12-01T10:00:00+00:00", None, "success",
+                 None, None, None, None),
+            ])
+        self.open_window(self.fail)
+        self.window.nav_buttons[self.window.history_page].invoke()
+        self.assertEqual(self.window.tasks.selection(), ("parkour",))
+        self.assertEqual(self.window.attempts.get_children(), ("1", "2"))
+        self.assertEqual(self.window.attempts.set("1", "started"), "2026-01-02 10:02:00")
+        self.assertEqual(self.window.attempts.selection(), ("2",))
+        result = self.window.latest_result.get()
+        self.assertIn("needs_review", result)
+        self.assertIn("Local verification: local layout checks passed", result)
+        self.assertIn("Spawn dev: Confirmed at 74a8a6783dc6", result)
+        self.assertIn("Player Mode: Playtest pending", result)
+        with patch("astral.ui.webbrowser.open") as browser:
+            self.window.dev_button.invoke()
+            browser.assert_called_once_with(link)
+        self.window.attempts.selection_set("1")
+        self.root.update()
+        self.assertIn("Playtest the route at normal speed", self.window.summary.get("1.0", "end"))
+        self.assertIn("Finished (UTC): 2026-01-02T10:04:00+00:00", self.window.summary.get("1.0", "end"))
+        self.assertIn("Confirmed at 74a8a6783dc6", self.window.latest_result.get())
+        self.window.tasks.selection_set("older")
+        self.root.update()
+        self.assertIn("success · Attempt 1", self.window.latest_result.get())
+        self.assertIsNone(self.window.dev_url)
+        older = self.window.summary.get("1.0", "end")
+        self.assertIn("Verification: unavailable", older)
+        self.assertIn("Finished (UTC): unavailable", older)
+        self.assertIn("Model selection reason: unknown", older)
 
     def test_retry_override_and_active_attempt_reason(self):
         calls = []

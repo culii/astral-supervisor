@@ -2,20 +2,24 @@
 
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import re
 import sqlite3
+from textwrap import shorten
 from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, simpledialog, ttk
+import webbrowser
 
 from .codex_catalog import available_models, cached_models
 from .models import retry_model
-from .storage import attempt_verification, list_tasks, requested_model_label
-from .tasks import EDIT_RUNNER, Runner, get_task, retry, retry_block_reason
+from .storage import list_tasks, requested_model_label
+from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task, retry, retry_block_reason
 from .usage import UsageTab
 from .objectives import can_resume_spawn, objective
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
+from .spawn_layout import is_spawn_workspace
 
 
 BACKGROUND = "#0e1424"
@@ -26,6 +30,10 @@ TEXT = "#edf2fa"
 MUTED = "#a9b9cf"
 ACCENT = "#b9a9ff"
 BORDER = "#36455d"
+DEV_CONFIRMATION = re.compile(
+    r"(?:^|\. |\n)Spawn dev updated to ([0-9a-f]{7,40})\."
+    r"(?: (https://www\.spawn\.co/@[a-z0-9_-]+/[a-z0-9_-]+@dev))?\s*$", re.I,
+)
 
 
 def set_text(widget: tk.Text, value: str) -> None:
@@ -283,15 +291,22 @@ class AstralWindow:
             self.refresh_history(keep_selection=True)
 
     def build_history(self, parent):
-        panel = ttk.Frame(parent, padding=14)
-        panel.grid(row=0, column=0, sticky="nsew")
+        parent.columnconfigure(0, weight=2, uniform="history")
+        parent.columnconfigure(1, weight=3, uniform="history")
+        listing = ttk.Frame(parent, padding=12)
+        listing.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        listing.columnconfigure(0, weight=1)
+        listing.rowconfigure(1, weight=1)
+        ttk.Label(listing, text="Saved tasks", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(listing, text="Refresh", command=self.refresh_history).grid(row=0, column=1, sticky="e")
+        panel = ttk.Frame(parent, padding=12)
+        panel.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(5, weight=1)
-        ttk.Label(panel, text="Task history", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(panel, text="Refresh", command=self.refresh_history).grid(row=0, column=1, sticky="e")
-        table = ttk.Frame(panel)
-        table.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 10))
+        table = ttk.Frame(listing)
+        table.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
         table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
         self.tasks = ttk.Treeview(
             table, columns=("request", "project", "status", "updated", "model"),
             show="headings", height=6, selectmode="browse",
@@ -301,12 +316,13 @@ class AstralWindow:
         self.tasks.heading("status", text="Status")
         self.tasks.heading("updated", text="Updated (UTC)")
         self.tasks.heading("model", text="Model (requested)")
-        self.tasks.column("request", width=166, minwidth=160)
-        self.tasks.column("project", width=110, minwidth=100)
-        self.tasks.column("status", width=92, minwidth=70)
+        self.tasks.column("request", width=128, minwidth=125)
+        self.tasks.column("project", width=105, minwidth=85)
+        self.tasks.column("status", width=97, minwidth=83)
+        self.tasks["displaycolumns"] = ("request", "status", "project", "updated", "model")
         self.tasks.column("updated", width=147, minwidth=126, stretch=False)
         self.tasks.column("model", width=110, minwidth=98)
-        self.tasks.grid(row=0, column=0, sticky="ew")
+        self.tasks.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tasks.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tasks.xview)
@@ -314,10 +330,34 @@ class AstralWindow:
         self.tasks.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
         self.tasks.bind("<<TreeviewSelect>>", self.task_selected)
 
-        ttk.Label(panel, text="Saved result", style="Heading.TLabel").grid(row=2, column=0, sticky="w")
-        self.attempt_picker = ttk.Combobox(panel, state="readonly", takefocus=True)
-        self.attempt_picker.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 8))
-        self.attempt_picker.bind("<<ComboboxSelected>>", self.show_attempt)
+        ttk.Label(panel, text="Latest result", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        result = ttk.Frame(panel)
+        result.grid(row=1, column=0, sticky="ew", pady=(5, 8))
+        self.latest_result = tk.StringVar(self.root, "Select a saved task.")
+        latest_label = ttk.Label(result, textvariable=self.latest_result, justify="left")
+        latest_label.pack(anchor="w")
+        result.bind("<Configure>", lambda event: latest_label.configure(wraplength=max(1, event.width - 2)))
+        self.dev_url = None
+        self.dev_button = ttk.Button(result, text="Open Spawn dev", command=self.open_dev)
+
+        ttk.Label(panel, text="Attempt timeline · UTC", style="Heading.TLabel").grid(row=2, column=0, sticky="w")
+        timeline = ttk.Frame(panel)
+        timeline.grid(row=3, column=0, sticky="ew", pady=(5, 8))
+        timeline.columnconfigure(0, weight=1)
+        self.attempts = ttk.Treeview(timeline, columns=("attempt", "outcome", "started"),
+                                     show="headings", height=3, selectmode="browse")
+        for key, label, width, stretch in (
+            ("attempt", "Attempt / stage", 112, True),
+            ("outcome", "Outcome", 104, True),
+            ("started", "Started", 133, False),
+        ):
+            self.attempts.heading(key, text=label)
+            self.attempts.column(key, width=width, minwidth=64, stretch=stretch)
+        self.attempts.grid(row=0, column=0, sticky="ew")
+        attempt_scroll = ttk.Scrollbar(timeline, orient="vertical", command=self.attempts.yview)
+        attempt_scroll.grid(row=0, column=1, sticky="ns")
+        self.attempts.configure(yscrollcommand=attempt_scroll.set)
+        self.attempts.bind("<<TreeviewSelect>>", self.show_attempt)
         self.retry_bar = ttk.Frame(panel)
         self.retry_bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.retry_bar.columnconfigure(1, weight=1)
@@ -333,10 +373,10 @@ class AstralWindow:
         self.retry_bar.grid_remove()
         tabs = self.result_tabs = ttk.Notebook(panel)
         tabs.grid(row=5, column=0, columnspan=2, sticky="nsew")
-        summary_frame, self.summary = text_area(tabs, height=8)
-        answer_frame, self.answer = text_area(tabs, height=8)
-        diff_frame, self.diff = text_area(tabs, height=8, wrap="none")
-        tabs.add(summary_frame, text="Summary")
+        summary_frame, self.summary = text_area(tabs, height=4)
+        answer_frame, self.answer = text_area(tabs, height=4)
+        diff_frame, self.diff = text_area(tabs, height=4, wrap="none")
+        tabs.add(summary_frame, text="Attempt details")
         tabs.add(answer_frame, text="Final answer")
         tabs.add(diff_frame, text="Git diff")
 
@@ -641,8 +681,8 @@ class AstralWindow:
             )
         if not rows:
             self.history = None
-            self.attempt_picker.configure(values=())
-            self.attempt_picker.set("")
+            self.attempts.delete(*self.attempts.get_children())
+            self.show_latest_result()
             self.update_retry_controls()
             set_text(self.summary, "No saved tasks yet.")
             set_text(self.answer, "")
@@ -663,13 +703,13 @@ class AstralWindow:
     def open_saved_attempt(self, task_id: str, number: int):
         self.show_page(self.history_page)
         self.refresh_history(task_id)
-        if self.history is not None and self.history.task["task_id"] == task_id:
-            for index, attempt in enumerate(self.history.attempts):
-                if attempt["number"] == number:
-                    self.attempt_picker.current(index)
-                    self.result_tabs.select(0)
-                    self.show_attempt()
-                    return
+        if (self.history is not None and self.history.task["task_id"] == task_id
+                and self.attempts.exists(str(number))):
+            self.attempts.selection_set(str(number))
+            self.attempts.see(str(number))
+            self.result_tabs.select(0)
+            self.show_attempt()
+            return
         self.status.set("The selected attempt is no longer available.")
 
     def task_selected(self, _event):
@@ -679,10 +719,10 @@ class AstralWindow:
 
     def load_task(self, task_id: str):
         previous_id = self.history.task["task_id"] if self.history is not None else None
-        index = self.attempt_picker.current()
-        previous_number = None
-        if previous_id == task_id and 0 <= index < len(self.history.attempts) - 1:
-            previous_number = self.history.attempts[index]["number"]
+        selected = self.attempts.selection()
+        previous_number = selected[0] if selected and previous_id == task_id else None
+        if previous_number and previous_number == str(self.history.attempts[-1]["number"]):
+            previous_number = None
         try:
             self.history = get_task(self.app_root, task_id)
         except (OSError, sqlite3.Error) as error:
@@ -694,15 +734,77 @@ class AstralWindow:
         if previous_id != task_id:
             self.retry_override.set("")
             self.result_tabs.select(0)
-        self.attempt_picker.configure(values=[
-            f"Attempt {attempt['number']} · {attempt['outcome']}" for attempt in self.history.attempts
-        ])
-        self.attempt_picker.current(next(
-            (index for index, attempt in enumerate(self.history.attempts) if attempt["number"] == previous_number),
-            len(self.history.attempts) - 1,
-        ))
+        self.attempts.delete(*self.attempts.get_children())
+        for attempt in self.history.attempts:
+            number = attempt["number"]
+            stage = attempt["objective_stage"]
+            started = attempt["started_at"][:19].replace("T", " ")
+            self.attempts.insert("", "end", iid=str(number), values=(
+                f"{number} · {stage}" if stage else f"Attempt {number}", attempt["outcome"], started,
+            ))
+        number = previous_number if previous_number and self.attempts.exists(previous_number) else str(
+            self.history.attempts[-1]["number"]
+        )
+        self.attempts.selection_set(number)
+        self.attempts.see(number)
+        self.show_latest_result()
         self.show_attempt()
         self.update_retry_controls()
+
+    def show_latest_result(self):
+        self.dev_url = None
+        self.dev_button.pack_forget()
+        if self.history is None:
+            self.latest_result.set("Select a saved task.")
+            return
+        task = self.history.task
+        attempts = self.history.attempts
+        latest = attempts[-1]
+        title = shorten(task["prompt"], width=145, placeholder="…") or "(empty request)"
+        lines = [title, f"{latest['outcome']} · Attempt {latest['number']}"]
+        deployment = None
+        for attempt in reversed(attempts):
+            if (attempt["finished_at"] and attempt["diff"]
+                    and attempt["outcome"] in ("success", "needs_review")):
+                match = DEV_CONFIRMATION.search(attempt["diagnostic"] or "")
+                if match:
+                    deployment = (attempt["number"], *match.groups())
+                    break
+        spawn_edit = (
+            deployment or is_spawn_workspace(self.app_root, Path(task["workspace"]))
+            or any(attempt["objective_stage"] in ("Trail spacing", "Spawn dev") for attempt in attempts)
+        )
+        if spawn_edit:
+            checked = next((attempt for attempt in reversed(attempts)
+                            if attempt["verification"] and attempt["verification"] != "not run"), None)
+            if checked:
+                local, _, _ = checked["verification"].partition("; playtest pending")
+                lines.append(f"Local verification: {local} (attempt {checked['number']})")
+            if deployment:
+                number, commit, self.dev_url = deployment
+                lines.append(f"Spawn dev: Confirmed at {commit} (attempt {number})")
+            elif latest["outcome"] == "dev_push_failed":
+                lines.append("Spawn dev: Deployment failed or could not be confirmed")
+            else:
+                lines.append("Spawn dev: No confirmation recorded")
+            pending = next((
+                attempt for attempt in reversed(attempts)
+                if "playtest pending" in (attempt["verification"] or "").lower()
+                or "player mode" in (attempt["diagnostic"] or "").lower().partition("checks requiring review: ")[2]
+            ), None)
+            if pending:
+                lines.append(f"Player Mode: Playtest pending (attempt {pending['number']})")
+        elif latest["verification"]:
+            lines.append(f"Verification: {latest['verification']}")
+        if latest["diagnostic"] and not DEV_CONFIRMATION.search(latest["diagnostic"]):
+            lines.append(shorten(latest["diagnostic"], width=160, placeholder="…"))
+        self.latest_result.set("\n".join(lines))
+        if self.dev_url:
+            self.dev_button.pack(anchor="w", pady=(4, 0))
+
+    def open_dev(self):
+        if self.dev_url:
+            webbrowser.open(self.dev_url)
 
     def update_retry_controls(self):
         self.retry_button.configure(state="disabled")
@@ -737,30 +839,32 @@ class AstralWindow:
             self.retry_button.configure(state=state)
 
     def show_attempt(self, _event=None):
-        index = self.attempt_picker.current()
-        if self.history is None or index < 0:
+        selected = self.attempts.selection()
+        if self.history is None or not selected:
             return
         task = self.history.task
-        attempt = self.history.attempts[index]
+        attempt = next(attempt for attempt in self.history.attempts if str(attempt["number"]) == selected[0])
         is_edit = task["expect_file"] is not None
-        rule = "Read-only smoke test"
+        rule = "Read-only smoke test" if task["prompt"] == PROMPT else "Unavailable"
         if attempt["objective_stage"]:
             rule = f"Objective stage: {attempt['objective_stage']}"
-        if is_edit:
+        if is_edit and task["expect_line"] is not None:
             rule = f"Only {task['expect_file']} may change. It must contain {task['expect_line']!r}."
         exit_code = attempt["exit_code"]
         summary = (
             f"Task ID: {task['task_id']}\nProject: {task['workspace']}\n"
             f"Request: {task['prompt']}\nRule: {rule}\n\n"
-            f"Verification: {attempt_verification(attempt, is_edit)}\n"
+            f"Attempt {attempt['number']} · {attempt['outcome']}\n"
+            f"Verification: {attempt['verification'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}\n"
             f"Exit code: {exit_code if exit_code is not None else 'unavailable'}\n"
             f"Diagnostic: {attempt['diagnostic'] or 'unavailable'}\n\n"
+            f"Provider: {attempt['model_provider'] or 'unknown'}\n"
             f"Requested model: {requested_model_label(attempt)}\n"
             f"Model selection reason: {attempt['model_reason'] or 'unknown'}\n"
             f"Actual model: {attempt['actual_model'] or 'unknown'}\n"
             f"Token usage: {attempt['token_usage'] or 'unknown'}\n\n"
             f"Started (UTC): {attempt['started_at']}\n"
-            f"Finished (UTC): {attempt['finished_at'] or 'pending'}"
+            f"Finished (UTC): {attempt['finished_at'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}"
         )
         set_text(self.summary, summary)
         answer = attempt["final_answer"]
