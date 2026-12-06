@@ -13,11 +13,11 @@ try:
 except ImportError:
     tk = None
 
-from astral.edit import git
+from astral.edit import git, prepare_edit
 from astral.models import CLI_DEFAULT, MODEL_SETTINGS
 from astral.runner import ProcessResult
 from astral.storage import DATABASE, connect, list_tasks
-from astral.tasks import EDIT_RUNNER, get_task, smoke, start_attempt
+from astral.tasks import EDIT_RUNNER, get_task, run_edit, smoke, start_attempt
 
 
 @unittest.skipIf(tk is None, "Tkinter is unavailable")
@@ -67,11 +67,9 @@ class DesktopTests(unittest.TestCase):
                 self.fail(f"Timed out waiting for UI. Status was {self.window.status.get()!r}")
             time.sleep(0.01)
 
-    def fill_form(self):
+    def fill_objective(self):
         self.window.project.set(str(self.repo))
-        self.window.expected_file.set("README.md")
-        self.window.expected_line.set("Ready for review")
-        self.window.request.insert("1.0", "Append Ready for review to README.md.")
+        self.window.objective_input.insert("1.0", "Append Ready for review to README.md.")
         self.root.update()
 
     def open_usage(self):
@@ -124,6 +122,19 @@ class DesktopTests(unittest.TestCase):
             self.window.copy_brief.invoke()
         saved = get_task(self.app, self.window.tasks.selection()[0]).attempts[0]
         copy.assert_called_once_with(saved["final_answer"])
+
+    def test_agents_tab_saves_supervisor_provider_and_model(self):
+        from astral.providers import DEFAULT_ASTRA, load_supervisor
+
+        self.open_window(self.fail)
+        panel = self.open_usage()
+        self.assertIn(DEFAULT_ASTRA, panel.supervisor_status.get())
+        panel.supervisor_provider.set("Claude Code")
+        panel.supervisor_model.set("sonnet")
+        panel.save_supervisor()
+        saved = load_supervisor(self.app)
+        self.assertEqual((saved.provider, saved.model), ("claude", "sonnet"))
+        self.assertIn("Claude Code", panel.supervisor_status.get())
 
     def test_savi_attachment_and_lock_in_prompt_sequence(self):
         from astral.savi import save_lock_in_balance
@@ -224,7 +235,8 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
         usage.open_button.invoke()
         self.root.update()
-        self.assertEqual(self.window.navigation.select(), str(self.window.overview))
+        self.assertEqual(self.window.navigation.select(), str(self.window.history_page))
+        self.assertEqual(self.window.navigation.tab(self.window.history_page, "text"), "Task History")
         self.assertEqual(self.window.tasks.selection(), ("retried",))
         self.assertEqual(self.window.attempt_picker.current(), 0)
         self.assertIn("First answer", self.window.answer.get("1.0", "end"))
@@ -262,33 +274,28 @@ class DesktopTests(unittest.TestCase):
         release = Event()
         received = []
 
-        def edit(root, prompt, last_message, timeout, *, model=None):
+        def edit(root, prompt, last_message, timeout, *, sandbox, model=None):
             received.append((root, model))
             ready.set()
             if not release.wait(5):
                 return ProcessResult(1)
             self.target.write_text("# Example\nReady for review\n", encoding="utf-8")
-            last_message.write_text("Edited the README.", encoding="utf-8")
+            last_message.write_text('{"findings":"Edited the README.","affected_files":["README.md"],'
+                                    '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
             return ProcessResult(0, usage={"output_tokens": 5}, actual_model=model)
 
-        self.open_window(edit)
+        self.open_window(self.fail)
+        self.window.objective_runner = edit
         self.assertEqual(self.window.tasks.selection(), (old_id,))
         self.assertEqual(self.window.tasks.item(old_id, "values")[1:3], (self.app.name, "success"))
         self.assertIn("ASTRAL_OK", self.window.answer.get("1.0", "end"))
         self.assertIn("Token usage: unknown", self.window.summary.get("1.0", "end"))
-        self.fill_form()
-        preview = self.window.preview.get("1.0", "end")
-        self.assertIn(str(self.repo), preview)
-        self.assertIn("Append Ready for review to README.md.", preview)
-        self.assertIn("exact line 'Ready for review'", preview)
-        self.assertIn("gpt-preview", self.window.route.get())
-        self.assertIn("everyday route", self.window.route.get())
-        settings.write_text('{"everyday_model": "gpt-changed"}', encoding="utf-8")
-        self.window.run_button.invoke()
+        self.fill_objective()
+        self.window.objective_button.invoke()
         try:
-            self.pump_until(lambda: ready.is_set() and "· running" in self.window.status.get())
-            self.assertTrue(self.window.run_button.instate(["disabled"]))
-            self.window.run_button.invoke()
+            self.pump_until(lambda: ready.is_set() and "Edit · gpt-preview" in self.window.workflow.get())
+            self.assertTrue(self.window.objective_button.instate(["disabled"]))
+            self.window.objective_button.invoke()
             self.assertEqual(received, [(self.repo, "gpt-preview")])
         finally:
             release.set()
@@ -311,25 +318,26 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
 
     def test_invalid_workspace_and_unchanged_edit_are_visible(self):
-        def blocked(root, prompt, last_message, timeout):
-            last_message.write_text("The edit was not applied.", encoding="utf-8")
+        def blocked(root, prompt, last_message, timeout, *, sandbox, model):
+            last_message.write_text('{"findings":"The edit was not applied.","affected_files":[],'
+                                    '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
             return ProcessResult(0)
 
-        self.open_window(blocked)
-        self.fill_form()
-        self.assertIn("using the CLI default", self.window.route.get())
+        self.open_window(self.fail)
+        self.window.objective_runner = blocked
+        self.fill_objective()
         self.window.project.set(str(self.app))
-        self.window.run_button.invoke()
+        self.window.objective_button.invoke()
         self.pump_until(lambda: not self.window.active)
-        self.assertIn("must be a Git working tree", self.window.status.get())
+        self.assertIn("not a git repository", self.window.status.get())
         self.assertEqual(list_tasks(self.app), [])
         self.window.project.set(str(self.repo))
-        self.window.run_button.invoke()
+        self.window.objective_button.invoke()
         self.pump_until(lambda: not self.window.active)
-        self.assertIn("missing_change", self.window.status.get())
+        self.assertIn("needs_review", self.window.status.get())
         self.assertIn("The edit was not applied.", self.window.answer.get("1.0", "end"))
         self.assertIn(
-            "Diagnostic: The expected file change or exact line is missing.",
+            "Diagnostic: Verification failed: the exact replacement was not observed.",
             self.window.summary.get("1.0", "end"),
         )
         self.assertIn("No Git changes", self.window.diff.get("1.0", "end"))
@@ -364,17 +372,16 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
                 command = [sys.executable, str(script), str(len(commands)), *command[1:]]
             return popen(command, **kwargs)
 
-        self.open_window(EDIT_RUNNER)
-        self.fill_form()
-        self.window.model.set("gpt-first")
         with (
             patch("astral.runner.resolve_codex", return_value=sys.executable),
             patch("astral.runner.subprocess.Popen", side_effect=launch),
         ):
-            self.window.run_button.invoke()
-            self.pump_until(lambda: not self.window.active)
-            task_id = self.window.tasks.selection()[0]
-            self.assertIn("tool_failure", self.window.status.get())
+            target = prepare_edit(self.repo, "README.md", "Ready for review")
+            task_id, outcome = run_edit(self.app, target, "Append Ready for review to README.md.",
+                                        30, EDIT_RUNNER, model="gpt-first")
+            self.open_window(EDIT_RUNNER)
+            self.assertEqual(self.window.tasks.selection(), (task_id,))
+            self.assertEqual(outcome, "tool_failure")
             self.assertIn("Retry model: gpt-first from attempt 1", self.window.retry_info.get())
             self.assertIn("Request: Append Ready for review to README.md.", self.window.summary.get("1.0", "end"))
             self.assertIn("Only README.md may change", self.window.summary.get("1.0", "end"))
@@ -431,11 +438,10 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
             last_message.write_text("No edit was made.", encoding="utf-8")
             return ProcessResult(0)
 
+        target = prepare_edit(self.repo, "README.md", "Ready for review")
+        task_id, _ = run_edit(self.app, target, "Append Ready for review to README.md.", 30, runner)
         self.open_window(runner)
-        self.fill_form()
-        self.window.run_button.invoke()
-        self.pump_until(lambda: not self.window.active)
-        task_id = self.window.tasks.selection()[0]
+        self.assertEqual(self.window.tasks.selection(), (task_id,))
         self.window.retry_override.set("gpt-replacement")
         self.window.retry_button.invoke()
         self.pump_until(lambda: not self.window.active)

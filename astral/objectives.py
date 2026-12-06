@@ -12,6 +12,7 @@ from .edit import git, git_paths, prepare_edit, status, target_file, verify_edit
 from .models import load_models, ModelSelection, objective_route, pick_model
 from .runner import run_codex
 from .codex_catalog import available_models
+from .providers import PROVIDERS, load_supervisor
 from .savi import record_handoff, savi_route
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
@@ -73,7 +74,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     workspace = Path(project or app).resolve()
     if project:
         workspace = Path(git(workspace, "rev-parse", "--show-toplevel").decode().strip()).resolve()
-    everyday, stronger = load_models(app)
+    everyday, _ = load_models(app)
     task_id = task_id or uuid4().hex
     stage = "Inspect"
     if answer:
@@ -96,18 +97,31 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     if local_spacing:
         stage = "Trail spacing"
         reason = "Calculate nearby jumps from the world’s movement settings."
-    catalog = available_models() if runner is run_codex and not local_spacing and not (everyday and stronger) else ()
+    supervisor = load_supervisor(app) if not local_spacing else None
+    catalog = available_models() if runner is run_codex and not local_spacing else ()
     reference = None
     last_stage = first + 2 if resume else 3
-    strong = False
     consumers = set()
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
             route = "visual" if images and number == first else objective_route(stage, request, len(consumers))
-            configured = stronger if strong and stronger else everyday
+            configured = everyday
             model = None if local_spacing else configured or pick_model(catalog, route)
-            selection = ModelSelection(model, f"{stage}: {reason}" +
-                                       (f" Automatic {route} route." if model and not configured else ""))
+            active_provider = PROVIDERS["codex"]
+            stage_runner = runner
+            route_reason = f" Automatic {route} route." if model and not configured else ""
+            if supervisor and stage in ("Inspect", "Review"):
+                active_provider = PROVIDERS[supervisor.provider]
+                if images and number == first and not active_provider.accepts_images:
+                    active_provider = PROVIDERS["codex"]
+                    model = pick_model(catalog, "visual")
+                    route_reason = " Codex is handling the attached images for this stage."
+                else:
+                    model = supervisor.selected_model(catalog)
+                    if supervisor.provider != "codex":
+                        stage_runner = active_provider.run
+                    route_reason = f" Supervisor: {active_provider.label}."
+            selection = ModelSelection(model, f"{stage}: {reason}{route_reason}")
             with db:
                 if number == 1:
                     db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
@@ -167,11 +181,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             except ValueError:
                                 outcome = "blocked"
                                 raise
-                        ref_path = Path(temp) / "spawn-reference.txt"
-                        ref_path.write_text(reference, encoding="utf-8")
-                        prompt += f"\nRead the complete required Spawn reference from {ref_path}. It has already been retrieved by Astral."
+                        if active_provider is PROVIDERS["codex"]:
+                            ref_path = Path(temp) / "spawn-reference.txt"
+                            ref_path.write_text(reference, encoding="utf-8")
+                            prompt += f"\nRead the complete required Spawn reference from {ref_path}. It has already been retrieved by Astral."
+                        else:
+                            prompt += "\nRequired Spawn reference\n" + reference
                     attachments = {"images": images} if images and number == first else {}
-                    result = runner(workspace, prompt, output, timeout, model=model,
+                    result = stage_runner(workspace, prompt, output, timeout, model=model,
                                     sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments)
                     final = output.read_text(encoding="utf-8") if output.exists() else None
                 if result.tool_failure or result.exit_code or result.timed_out or result.model_rejected:
@@ -182,15 +199,16 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         except (ValueError, OSError):
                             checks.append("Could not collect the post-failure diff.")
                     if result.timed_out:
-                        message = f"Codex reached the {timeout // 60}-minute {stage.lower()} timeout."
+                        message = f"{active_provider.label} reached the {timeout // 60}-minute {stage.lower()} timeout."
                         if result.tool_failure:
                             message += f" {result.tool_failure}"
                         raise ValueError(message)
-                    raise ValueError(result.tool_failure or f"Codex did not complete the stage (exit {result.exit_code}).")
+                    raise ValueError(result.tool_failure or
+                                     f"{active_provider.label} did not complete the stage (exit {result.exit_code}).")
                 if stage == "Edit":
                     checked = verify_edit(target)
                     diff = checked.diff
-                if model and result.actual_model and model != result.actual_model:
+                if active_provider is PROVIDERS["codex"] and model and result.actual_model and model != result.actual_model:
                     raise ValueError("Codex reported a different model from the requested route.")
                 data = json.loads(final or "")
                 if not isinstance(data, dict) or not isinstance(data.get("findings"), str) or not data["findings"].strip():
@@ -239,10 +257,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     manual_checks.extend(data["remaining_work"])
                     if consumers or data["remaining_work"] or manual_checks:
                         verified = "targeted checks passed"
-                        strong = True
                         next_stage = "Review"
-                        reason = "Shared dependencies or outstanding checks require wider validation. " + (
-                            "Using the stronger route." if stronger else "Using the available route.")
+                        reason = "Shared dependencies or outstanding checks require supervisor review."
                     else:
                         verified, outcome = "passed", "success"
                         deploy_file = relative

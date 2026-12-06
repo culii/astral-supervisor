@@ -53,7 +53,7 @@ def main() -> int:
     retry_command.add_argument("--model", type=model_argument, metavar="ID")
     show_command = commands.add_parser("show", help="Display a recorded task")
     show_command.add_argument("task_id")
-    commands.add_parser("ui", help="Open the Overview & Tasks desktop screen")
+    commands.add_parser("ui", help="Open Astral's Command Centre")
     args = parser.parse_args()
     workspace = Path.cwd()
 

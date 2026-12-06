@@ -1,6 +1,5 @@
 """Local Tkinter interface for planning edits and reviewing saved attempts."""
 
-from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sqlite3
@@ -8,11 +7,10 @@ from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, simpledialog, ttk
 
-from .edit import prepare_edit
 from .codex_catalog import available_models, cached_models
-from .models import ModelSelection, new_edit_model, retry_model
+from .models import retry_model
 from .storage import attempt_verification, list_tasks, requested_model_label
-from .tasks import EDIT_RUNNER, Runner, get_task, retry, retry_block_reason, run_edit
+from .tasks import EDIT_RUNNER, Runner, get_task, retry, retry_block_reason
 from .usage import UsageTab
 from .objectives import can_resume_spawn, objective
 from .runner import run_codex
@@ -27,16 +25,6 @@ TEXT = "#edf2fa"
 MUTED = "#a9b9cf"
 ACCENT = "#b9a9ff"
 BORDER = "#36455d"
-
-
-@dataclass(frozen=True)
-class Draft:
-    project: str
-    request: str
-    expected_file: str
-    line: str
-    model: str
-    complex_edit: bool
 
 
 def set_text(widget: tk.Text, value: str) -> None:
@@ -82,8 +70,6 @@ def configure_style(root: tk.Tk) -> None:
     style.configure("Heading.TLabel", font=("Segoe UI", 13, "bold"))
     style.configure("TEntry", padding=5, insertcolor=TEXT)
     style.configure("TButton", padding=(10, 5))
-    style.configure("Run.TButton", background=ACCENT, foreground="#17112d", font=("Segoe UI", 10, "bold"))
-    style.map("Run.TButton", background=[("disabled", BORDER), ("active", "#d0c4ff")])
     style.configure("Submit.TButton", background="#6853ad", foreground="#ffffff",
                     padding=(12, 9), font=("Segoe UI", 10, "bold"))
     style.map("Submit.TButton", background=[("disabled", BORDER), ("active", "#7964bf")])
@@ -111,18 +97,11 @@ class AstralWindow:
         self.savi_images = ()
         self.events: SimpleQueue[tuple[str, str]] = SimpleQueue()
         self.active = False
-        self.plan: tuple[Draft, ModelSelection] | None = None
         self.history = None
         self.status = tk.StringVar(root, "Ready")
-        self.route = tk.StringVar(root)
         self.project = tk.StringVar(root)
-        self.expected_file = tk.StringVar(root)
-        self.expected_line = tk.StringVar(root)
-        self.model = tk.StringVar(root)
-        self.complex_edit = tk.BooleanVar(root)
         self.retry_override = tk.StringVar(root)
         self.retry_info = tk.StringVar(root)
-        self.form_controls = []
 
         root.title("Astral")
         root.geometry("1220x850")
@@ -176,76 +155,24 @@ class AstralWindow:
         self.copy_references = ttk.Button(workflow, text="Copy reference file paths",
                                           command=self.copy_reference_paths)
         self.navigation.add(self.command, text="Command Centre")
-        self.overview = ttk.Frame(self.navigation, style="App.TFrame", padding=(0, 10, 0, 0))
-        self.overview.columnconfigure(0, weight=2, minsize=340)
-        self.overview.columnconfigure(1, weight=3, minsize=480)
-        self.overview.rowconfigure(1, weight=1)
-        self.build_form(self.overview)
-        self.build_history(self.overview)
+        self.history_page = ttk.Frame(self.navigation, style="App.TFrame", padding=(0, 10, 0, 0))
+        self.history_page.columnconfigure(0, weight=1)
+        self.history_page.rowconfigure(0, weight=1)
+        self.build_history(self.history_page)
         self.usage_tab = UsageTab(self.navigation, app_root, self.open_saved_attempt)
-        self.navigation.add(self.overview, text="Overview & Tasks")
+        self.navigation.add(self.history_page, text="Task History")
         self.navigation.add(self.usage_tab, text="Agents & Usage")
         self.navigation.bind("<<NotebookTabChanged>>", self.tab_changed)
         ttk.Label(page, textvariable=self.status, style="Status.TLabel", wraplength=840).grid(
             row=2, column=0, sticky="w", pady=(8, 0)
         )
-        for field in (self.project, self.expected_file, self.expected_line, self.model, self.complex_edit):
-            field.trace_add("write", self.update_plan)
-        self.request.bind("<<Modified>>", self.request_changed)
-        self.update_plan()
         self.refresh_history()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_job = root.after(70, self.poll_events)
 
-    def build_form(self, parent):
-        form = ttk.Frame(parent, padding=14)
-        form.grid(row=1, column=0, sticky="nsew", padx=(0, 7))
-        form.columnconfigure(0, weight=1)
-        form.rowconfigure(12, weight=1)
-        ttk.Label(form, text="New task", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(form, text="Git repository").grid(row=1, column=0, sticky="w", pady=(9, 2))
-        project_row = ttk.Frame(form)
-        project_row.grid(row=2, column=0, sticky="ew")
-        project_row.columnconfigure(0, weight=1)
-        project = ttk.Entry(project_row, textvariable=self.project)
-        project.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        browse = ttk.Button(project_row, text="Browse…", command=self.browse)
-        browse.grid(row=0, column=1)
-        ttk.Label(form, text="Request").grid(row=3, column=0, sticky="w", pady=(8, 2))
-        request_frame, self.request = text_area(form, height=3)
-        request_frame.grid(row=4, column=0, sticky="ew")
-        self.form_controls.extend((project, browse, self.request))
-        for row, label, field in (
-            (5, "Expected file (relative to repo)", self.expected_file),
-            (7, "Exact line", self.expected_line),
-            (9, "Model override (optional)", self.model),
-        ):
-            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=(8, 2))
-            entry = ttk.Entry(form, textvariable=field)
-            entry.grid(row=row + 1, column=0, sticky="ew")
-            self.form_controls.append(entry)
-        stronger = ttk.Checkbutton(form, text="Request the stronger route", variable=self.complex_edit)
-        stronger.grid(row=11, column=0, sticky="w", pady=(7, 9))
-        self.form_controls.append(stronger)
-
-        plan_box = ttk.Frame(form)
-        plan_box.grid(row=12, column=0, sticky="nsew")
-        plan_box.columnconfigure(0, weight=1)
-        plan_box.rowconfigure(1, weight=1)
-        ttk.Label(plan_box, text="Plan and route", style="Heading.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 5)
-        )
-        preview_frame, self.preview = text_area(plan_box, height=5)
-        preview_frame.grid(row=1, column=0, sticky="nsew")
-        route = ttk.Label(form, textvariable=self.route, justify="left")
-        route.grid(row=13, column=0, sticky="ew", pady=(8, 0))
-        form.bind("<Configure>", lambda event: route.configure(wraplength=max(1, event.width - 28)))
-        self.run_button = ttk.Button(form, text="Run task", style="Run.TButton", command=self.submit)
-        self.run_button.grid(row=14, column=0, sticky="ew", pady=(9, 0))
-
     def build_history(self, parent):
         panel = ttk.Frame(parent, padding=14)
-        panel.grid(row=1, column=1, sticky="nsew", padx=(7, 0))
+        panel.grid(row=0, column=0, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(5, weight=1)
         ttk.Label(panel, text="Task history", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
@@ -262,8 +189,8 @@ class AstralWindow:
         self.tasks.heading("status", text="Status")
         self.tasks.heading("updated", text="Updated (UTC)")
         self.tasks.heading("model", text="Model (requested)")
-        self.tasks.column("request", width=140, minwidth=64)
-        self.tasks.column("project", width=80, minwidth=55)
+        self.tasks.column("request", width=375, minwidth=160)
+        self.tasks.column("project", width=180, minwidth=100)
         self.tasks.column("status", width=100, minwidth=70)
         self.tasks.column("updated", width=147, minwidth=126, stretch=False)
         self.tasks.column("model", width=145, minwidth=98)
@@ -303,49 +230,6 @@ class AstralWindow:
         folder = filedialog.askdirectory(parent=self.root, title="Select a Git repository", mustexist=True)
         if folder:
             self.project.set(folder)
-
-    def request_changed(self, _event):
-        if self.request.edit_modified():
-            self.request.edit_modified(False)
-            self.update_plan()
-
-    def current_draft(self) -> Draft:
-        return Draft(
-            self.project.get(), self.request.get("1.0", "end-1c"),
-            self.expected_file.get(), self.expected_line.get(), self.model.get(), self.complex_edit.get(),
-        )
-
-    def update_plan(self, *_):
-        draft = self.current_draft()
-        self.plan = None
-        try:
-            selection = new_edit_model(self.app_root, draft.model or None, complex_edit=draft.complex_edit,
-                                       catalog=cached_models())
-        except ValueError as error:
-            routing = f"Model selection: {error}"
-        else:
-            routing = f"Model: {selection.label}\n{selection.reason}"
-            if draft.project and draft.request.strip() and draft.expected_file:
-                self.plan = draft, selection
-        set_text(
-            self.preview,
-            f"Project\n{draft.project or 'Select a Git repository.'}\n\n"
-            f"Request\n{draft.request or 'Enter a change request.'}\n\n"
-            f"Verification\nOnly {draft.expected_file or 'the expected file'} may change. "
-            f"It must contain the exact line {draft.line!r}.",
-        )
-        self.route.set(routing)
-        self.run_button.configure(state="normal" if self.plan and not self.active else "disabled")
-
-    def submit(self):
-        if self.active:
-            return
-        if self.plan is None or self.plan[0] != self.current_draft():
-            self.update_plan()
-        if self.plan is None:
-            return
-        draft, selection = self.plan
-        self.start_worker("Validating the Git repository…", self.run_new_task, draft, selection)
 
     def submit_retry(self):
         if self.history is None or self.active:
@@ -513,15 +397,6 @@ class AstralWindow:
     def started(self, task_id: str):
         self.events.put(("running", task_id))
 
-    def run_new_task(self, draft: Draft, selection: ModelSelection) -> str:
-        target = prepare_edit(Path(draft.project), draft.expected_file, draft.line)
-        task_id, _ = run_edit(
-            self.app_root, target, draft.request, 600, self.runner,
-            selection=selection if selection.model_id is not None else None,
-            on_started=self.started,
-        )
-        return task_id
-
     def run_retry(self, task_id: str, override: str | None) -> str:
         retry(self.app_root, task_id, timeout=600, runner=self.runner, model=override, on_started=self.started)
         return task_id
@@ -543,9 +418,6 @@ class AstralWindow:
 
     def set_form_state(self, state: str):
         self.objective_button.configure(state=state)
-        for control in self.form_controls:
-            control.configure(state=state)
-        self.run_button.configure(state=state if self.plan else "disabled")
         self.update_retry_controls()
 
     def poll_events(self):
@@ -554,8 +426,7 @@ class AstralWindow:
                 event, value = self.events.get_nowait()
                 if event == "catalog":
                     self.usage_tab.catalog.set(value)
-                    if not self.active:
-                        self.update_plan()
+                    self.usage_tab.update_supervisor_choices(cached_models())
                 elif event == "stage":
                     self.workflow.set(value)
                 elif event == "savi_brief":
@@ -637,7 +508,7 @@ class AstralWindow:
             self.usage_tab.refresh()
 
     def open_saved_attempt(self, task_id: str, number: int):
-        self.navigation.select(self.overview)
+        self.navigation.select(self.history_page)
         self.refresh_history(task_id)
         if self.history is not None and self.history.task["task_id"] == task_id:
             for index, attempt in enumerate(self.history.attempts):

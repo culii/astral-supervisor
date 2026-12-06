@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .models import ModelSettingsError, load_models
+from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor
 from .storage import list_attempts
 
 
@@ -47,12 +48,13 @@ class UsageTab(ttk.Frame):
         routes = ttk.Frame(self, padding=14)
         routes.grid(row=0, column=0, sticky="nsew", padx=(0, 7), pady=(0, 10))
         ttk.Label(routes, text="Configured models", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(routes, text="Provider: Codex").pack(anchor="w", pady=(6, 0))
+        ttk.Label(routes, text="Worker provider: Codex").pack(anchor="w", pady=(6, 0))
         ttk.Label(routes, textvariable=self.everyday).pack(anchor="w")
         ttk.Label(routes, textvariable=self.stronger).pack(anchor="w")
         ttk.Label(routes, text="Model IDs are routing preferences.").pack(anchor="w", pady=(5, 0))
         ttk.Label(routes, textvariable=self.settings_error, wraplength=400).pack(anchor="w")
         ttk.Label(routes, textvariable=self.catalog, wraplength=430, justify="left").pack(anchor="w", pady=(5, 0))
+        self.build_supervisor(routes)
 
         summary = ttk.Frame(self, padding=14)
         summary.grid(row=0, column=1, sticky="nsew", padx=(7, 0), pady=(0, 10))
@@ -75,6 +77,49 @@ class UsageTab(ttk.Frame):
         self.open_button = ttk.Button(panel, text="Open task & attempt", command=self.open_selected)
         self.open_button.grid(row=3, column=1, sticky="se", padx=(8, 0))
         self.selection_changed()
+
+    def build_supervisor(self, parent):
+        try:
+            selection = load_supervisor(self.app_root)
+            status = ""
+        except ModelSettingsError as error:
+            selection = Supervisor()
+            status = str(error)
+        self.supervisor_status = tk.StringVar(self, status or self.supervisor_label(selection))
+        self.supervisor_provider = tk.StringVar(self, PROVIDERS[selection.provider].label)
+        self.supervisor_model = tk.StringVar(self, selection.model or "")
+        self.supervisor_catalog = ()
+        ttk.Label(parent, textvariable=self.supervisor_status, wraplength=430).pack(anchor="w", pady=(8, 3))
+        row = ttk.Frame(parent)
+        row.pack(fill="x")
+        ttk.Label(row, text="Provider").grid(row=0, column=0, sticky="w")
+        ttk.Label(row, text="Model (blank for default)").grid(row=0, column=1, sticky="w", padx=4)
+        providers = ttk.Combobox(row, textvariable=self.supervisor_provider, state="readonly", width=13,
+                                 values=tuple(provider.label for provider in PROVIDERS.values()))
+        providers.grid(row=1, column=0, sticky="ew")
+        providers.bind("<<ComboboxSelected>>", lambda _: self.update_supervisor_choices(self.supervisor_catalog))
+        self.supervisor_picker = ttk.Combobox(row, textvariable=self.supervisor_model, width=20)
+        self.supervisor_picker.grid(row=1, column=1, sticky="ew", padx=4)
+        ttk.Button(row, text="Save supervisor", command=self.save_supervisor).grid(row=1, column=2)
+        row.columnconfigure(1, weight=1)
+
+    def update_supervisor_choices(self, catalog):
+        self.supervisor_catalog = catalog
+        choices = catalog if self.supervisor_provider.get() == PROVIDERS["codex"].label else ()
+        self.supervisor_picker.configure(values=choices)
+
+    def supervisor_label(self, selection):
+        provider = PROVIDERS[selection.provider]
+        return f"Supervisor: {provider.label} · {selection.selected_model(getattr(self, 'supervisor_catalog', ()))}"
+
+    def save_supervisor(self):
+        provider = next(key for key, value in PROVIDERS.items() if value.label == self.supervisor_provider.get())
+        try:
+            selection = save_supervisor(self.app_root, provider, self.supervisor_model.get().strip())
+        except (ValueError, OSError) as error:
+            self.supervisor_status.set(str(error))
+            return
+        self.supervisor_status.set(self.supervisor_label(selection))
 
     def build_table(self, panel):
         table = ttk.Frame(panel)

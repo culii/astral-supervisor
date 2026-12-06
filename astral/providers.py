@@ -1,0 +1,142 @@
+"""Adapters available to the supervisor and its separately selected model."""
+
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from typing import Callable
+
+from .edit import EditError, git, target_file
+from .models import ModelSettingsError, model_id, pick_model
+from .runner import ProcessResult, run_codex
+from .spawn import CREDENTIAL
+
+
+SETTINGS = Path(".astral") / "supervisor.json"
+DEFAULT_ASTRA = "gpt-6.2-astra"
+
+
+@dataclass(frozen=True)
+class Provider:
+    label: str
+    run: Callable[..., ProcessResult]
+    default: str
+    accepts_images: bool = False
+
+
+def claude_context(workspace, prompt):
+    """Limit the tool-free supervisor to tracked filenames, named files and the active diff."""
+    try:
+        names = git(workspace, "ls-files", "-z").decode("utf-8", errors="replace").split("\0")
+        diff = git(workspace, "diff", "--no-ext-diff", "--no-textconv").decode("utf-8", errors="replace")
+    except EditError:
+        return ""
+    allowed = (".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".yml", ".yaml", ".html", ".css")
+    public_names = [name for name in names if name.endswith(allowed) and not name.startswith(".")]
+    excerpts = []
+    for name in [entry for entry in public_names if entry in prompt][:5]:
+        try:
+            with target_file(workspace, name).open(encoding="utf-8") as file:
+                excerpts.append(name + "\n" + file.read(4500))
+        except (OSError, ValueError):
+            continue
+    context = "\nTracked files\n" + "\n".join(public_names)[:6000]
+    context += "\n\nNamed-file excerpts\n" + "\n\n".join(excerpts)
+    if diff:
+        context += "\n\nWorking diff\n" + diff[:10000]
+    return CREDENTIAL.sub("[redacted]", context)
+
+
+def run_claude(workspace, prompt, output, timeout, *, sandbox, model):
+    if sandbox != "read-only":
+        raise ValueError("Claude Code is configured for supervision only.")
+    executable = shutil.which("claude.exe" if os.name == "nt" else "claude")
+    if not executable:
+        return ProcessResult(1, tool_failure="Install and sign in to the native Claude Code CLI to use this supervisor.")
+    flags = [
+        executable, "--print", "--output-format", "json", "--model", model_id(model),
+        "--safe-mode", "--restricted", "--tools", "", "--disallowedTools", "*",
+        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-chrome", "--no-session-persistence",
+    ]
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("SPAWN_")}
+    content = CREDENTIAL.sub("[redacted]", prompt) + (
+        "\nUse the provided project context. You have no tools and cannot open referenced paths. "
+        "If the evidence is incomplete, say what is missing."
+    ) + claude_context(workspace, prompt)
+    try:
+        result = subprocess.run(flags, input=content, capture_output=True, encoding="utf-8",
+                                errors="replace", timeout=timeout, cwd=output.parent, env=env)
+    except subprocess.TimeoutExpired:
+        return ProcessResult(1, timed_out=True)
+    except OSError:
+        return ProcessResult(1, tool_failure="Could not start the Claude Code supervisor.")
+    try:
+        data = json.loads(result.stdout)
+        if result.returncode or data.get("is_error") or not isinstance(data.get("result"), str):
+            raise ValueError
+    except (ValueError, AttributeError):
+        return ProcessResult(result.returncode or 1, tool_failure="Claude Code did not complete the supervisor stage. Check its sign-in and model access.")
+    output.write_text(CREDENTIAL.sub("[redacted]", data["result"]), encoding="utf-8")
+    counts = data.get("usage")
+    usage = None
+    if isinstance(counts, dict):
+        fields = {"input_tokens": "input_tokens", "output_tokens": "output_tokens",
+                  "cache_read_input_tokens": "cached_input_tokens", "cache_creation_input_tokens": "cache_write_input_tokens"}
+        usage = {target: counts[key] for key, target in fields.items()
+                 if type(counts.get(key)) is int and counts[key] >= 0} or None
+    models = data.get("modelUsage")
+    actual = model_id(next(iter(models))) if isinstance(models, dict) and len(models) == 1 else None
+    return ProcessResult(0, usage=usage, actual_model=actual)
+
+
+PROVIDERS = {
+    "codex": Provider("Codex", run_codex, DEFAULT_ASTRA, accepts_images=True),
+    "claude": Provider("Claude Code", run_claude, "sonnet"),
+}
+
+
+@dataclass(frozen=True)
+class Supervisor:
+    provider: str = "codex"
+    model: str | None = None
+
+    def selected_model(self, catalog=()):
+        if self.model is not None:
+            return self.model
+        if self.provider == "codex" and catalog:
+            return pick_model(catalog, "deep")
+        return PROVIDERS[self.provider].default
+
+
+def validate_supervisor(provider, model):
+    if not isinstance(provider, str) or provider not in PROVIDERS:
+        raise ModelSettingsError("Choose an available supervisor provider.")
+    if model in (None, ""):
+        return Supervisor(provider)
+    return Supervisor(provider, model_id(model))
+
+
+def load_supervisor(app):
+    try:
+        data = json.loads((app / SETTINGS).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return Supervisor()
+    except (OSError, ValueError) as error:
+        raise ModelSettingsError("Could not read the supervisor settings.") from error
+    if not isinstance(data, dict):
+        raise ModelSettingsError("Supervisor settings must be a JSON object.")
+    return validate_supervisor(data.get("provider"), data.get("model"))
+
+
+def save_supervisor(app, provider, model):
+    selection = validate_supervisor(provider, model)
+    path = app / SETTINGS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_text(json.dumps(asdict(selection), indent=2) + "\n", encoding="utf-8")
+        staged.replace(path)
+    return selection

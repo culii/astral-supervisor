@@ -7,13 +7,14 @@ from unittest.mock import patch
 from astral.edit import git
 from astral.objectives import objective
 from astral.models import objective_route, pick_model
+from astral.providers import DEFAULT_ASTRA, PROVIDERS, Provider, save_supervisor
 from astral.runner import ProcessResult
 from astral.savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from astral.tasks import get_task
 
 
 class ObjectiveTests(unittest.TestCase):
-    def exercise(self, request, *, shared=False, blocked=False, timed_out=False):
+    def exercise(self, request, *, shared=False, blocked=False, timed_out=False, supervisor=None):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp)
             repo = app / "project"
@@ -45,7 +46,11 @@ class ObjectiveTests(unittest.TestCase):
                                                   remaining_work=[], proposed_checks=["syntax"])))
                 return ProcessResult(0)
 
-            task_id = objective(app, repo, request, runner=worker)
+            if supervisor:
+                save_supervisor(app, *supervisor)
+            adapter = Provider("Claude Code", worker, "sonnet")
+            with patch.dict(PROVIDERS, {"claude": adapter}):
+                task_id = objective(app, repo, request, runner=worker)
             saved = get_task(app, task_id)
             self.assertEqual(saved.task["prompt"], request)
             self.assertEqual([a["objective_stage"] for a in saved.attempts], [c[0] for c in calls])
@@ -59,14 +64,14 @@ class ObjectiveTests(unittest.TestCase):
 
     def test_shared_dependency(self):
         calls, attempts = self.exercise('Change "Old" to "New" in button.py', shared=True)
-        self.assertEqual(calls, [("Edit", "daily"), ("Review", "strong")])
+        self.assertEqual(calls, [("Edit", "daily"), ("Review", DEFAULT_ASTRA)])
         self.assertIn("Shared dependencies", attempts[-1]["model_reason"])
         self.assertIn("toolbar.py", attempts[-1]["diagnostic"])
         self.assertIn('+label = "New"', attempts[0]["diff"])
 
     def test_inspection_simplifies_scope(self):
         calls, attempts = self.exercise('Investigate the UI and change "Old" to "New"')
-        self.assertEqual(calls, [("Inspect", "daily"), ("Edit", "daily")])
+        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
         self.assertIn("narrowed", attempts[-1]["model_reason"])
         self.assertEqual(attempts[-1]["outcome"], "success")
 
@@ -78,8 +83,14 @@ class ObjectiveTests(unittest.TestCase):
 
     def test_inspection_timeout_is_reported_ahead_of_approval_warning(self):
         calls, attempts = self.exercise("Investigate the best approach", timed_out=True)
-        self.assertEqual(calls, [("Inspect", "daily")])
+        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA)])
         self.assertTrue(attempts[-1]["diagnostic"].startswith("Codex reached the 15-minute inspect timeout."))
+
+    def test_selectable_claude_supervisor_leaves_edit_with_worker(self):
+        calls, attempts = self.exercise('Investigate the UI and change "Old" to "New"',
+                                        supervisor=("claude", "claude-custom"))
+        self.assertEqual(calls, [("Inspect", "claude-custom"), ("Edit", "daily")])
+        self.assertIn("Supervisor: Claude Code", attempts[0]["model_reason"])
 
     def test_catalog_routing_prefers_available_models_by_capability(self):
         catalog = ("gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra")

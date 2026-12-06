@@ -41,9 +41,8 @@ account. Astral uses the last reported count to recommend a regular prompt or
 a deeper Lock In for larger builds. Spawn confirms availability and you start
 Lock In in Savi chat.
 
-Use **Overview & Tasks** to choose a local Git repo, fill in the edit and its
-exact-line verification rule, and review the route before running. Select a
-saved task and attempt to inspect its verification, answer, and diff. The UI
+Start new work in **Command Centre**. Use **Task History** to select a saved
+task and inspect the verification, answer, and diff for each attempt. The UI
 uses the same Astral history as the command line.
 
 The history shows each task’s project, latest status, and last update in UTC.
@@ -98,11 +97,18 @@ with its outcome, verification, and diff.
 
 ## Model selection
 
-When the local model IDs are unset, Astral reads the model list from your signed-in
-Codex CLI. Focused work starts with Luna when available, routine inspections use
-Sol, visual review can use Terra, and deep cross-system work can use Astra.
-The workflow and task list show the requested model. Attempt details show the
-actual model when Codex reports it.
+When worker model IDs are unset, Astral reads the model list from your signed-in
+Codex CLI. Focused work starts with Luna when available. Sol and Terra cover
+general and visual worker routes. Inspection and review use the supervisor,
+which defaults to Astra when available. Change the provider or enter a model ID
+under **Agents & Usage**, then choose **Save supervisor**. Clear the model field
+to use the selected provider’s default.
+
+Claude Code can supervise from a bounded set of project excerpts and the working
+diff. It requires a separately installed and signed-in native CLI. The Codex
+worker handles edits and image processing. Provider adapters are registered in
+`astral/providers.py`. Attempt history records the requested model and its
+provider in the routing reason.
 
 Command Centre gives answers up to 5 minutes, edits up to 10 minutes, and
 inspections and reviews up to 15 minutes per stage.
