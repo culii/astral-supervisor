@@ -5,6 +5,15 @@ Run these commands from the Astral folder in PowerShell with Python 3.10+ and
 a signed-in Codex CLI on `PATH`.
 
 ```powershell
+python -m astral ui
+```
+
+Use **Overview & Tasks** to choose a local Git repo, fill in the edit and its
+exact-line verification rule, and review the route before running. Select a
+saved task and attempt to inspect its verification, answer, and diff. The UI
+uses the same Astral history as the command line.
+
+```powershell
 python -m astral smoke
 python -m astral show 'TASK_ID'
 ```

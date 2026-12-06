@@ -8,6 +8,7 @@ import sys
 
 from .edit import EditError, prepare_edit
 from .models import ModelSettingsError, model_id
+from .storage import attempt_verification, requested_model_label
 from .tasks import APP_ROOT, get_task, retry, run_edit, smoke
 
 
@@ -52,10 +53,19 @@ def main() -> int:
     retry_command.add_argument("--model", type=model_argument, metavar="ID")
     show_command = commands.add_parser("show", help="Display a recorded task")
     show_command.add_argument("task_id")
+    commands.add_parser("ui", help="Open the Overview & Tasks desktop screen")
     args = parser.parse_args()
     workspace = Path.cwd()
 
     try:
+        if args.command == "ui":
+            try:
+                from .ui import launch
+            except ImportError as error:
+                raise OSError("Tkinter is required to open the Astral desktop screen.") from error
+
+            launch(APP_ROOT)
+            return 0
         if args.command == "retry":
             number, outcome = retry(APP_ROOT, args.task_id, model=args.model)
             print(f"Task ID: {args.task_id}")
@@ -108,10 +118,6 @@ def main() -> int:
 
 def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     outcome = attempt["outcome"]
-    verification = {"running": "pending", "success": "passed"}.get(outcome, "failed")
-    if is_edit:
-        verification = "pending" if outcome == "running" else "not run"
-    verification = attempt["verification"] or verification
     print(f"\nAttempt {attempt['number']}")
     label = "missing_change (incomplete)" if outcome == "missing_change" else outcome
     print(f"Outcome: {label}")
@@ -122,13 +128,10 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print("Final answer:")
     answer = attempt["final_answer"]
     print(answer if answer is not None else "(unavailable)")
-    print(f"Verification: {verification}")
+    print(f"Verification: {attempt_verification(attempt, is_edit)}")
     if attempt["diagnostic"]:
         print(f"Diagnostic: {attempt['diagnostic']}")
-    requested_model = attempt["requested_model"]
-    if requested_model is None:
-        requested_model = "CLI default" if attempt["model_reason"] else "unknown"
-    print(f"Requested model: {requested_model}")
+    print(f"Requested model: {requested_model_label(attempt)}")
     print(f"Model selection reason: {attempt['model_reason'] or 'unknown'}")
     print(f"Actual model: {attempt['actual_model'] or 'unknown'}")
     print(f"Token usage: {attempt['token_usage'] or 'unknown'}")

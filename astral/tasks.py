@@ -1,5 +1,6 @@
 """Run Codex tasks and record each attempt with its verification result."""
 
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 from functools import partial
@@ -49,9 +50,14 @@ def run_edit(
     *,
     model: str | None = None,
     complex_edit: bool = False,
+    selection: ModelSelection | None = None,
+    on_started: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
-    selection = new_edit_model(app_root, model, complex_edit=complex_edit)
-    return new_task(app_root, target.root, request, timeout, runner, target, selection)
+    if selection is None:
+        selection = new_edit_model(app_root, model, complex_edit=complex_edit)
+    return new_task(
+        app_root, target.root, request, timeout, runner, target, selection, on_started=on_started
+    )
 
 
 def new_task(
@@ -62,6 +68,8 @@ def new_task(
     runner: Runner,
     target: EditTarget | None = None,
     selection: ModelSelection = CLI_DEFAULT,
+    *,
+    on_started: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
     task_id = uuid4().hex
     with closing(connect(app_root, create=True)) as connection:
@@ -78,6 +86,8 @@ def new_task(
                 ),
             )
             start_attempt(connection, task_id, 1, selection)
+        if on_started is not None:
+            on_started(task_id)
         outcome = execute_attempt(
             connection, task_id, 1, workspace, request, timeout, runner, target, selection
         )

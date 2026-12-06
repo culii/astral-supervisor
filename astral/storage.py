@@ -1,5 +1,6 @@
 """Store task metadata and numbered attempts in the local SQLite database."""
 
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
@@ -128,3 +129,32 @@ def read_history(connection: sqlite3.Connection, task_id: str) -> TaskHistory | 
         "SELECT * FROM attempts WHERE task_id = ? ORDER BY number", (task_id,)
     ).fetchall()
     return TaskHistory(task, attempts)
+
+
+def list_tasks(workspace: Path) -> list[sqlite3.Row]:
+    connection = connect(workspace)
+    if connection is None:
+        return []
+    with closing(connection):
+        return connection.execute(
+            """
+            SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.started_at, attempts.outcome
+            FROM tasks JOIN attempts ON attempts.task_id = tasks.task_id
+              AND attempts.number = (SELECT MAX(number) FROM attempts WHERE task_id = tasks.task_id)
+            ORDER BY attempts.started_at DESC, tasks.task_id
+            """
+        ).fetchall()
+
+
+def attempt_verification(attempt: sqlite3.Row, is_edit: bool) -> str:
+    if attempt["verification"]:
+        return attempt["verification"]
+    if attempt["outcome"] == "running":
+        return "pending"
+    if is_edit:
+        return "not run"
+    return "passed" if attempt["outcome"] == "success" else "failed"
+
+
+def requested_model_label(attempt: sqlite3.Row) -> str:
+    return attempt["requested_model"] or ("CLI default" if attempt["model_reason"] else "unknown")
