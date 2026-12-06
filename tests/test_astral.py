@@ -1,0 +1,122 @@
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from astral.__main__ import main
+from astral.runner import ProcessResult, read_usage
+from astral.storage import DATABASE
+from astral.tasks import PROMPT, get_task, smoke
+
+
+class SmokeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name).resolve()
+
+    def run_smoke(self, process, answer=None):
+        def fake_runner(workspace, prompt, last_message, timeout):
+            self.assertEqual(workspace, self.workspace)
+            self.assertEqual(prompt, PROMPT)
+            self.assertEqual(timeout, 15)
+            self.assertFalse(last_message.exists())
+            self.last_message = last_message
+            # A separate connection must already be able to see the record.
+            with sqlite3.connect(workspace / DATABASE) as connection:
+                running = connection.execute(
+                    "SELECT outcome, finished_at FROM attempts WHERE number = 1"
+                ).fetchone()
+            connection.close()
+            self.assertEqual(running, ("running", None))
+            if answer is not None:
+                last_message.write_text(answer, encoding="utf-8")
+            if isinstance(process, OSError):
+                raise process
+            return process
+
+        task_id, outcome = smoke(self.workspace, 15, fake_runner)
+        self.assertFalse(self.last_message.parent.exists())
+        task = get_task(self.workspace, task_id).attempts[0]
+        self.assertEqual(task["outcome"], outcome)
+        self.assertIsNotNone(task["finished_at"])
+        return task
+
+    def test_success_and_usage(self):
+        usage = {"input_tokens": 12, "output_tokens": 3}
+        task = self.run_smoke(ProcessResult(0, usage=usage), "  ASTRAL_OK\n")
+        self.assertEqual(task["outcome"], "success")
+        self.assertEqual(task["exit_code"], 0)
+        self.assertEqual(task["final_answer"], "  ASTRAL_OK\n")
+        self.assertEqual(json.loads(task["token_usage"]), usage)
+
+    def test_missing_output_despite_zero_exit(self):
+        task = self.run_smoke(ProcessResult(0))
+        self.assertEqual(task["outcome"], "missing_result")
+        self.assertEqual(task["exit_code"], 0)
+        self.assertIsNone(task["final_answer"])
+
+    def test_timeout_takes_precedence_over_exit_and_answer(self):
+        task = self.run_smoke(ProcessResult(1, timed_out=True), "ASTRAL_OK")
+        self.assertEqual(task["outcome"], "timeout")
+        self.assertEqual(task["exit_code"], 1)
+
+    def test_nonzero_exit_with_matching_answer(self):
+        task = self.run_smoke(ProcessResult(7), "ASTRAL_OK")
+        self.assertEqual(task["outcome"], "nonzero_exit")
+        self.assertEqual(task["exit_code"], 7)
+        self.assertEqual(task["final_answer"], "ASTRAL_OK")
+
+    def test_launch_failure_keeps_raw_error_out_of_database(self):
+        task = self.run_smoke(FileNotFoundError("private launch details"))
+        self.assertEqual(task["outcome"], "launch_failure")
+        self.assertIsNone(task["exit_code"])
+        self.assertNotIn("private launch details", task["diagnostic"])
+
+    def test_unexpected_answer(self):
+        task = self.run_smoke(ProcessResult(0), "ASTRAL_OK.")
+        self.assertEqual(task["outcome"], "unexpected_answer")
+
+    def test_show_reopens_saved_result_without_running_smoke(self):
+        task = self.run_smoke(ProcessResult(0), "ASTRAL_OK")
+        output = io.StringIO()
+        with (
+            patch("sys.argv", ["astral", "show", task["task_id"]]),
+            patch("astral.__main__.Path.cwd", return_value=self.workspace),
+            patch("astral.__main__.smoke") as new_smoke,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 0)
+        new_smoke.assert_not_called()
+        for value in (
+            task["task_id"],
+            PROMPT,
+            "Status: success",
+            "Exit code: 0",
+            "Final answer:\nASTRAL_OK",
+            "Verification: passed",
+        ):
+            self.assertIn(value, output.getvalue())
+
+
+class UsageTests(unittest.TestCase):
+    def test_reads_only_numeric_token_counts_from_completion_event(self):
+        events = io.BytesIO(
+            b'non-JSON output\n'
+            b'{"type":"item.completed","usage":{"input_tokens":999}}\n'
+            b'{"type":"turn.completed","usage":{"input_tokens":18,'
+            b'"cached_input_tokens":0,"output_tokens":4,"total_tokens":true,'
+            b'"unrecognized":"raw output"}}\n'
+        )
+        self.assertEqual(
+            read_usage(events),
+            {"input_tokens": 18, "cached_input_tokens": 0, "output_tokens": 4},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
