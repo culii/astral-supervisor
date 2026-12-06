@@ -31,14 +31,15 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
-              connection_context=None, *, resume=False, images=(), on_started=None):
+              connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
     if not task_id:
         reason = savi_route(request, connection_context, use_saved_world=not project)
         if reason:
-            return record_handoff(app, project, request, reason, connection_context, notify, images=images)
+            return record_handoff(app, project, request, reason, connection_context, notify, images=images,
+                                  writer=savi_writer)
     first = 1
     clarification = None
     if task_id:

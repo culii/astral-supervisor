@@ -1,4 +1,5 @@
 import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -155,6 +156,88 @@ class ObjectiveTests(unittest.TestCase):
                 self.assertIn("first pass", second)
                 self.assertIn(f"reported {remaining}", attempt["diagnostic"])
                 self.assertEqual(lock_in_balance(app).remaining, remaining)
+
+    def test_savi_builds_voxel_flower_brief_and_saves_generated_png(self):
+        request = ("I need you to create a brief for savi to make a flower in the waiting area, "
+                   "provide a referance image too for savi to use remember it needs to follow the worlds voxel design")
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            task_id = objective(app, None, request, runner=self.fail, connection_context="@example/park")
+            history = get_task(app, task_id)
+            attempt = history.attempts[0]
+            self.assertEqual(history.task["prompt"], request)
+            brief = attempt["final_answer"]
+            self.assertNotIn("create a brief for savi", brief.lower())
+            self.assertIn("Match the world's existing voxel scale", brief)
+            self.assertIn("edge of the waiting area", brief)
+            self.assertIn("Player Mode checks", brief)
+            path, = map(Path, json.loads(attempt["savi_references"]))
+            self.assertIn(path.name, brief)
+            self.assertEqual(path.parent.name, task_id)
+            data = path.read_bytes()
+            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(struct.unpack(">II", data[16:24]), (480, 480))
+
+    def test_savi_drafts_distinct_bridge_concepts_and_records_usage(self):
+        calls = []
+
+        def writer(root, prompt, output, timeout, **options):
+            calls.append(options)
+            self.assertIn("bridge across the ravine", prompt)
+            output.write_text(json.dumps({
+                "prompts": ["Build a narrow stone bridge with a passing bay at the midpoint.",
+                            "In Player Mode, verify that two players can pass without falling."],
+                "references": [
+                    {"blocks": [[0, 0, 0, "88aa99"], [1, 0, 0, "88aa99"], [0, 0, 1, "99ccee"]]},
+                    {"blocks": [[0, 0, 0, "aa6666"], [0, 0, 1, "55ccee"]]},
+                    {"blocks": [[99, 0, 0, "000000"]]},
+                ],
+            }), encoding="utf-8")
+            return ProcessResult(0, actual_model="gpt-test", usage={"output_tokens": 212})
+
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            task_id = objective(app, None, "Add a bridge across the ravine in voxel style",
+                                runner=self.fail, connection_context="@example/park", savi_writer=writer)
+            attempt = get_task(app, task_id).attempts[0]
+            self.assertEqual(calls, [{"sandbox": "read-only", "model": None, "images": ()}])
+            self.assertIn("passing bay", attempt["final_answer"])
+            self.assertEqual(attempt["actual_model"], "gpt-test")
+            self.assertEqual(json.loads(attempt["token_usage"]), {"output_tokens": 212})
+            files = list(map(Path, json.loads(attempt["savi_references"])))
+            self.assertEqual(len(files), 2)
+            self.assertNotEqual(files[0].read_bytes(), files[1].read_bytes())
+
+    def test_savi_zen_garden_requests_non_voxel_image(self):
+        request = "Write a brief for Savi for a Zen garden and create a reference image in ink wash style"
+
+        def writer(root, prompt, output, timeout, **options):
+            self.assertIn("ink wash style", prompt)
+            output.write_text(json.dumps({
+                "prompts": ["Build a quiet Zen garden with raked gravel and an accessible viewing path."],
+                "image_prompts": ["Ink wash landscape of a Zen garden with moss, gravel and a viewing path."],
+                "references": [],
+            }), encoding="utf-8")
+            return ProcessResult(0)
+
+        with tempfile.TemporaryDirectory() as temp, patch("astral.savi.generate_reference", return_value=True) as generator:
+            app = Path(temp)
+            task_id = objective(app, None, request, runner=self.fail, connection_context="@example/park", savi_writer=writer)
+            path, image_prompt = generator.call_args.args
+            self.assertEqual(path.name, "savi-reference-1.png")
+            self.assertTrue(image_prompt.startswith("Ink wash"))
+            attempt = get_task(app, task_id).attempts[0]
+            self.assertIn("raked gravel", attempt["final_answer"])
+            self.assertEqual(json.loads(attempt["savi_references"]), [str(path)])
+
+    def test_savi_reports_an_unsupported_reference_request(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            task_id = objective(app, None, "Write a brief for Savi to redesign the HUD and generate a reference image",
+                                runner=self.fail, connection_context="@example/park")
+            attempt = get_task(app, task_id).attempts[0]
+            self.assertIn("No image was generated", attempt["diagnostic"])
+            self.assertEqual(json.loads(attempt["savi_references"]), [])
 
     def test_blocked_spawn_inspection_resumes_with_reference_and_bounded_layout(self):
         with tempfile.TemporaryDirectory() as temp:

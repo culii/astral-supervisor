@@ -3,10 +3,12 @@
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tkinter as tk
 from tkinter import ttk
 
 from .savi import PROMPT_SEPARATOR, lock_in_balance, saved_handoffs
+from .image_clipboard import copy_image, preview_image
 from .spawn import CREDENTIAL, saved_links
 
 
@@ -80,18 +82,26 @@ class SpawnPanel(ttk.Frame):
         ttk.Label(brief, text="Reference images").pack(anchor="w")
         file_list = ttk.Frame(brief)
         file_list.pack(fill="x", pady=(2, 4))
-        self.references = ttk.Treeview(file_list, columns=("file", "status"), show="headings",
-                                       selectmode="extended", height=2)
+        self.preview = ttk.Label(file_list, text="Select an image")
+        self.preview.pack(side="right", padx=(8, 0))
+        self.preview.bind("<Double-1>", self.open_preview)
+        self.preview_photo = None
+        files = ttk.Frame(file_list)
+        files.pack(side="left", fill="x", expand=True)
+        self.references = ttk.Treeview(files, columns=("file", "status"), show="headings",
+                                       selectmode="browse", height=2)
         self.references.heading("file", text="File")
         self.references.heading("status", text="Availability")
-        self.references.column("file", width=130)
-        self.references.column("status", width=98, stretch=False)
-        scroll = ttk.Scrollbar(file_list, orient="vertical", command=self.references.yview)
+        self.references.column("file", width=105)
+        self.references.column("status", width=74, stretch=False)
+        scroll = ttk.Scrollbar(files, orient="vertical", command=self.references.yview)
         scroll.pack(side="right", fill="y")
         self.references.configure(yscrollcommand=scroll.set)
         self.references.pack(fill="x")
-        self.copy_paths = ttk.Button(brief, text="Copy selected paths", command=self.copy_selected_paths)
-        self.copy_paths.pack(anchor="w")
+        self.references.bind("<<TreeviewSelect>>", self.show_preview)
+        self.references.bind("<Double-1>", self.open_preview)
+        self.copy_image = ttk.Button(brief, text="Copy image", command=self.copy_selected_image)
+        self.copy_image.pack(anchor="w")
 
     @property
     def creator(self):
@@ -166,15 +176,58 @@ class SpawnPanel(ttk.Frame):
                                    values=(path.name, "Available" if path.is_file() else "Missing"))
         if not self.paths:
             self.references.insert("", "end", iid="empty", values=("No saved paths", ""))
-        self.copy_paths.configure(state="normal" if self.paths else "disabled")
+        first = next((str(index) for index, path in enumerate(self.paths) if path.is_file()), None)
+        if first is not None:
+            self.references.selection_set(first)
+        self.show_preview()
 
-    def copy_selected_paths(self):
-        paths = [self.paths[int(item)] for item in self.references.selection() if item != "empty"]
-        available = [path for path in paths if path.is_file()]
-        if available:
-            self.copy(" ".join(f'"{path}"' for path in available), "Available reference paths copied.")
-        elif paths:
-            self.copy(None, "The selected reference files are missing.")
+    def selected_path(self):
+        selected = self.references.selection()
+        return self.paths[int(selected[0])] if selected and selected[0] != "empty" else None
+
+    def show_preview(self, _event=None):
+        path = self.selected_path()
+        self.preview_photo = None
+        message = "Select an image"
+        if path and path.is_file():
+            try:
+                self.preview_photo = preview_image(self, path, 104, 74)
+            except (tk.TclError, OSError, subprocess.SubprocessError):
+                message = "Preview unavailable"
+        elif path:
+            self.references.set(self.references.selection()[0], "status", "Missing")
+            message = "Image missing"
+        self.preview.configure(image=self.preview_photo or "", text="" if self.preview_photo else message)
+        self.copy_image.configure(state="normal" if path and path.is_file() else "disabled")
+
+    def open_preview(self, event=None):
+        if event and event.widget is self.references:
+            row = self.references.identify_row(event.y)
+            if not row or row == "empty":
+                return
+            self.references.selection_set(row)
+        path = self.selected_path()
+        if path is None or not path.is_file():
+            return
+        try:
+            image = preview_image(self, path, min(900, self.winfo_screenwidth() - 80),
+                                  min(700, self.winfo_screenheight() - 100))
+        except (tk.TclError, OSError, subprocess.SubprocessError):
+            self.copy(None, "Could not open that image.")
+            return
+        window = tk.Toplevel(self)
+        window.title(path.name)
+        window.transient(self.winfo_toplevel())
+        label = ttk.Label(window, image=image)
+        label.image = image
+        label.pack()
+        window.bind("<Escape>", lambda _: window.destroy())
+        return window
+
+    def copy_selected_image(self):
+        path = self.selected_path()
+        if path and path.is_file() and copy_image(path):
+            self.copy(None, f"Copied {path.name} as an image.")
         else:
-            self.copy(None, "Select the reference images to copy.")
-        self.show_references()
+            self.copy(None, "Could not copy the selected image.")
+            self.show_preview()

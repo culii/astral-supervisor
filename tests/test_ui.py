@@ -113,13 +113,14 @@ class DesktopTests(unittest.TestCase):
 
     def test_spawn_panel_restores_worlds_handoff_and_references(self):
         from astral.savi import lock_in_balance, record_handoff, save_lock_in_balance
+        from astral.savi_image import write_flower_reference
         from astral.spawn import Identity, Join, enroll
 
         directory = self.app / "spawn"
         world, other = "@creator/park", "@other/arena"
         images = tuple(self.app / name for name in ("layout.png", "lighting.png"))
         for path in images:
-            path.touch()
+            write_flower_reference(path)
         identity = Identity("@@builder", {world: "editor"})
         client = Mock()
         client.identity.side_effect = [identity, None, Identity("@@builder", {world: "editor", other: "viewer"}),
@@ -169,9 +170,18 @@ class DesktopTests(unittest.TestCase):
                 page.copy_prompt.invoke()
                 self.assertEqual([call.args[0] for call in copy.call_args_list], [page.prompts[1]] * 2)
                 self.assertEqual(page.brief_status.get(), "Ready to copy")
-                page.references.selection_set("0", "1")
-                page.copy_paths.invoke()
-                copy.assert_called_with(f'"{images[1]}"')
+                page.references.selection_set("0")
+                page.show_preview()
+                page.references.selection_set("1")
+                page.show_preview()
+                self.assertIsNotNone(page.preview_photo)
+                larger = page.open_preview()
+                self.assertGreater(larger.winfo_children()[0].image.width(), page.preview_photo.width())
+                larger.destroy()
+                with patch("astral.spawn_panel.copy_image", return_value=True) as native_copy:
+                    page.copy_image.invoke()
+                native_copy.assert_called_once_with(images[1])
+                self.assertEqual(copy.call_count, 2)
             self.assertEqual(page.references.set("0", "status"), "Missing")
             self.assertEqual(page.references.set("1", "file"), images[1].name)
             page.open_task.invoke()
@@ -260,8 +270,9 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(copy.call_args.args[0].startswith("/lock-in "))
             self.window.copy_brief.invoke()
             self.assertIn("first pass", copy.call_args.args[0])
-            self.window.copy_references.invoke()
-            self.assertEqual(copy.call_args.args[0], f'"{reference.resolve()}"')
+            with patch("astral.ui.copy_image", return_value=True) as native_copy:
+                self.window.copy_references.invoke()
+            native_copy.assert_called_once_with(reference.resolve())
 
     def test_reopened_command_centre_uses_saved_spawn_world(self):
         from astral.storage import list_tasks

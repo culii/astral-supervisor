@@ -227,7 +227,7 @@ class UsageTab(ttk.Frame):
             row_id = f"{attempt['task_id']}:{attempt['number']}"
             self.rows[row_id] = attempt, tokens
             requested = attempt["requested_model"] or (CLI_DEFAULT if attempt["model_reason"] else UNKNOWN)
-            if attempt["objective_stage"] == "Savi handoff":
+            if attempt["objective_stage"] == "Savi handoff" and not attempt["model_provider"]:
                 requested = "Local brief"
             if attempt["objective_stage"] == "Trail spacing":
                 requested = "Local calculation"

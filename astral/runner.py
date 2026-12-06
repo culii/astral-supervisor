@@ -177,7 +177,8 @@ def run_codex(
         with subprocess.Popen(
             command,
             cwd=workspace,
-            env={key: value for key, value in os.environ.items() if not key.upper().startswith("SPAWN_")},
+            env={key: value for key, value in os.environ.items()
+                 if not key.upper().startswith("SPAWN_") and key.upper() != "ASTRAL_IMAGE_API_KEY"},
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,

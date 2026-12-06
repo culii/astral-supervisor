@@ -1,5 +1,6 @@
 """Local Tkinter interface for planning edits and reviewing saved attempts."""
 
+import json
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
@@ -21,6 +22,7 @@ from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
+from .image_clipboard import copy_image
 
 
 BACKGROUND = "#0e1424"
@@ -105,11 +107,13 @@ def configure_style(root: tk.Tk) -> None:
 
 
 class AstralWindow:
-    def __init__(self, root: tk.Tk, app_root: Path, runner: Runner = EDIT_RUNNER, objective_runner=run_codex):
+    def __init__(self, root: tk.Tk, app_root: Path, runner: Runner = EDIT_RUNNER, objective_runner=run_codex,
+                 *, savi_writer=None):
         self.root = root
         self.app_root = app_root
         self.runner = runner
         self.objective_runner = objective_runner
+        self.savi_writer = savi_writer
         self.pending_objective = None
         self.spawn_paste = None
         worlds = sorted(saved_worlds())
@@ -212,8 +216,8 @@ class AstralWindow:
         self.savi_brief = ""
         self.savi_prompt_index = 0
         self.copy_brief = ttk.Button(workflow, text="Copy Savi brief", command=self.copy_savi_brief)
-        self.copy_references = ttk.Button(workflow, text="Copy reference file paths",
-                                          command=self.copy_reference_paths)
+        self.copy_references = ttk.Button(workflow, text="Copy reference image",
+                                          command=self.copy_reference_image)
         card.bind("<Configure>", self.resize_command)
         self.build_recent_tasks()
         self.history_page = ttk.Frame(content, style="App.TFrame")
@@ -509,10 +513,13 @@ class AstralWindow:
             if len(prompts) > 1:
                 self.copy_brief.configure(text=f"Copy Savi prompt {self.savi_prompt_index + 1} of {len(prompts)}")
 
-    def copy_reference_paths(self):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(" ".join(f'"{path}"' for path in self.savi_images))
-        self.status.set("Reference paths copied. Select these images in Savi’s attachment picker.")
+    def copy_reference_image(self):
+        if len(self.savi_images) > 1:
+            self.show_page(self.spawn_page)
+        elif self.savi_images:
+            path = Path(self.savi_images[0])
+            self.status.set(f"Copied {path.name} as an image." if path.is_file() and copy_image(path)
+                            else "Could not copy the reference image.")
 
     def clear_spawn_input(self):
         self.spawn_paste = None
@@ -555,11 +562,11 @@ class AstralWindow:
         task_id = objective(self.app_root, project, request, self.objective_runner,
                             notify=lambda message: self.events.put(("stage", message)),
                             task_id=self.pending_objective, connection_context=context, images=images,
-                            on_started=self.started)
+                            on_started=self.started, savi_writer=self.savi_writer)
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", latest["final_answer"]))
+            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"])))
         pending = task_id if latest["outcome"] == "needs_clarification" else ""
         self.events.put(("clarification", pending))
         return task_id
@@ -600,11 +607,14 @@ class AstralWindow:
                 elif event == "stage":
                     self.workflow.set(value)
                 elif event == "savi_brief":
-                    self.savi_brief = value
-                    count = len(value.split(PROMPT_SEPARATOR))
+                    self.savi_brief, references = value
+                    self.savi_images = tuple(json.loads(references or "[]"))
+                    count = len(self.savi_brief.split(PROMPT_SEPARATOR))
                     self.copy_brief.configure(text=f"Copy Savi prompt 1 of {count}" if count > 1 else "Copy Savi brief")
                     self.copy_brief.pack(anchor="w", pady=(4, 0))
                     if self.savi_images:
+                        self.copy_references.configure(text="View reference images" if len(self.savi_images) > 1
+                                                       else "Copy reference image")
                         self.copy_references.pack(anchor="w", pady=(4, 0))
                 elif event == "spawn_finished":
                     self.active = False
@@ -656,7 +666,7 @@ class AstralWindow:
         latest = next((task for task in rows if task["task_id"] == active_task), rows[0])
         reason = latest["model_reason"]
         stage = latest["objective_stage"] or "Unknown"
-        local = stage in ("Savi handoff", "Trail spacing", "Spawn dev")
+        local = not latest["model_provider"] and stage in ("Savi handoff", "Trail spacing", "Spawn dev")
         provider = latest["model_provider"]
         if not provider and not local:
             if reason and reason.endswith("Supervisor: Claude Code."):
@@ -912,6 +922,6 @@ def launch(app_root: Path) -> None:
         root = tk.Tk()
     except tk.TclError as error:
         raise OSError(f"Could not open the Tkinter window. {error}") from error
-    window = AstralWindow(root, app_root)
+    window = AstralWindow(root, app_root, savi_writer=run_codex)
     window.check_models()
     root.mainloop()

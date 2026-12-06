@@ -162,7 +162,7 @@ def list_attempts(workspace: Path) -> list[sqlite3.Row]:
         return connection.execute(
             """
             SELECT task_id, number, started_at, outcome, requested_model,
-                   actual_model, model_reason, token_usage, objective_stage
+                   actual_model, model_reason, token_usage, objective_stage, model_provider
             FROM attempts
             ORDER BY started_at DESC, number DESC, task_id
             """
@@ -180,7 +180,7 @@ def attempt_verification(attempt: sqlite3.Row, is_edit: bool) -> str:
 
 
 def requested_model_label(attempt: sqlite3.Row) -> str:
-    if attempt["objective_stage"] == "Savi handoff":
+    if attempt["objective_stage"] == "Savi handoff" and not attempt["model_provider"]:
         return "Local brief"
     if attempt["objective_stage"] == "Trail spacing":
         return "Local calculation"

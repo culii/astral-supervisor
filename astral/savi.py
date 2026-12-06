@@ -5,15 +5,38 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import tempfile
 from uuid import uuid4
 
-from .models import ModelSelection
+from .models import ModelSelection, load_models
+from .savi_image import generate_reference, write_flower_reference, write_voxel_reference
 from .spawn import CREDENTIAL, WORLD, saved_worlds
 from .storage import connect
 from .tasks import start_attempt, utc_now
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
+IMAGE_REQUEST = re.compile(
+    r"\b(?:and\s+)?(?:generate|create|make|provide|include|add|draw)\s+(?:\w+\s+){0,4}"
+    r"(?:refer[ea]nce image|concept image|visual refer[ea]nce)\b", re.I,
+)
+
+
+def build_scope(request):
+    request = re.sub(r"^\s*(?:please\s+)?(?:i (?:need|want) you to\s+)?"
+                     r"(?:(?:create|write|prepare|make)\s+(?:a\s+)?(?:brief|prompt)\s+for\s+savi\s+to\s+"
+                     r"|(?:ask|tell)\s+savi\s+to\s+)", "", request, flags=re.I)
+    image_request = IMAGE_REQUEST.search(request)
+    if image_request:
+        request = IMAGE_REQUEST.sub("", request)
+        request = re.sub(r"[ ,]+(?:too|as well)\b(?:\s+for Savi to use)?", " ", request, flags=re.I)
+        request = re.sub(r",\s*remember\s+", ". ", request, flags=re.I)
+    return request.strip(" ,"), bool(image_request)
+
+
+def voxel_flower(request):
+    return (re.search(r"\b(?:make|build|add|create|place|design)\b[^.!?]{0,90}\b(?:flower|blossom)\b", request, re.I)
+            and re.search(r"\bvoxel\b", request, re.I))
 
 
 @dataclass(frozen=True)
@@ -82,7 +105,8 @@ def savi_route(request, connection_context, *, use_saved_world=False):
         return "You asked for a Savi handoff."
     if re.search(r"\b(?:use codex|with codex|via codex|use astral to edit)\b", text):
         return None
-    if re.match(r"^\s*(?:what|why|how|explain|describe|summarize|join|play|publish|deploy|push)\b", text):
+    if re.match(r"^\s*(?:(?:can|could|would) you\s+|please\s+)?"
+                r"(?:what|why|how|explain|describe|summarize|join|play|publish|deploy|push)\b", text):
         return None
     if re.search(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|yaml|yml|json|md|css|html)\b", text):
         return None
@@ -91,12 +115,12 @@ def savi_route(request, connection_context, *, use_saved_world=False):
                           r"islands?|players?|multiplayer|leaderboard|inventory|hud|boss|npc|respawn|"
                           r"music|sprites?|covers?|textures?|art|assets?|voice|score|rounds?)\w*\b", text)
     if in_spawn or (game_work and use_saved_world and saved_worlds()):
-        return "Savi can work in the Spawn build room and is included with Spawn. Drafting this handoff uses no Codex tokens."
+        return "Savi can work in the Spawn build room and is included with Spawn."
     return None
 
 
 def make_prompts(request, target, images, balance):
-    request = re.sub(r"^\s*(?:ask|tell) savi to\s+", "", request, count=1, flags=re.I)
+    request, _ = build_scope(request)
     domains = sum(bool(re.search(pattern, request, re.I)) for pattern in (
         r"\b(?:terrain|level design|map|lighting|art|assets|visuals)\b",
         r"\b(?:multiplayer|matchmaking|networking|synchronization)\b",
@@ -124,7 +148,23 @@ def make_prompts(request, target, images, balance):
         names = ", ".join(CREDENTIAL.sub("[redacted]", Path(image).name) for image in images)
         references = (f"\n\nImage references to attach in chat: {names}. "
                       "Use them to guide the requested visual changes and preserve the rest of the current world.")
-    objective = f"Target world: {target}\n\nObjective\n{request}"
+    if voxel_flower(request):
+        location = "waiting area" if re.search(r"\bwaiting area\b", request, re.I) else None
+        placement = ("Place it at the edge of the waiting area where it can be seen without narrowing the walkway."
+                     if location else "Use the placement requested below and keep the player route clear.")
+        flower = (
+            "Build a decorative voxel flower in the dev build. Use a stepped block silhouette, a green stem "
+            "with two leaves, and a compact cluster of petals around a contrasting centre. Match the world's "
+            f"existing voxel scale, palette and materials. {placement} Leave existing gameplay and props intact."
+        )
+        objective = (f"Target world: {target}\n\nBuild\n{flower}\n\nPlacement and constraints from the creator\n"
+                     f"{request}\n\nPlayer Mode checks\nWalk through the area along the usual route. Confirm the "
+                     "flower is visible, has no floating blocks, and leaves movement and spawn paths clear. "
+                     "Report where it was placed and what to inspect before publishing.")
+        return (objective + references,), advice
+    objective = (f"Target world: {target}\n\nBuild objective\n{request or 'Confirm the desired build with the creator.'}"
+                 "\n\nScope\nInspect the current dev build and matching assets. Implement the smallest change "
+                 "that satisfies the objective and reuse established materials and mechanics.")
     if phased:
         lock_in = major and balance is not None and balance.remaining > 0
         first_pass = ("Use this deeper pass to resolve the dependencies and implement the core build in dev. "
@@ -137,33 +177,149 @@ def make_prompts(request, target, images, balance):
         if lock_in:
             first = "/lock-in " + first
         return (first, second), advice
-    return (f"{objective}{references}\n\nMake the requested change in the dev build. Preserve unrelated mechanics "
-            "and assets. Tell me what to check in Player Mode before publishing.",), advice
+    return (f"{objective}{references}\n\nPlayer Mode checks\nTest the affected area or mechanic from a player's "
+            "starting position. Report what changed, how to reproduce the check, and what still needs verification "
+            "before publishing.",), advice
 
 
-def record_handoff(app, project, request, reason, connection_context, notify, *, images=()):
+def draft_handoff(writer, app, request, target, images, balance, model):
+    prompt = (
+        "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
+        "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
+        "constraints, and Player Mode acceptance checks. Preserve explicit details. Label assumptions and "
+        "avoid claiming to have inspected or changed the world. Work in dev and leave publishing to the creator. "
+        "Use one prompt for focused work and up to three sequential prompts for distinct passes. "
+        "Use plain language. Recommend ordinary prompts and never include a /lock-in command. "
+        "Return valid JSON only with keys prompts (array of 1-3 nonempty strings directed to Savi), "
+        "image_prompts, and references. "
+        "For requested images, or visual assets where a concept would materially help, describe up to 3 "
+        "distinct compositions in image_prompts, an array of standalone image-generation prompt strings. "
+        "Follow the creator's requested medium, palette, mood, viewpoint and subject. For example, a Zen garden "
+        "can be a natural landscape concept or an overhead design as requested. Do not assume voxel art. "
+        "Only when the user asks for voxel art, you may also provide offline voxel equivalents in references: "
+        "an array of objects each with a short "
+        "label and blocks. blocks is an array of 1-220 entries [x,y,z,\"RRGGBB\"] with integer x and y from "
+        "-4 to 4 and z from 0 to 10. Use [] when images are unnecessary. Choose a recognizable silhouette "
+        "and style suited to the objective. Attached images, if any, are visual context. "
+        "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
+        + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None})
+    )
+    result = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="astral-savi-") as directory:
+            answer = Path(directory) / "brief.json"
+            result = writer(app, prompt, answer, 300, sandbox="read-only", model=model,
+                            images=tuple(Path(path) for path in images if Path(path).is_file()))
+            if result.exit_code or result.timed_out or result.tool_failure:
+                return None, result
+            data = json.loads(answer.read_text(encoding="utf-8-sig"))
+        prompts = data["prompts"]
+        if not isinstance(prompts, list) or not 1 <= len(prompts) <= 3 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
+            or item.lstrip().lower().startswith("/lock-in") for item in prompts
+        ):
+            return None, result
+        return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
+                data.get("image_prompts"), data.get("references")), result
+    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+        return None, result
+
+
+def render_references(app, task_id, plans):
+    paths = []
+    if not isinstance(plans, list):
+        return paths
+    for index, plan in enumerate(plans[:3], start=1):
+        try:
+            blocks = plan["blocks"]
+            if not isinstance(blocks, list) or not 1 <= len(blocks) <= 220:
+                continue
+            voxels = {}
+            for x, y, z, color in blocks:
+                if (any(type(value) is not int for value in (x, y, z)) or not (-4 <= x <= 4 and -4 <= y <= 4
+                    and 0 <= z <= 10) or not isinstance(color, str) or not re.fullmatch(r"[0-9a-fA-F]{6}", color)):
+                    raise ValueError
+                voxels[x, y, z] = tuple(bytes.fromhex(color))
+            path = Path(app).resolve() / ".astral" / "references" / task_id / f"savi-concept-{index}.png"
+            write_voxel_reference(path, voxels)
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+        paths.append(str(path))
+    return paths
+
+
+def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or "")) or saved_worlds())
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
     images = tuple(str(Path(image).resolve()) for image in images if not CREDENTIAL.search(str(image)))
+    task_id = uuid4().hex
+    scope, image_requested = build_scope(request)
     creator = target[1:].split("/", 1)[0].lower() if WORLD.fullmatch(target) else None
     balance = lock_in_balance(app, creator) if creator else None
-    prompts, advice = make_prompts(request.replace(PROMPT_SEPARATOR, "\n\n"), target, images, balance)
-    brief = PROMPT_SEPARATOR.join(prompts)
-    task_id = uuid4().hex
+    model = load_models(app)[0] if writer else None
+    selection = ModelSelection(model, reason)
     with closing(connect(app, create=True)) as db, db:
         db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
                    (task_id, str(Path(project or app).resolve()), request))
-        start_attempt(db, task_id, 1, ModelSelection(None, reason))
+        start_attempt(db, task_id, 1, selection)
+        db.execute("UPDATE attempts SET objective_stage='Savi handoff', model_provider=? WHERE task_id=?",
+                   ("Codex" if writer else None, task_id))
+    drafted = result = None
+    if writer:
+        notify("Drafting the Savi brief and any visual references…")
+        drafted, result = draft_handoff(writer, app.resolve(), request, target, images, balance, model)
+    reference_note = ""
+    concepts = []
+    image_prompts = drafted[1] if drafted else None
+    if isinstance(image_prompts, list):
+        for index, image_prompt in enumerate(image_prompts[:3], start=1):
+            if not isinstance(image_prompt, str) or not image_prompt.strip() or len(image_prompt) > 4000:
+                continue
+            path = Path(app).resolve() / ".astral" / "references" / task_id / f"savi-reference-{index}.png"
+            if generate_reference(path, CREDENTIAL.sub("[redacted]", image_prompt)):
+                concepts.append(str(path))
+    if concepts:
+        images += tuple(concepts)
+        reference_note = f"Saved {len(concepts)} generated reference image(s)."
+    elif drafted and re.search(r"\bvoxel\b", scope, re.I) and (voxels := render_references(app, task_id, drafted[2])):
+        images += tuple(voxels)
+        reference_note = f"Saved {len(voxels)} local voxel concept image(s)."
+    elif image_requested and voxel_flower(scope):
+        path = Path(app).resolve() / ".astral" / "references" / task_id / "voxel-flower.png"
+        try:
+            write_flower_reference(path)
+        except OSError:
+            reference_note = "Could not save the generated voxel reference image."
+        else:
+            images += (str(path),)
+            reference_note = "Generated voxel-flower.png as a concept reference."
+    elif image_requested or image_prompts:
+        reference_note = ("No image was generated. Set ASTRAL_IMAGE_API_KEY to enable general image generation, "
+                          "or attach your own reference in Overview.")
+    if drafted:
+        prompts = [f"Target world: {target}\n\n{item}" for item in drafted[0]]
+        if images:
+            prompts[0] += "\n\nAttach in Savi chat: " + ", ".join(Path(path).name for path in images)
+        advice = "Review the prepared prompts before pasting them into Savi."
+    else:
+        prompts, advice = make_prompts(request.replace(PROMPT_SEPARATOR, "\n\n"), target, images, balance)
+        if writer:
+            advice = "Model drafting was unavailable or returned an invalid brief. Saved a basic local draft. " + advice
+    brief = PROMPT_SEPARATOR.join(prompts)
+    diagnostic = " ".join(filter(None, (reason, advice, reference_note)))
+    with closing(connect(app, create=True)) as db, db:
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', finished_at=?,
                    outcome='handoff_recommended', final_answer=?, diagnostic=?, verification='not run',
-                   savi_world=?, savi_references=?
+                   savi_world=?, savi_references=?, actual_model=?, token_usage=?, exit_code=?
                    WHERE task_id=? AND number=1""",
-                   (utc_now(), brief, f"{reason} {advice}", target if WORLD.fullmatch(target) else None,
-                    json.dumps(images), task_id))
+                   (utc_now(), brief, diagnostic, target if WORLD.fullmatch(target) else None,
+                    json.dumps(images), result.actual_model if result else None,
+                    json.dumps(result.usage) if result and result.usage else None,
+                    result.exit_code if result else None, task_id))
     next_step = ("Copy the brief into your Savi chat in Spawn." if len(prompts) == 1
                  else f"Copy the {len(prompts)} Savi prompts in order, after reviewing each pass.")
     if images:
         next_step += " Attach the selected reference images in Spawn."
-    notify(f"Savi recommended\n{reason}\n{advice}\n\n{next_step}")
+    notify(f"Savi recommended\n{diagnostic}\n\n{next_step}")
     return task_id

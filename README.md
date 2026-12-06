@@ -42,9 +42,16 @@ a deeper Lock In for larger builds. Spawn confirms availability and you start
 Lock In in Savi chat.
 
 Open **Spawn & Savi** to see saved provider links and the latest handoff for a
-world. Select a prompt to copy it again, or select available image references
-to copy their paths. Paste the prompt and attach the images in Savi chat.
+world. Select a prompt to copy it again. Select a reference to preview it,
+double-click it to enlarge it, or use **Copy image** to paste it into Savi chat.
 The Lock-in card uses the creator report for the selected world's owner.
+The desktop app uses a read-only Codex call to draft a task-specific brief and
+describe up to three visual references when useful. General image generation
+uses the separate OpenAI Images API. Set `ASTRAL_IMAGE_API_KEY` in the
+environment before launching Astral to enable API image requests and their
+associated API charges. Set `ASTRAL_IMAGE_MODEL` to change the image model.
+Voxel concepts can also be rendered locally. Astral records reported drafting
+usage, falls back to a basic brief if drafting fails, and reports missing images.
 
 Start new work in **Overview → Command Centre**. In **Tasks**, select a saved
 task to inspect each attempt’s verification, answer, and diff. The UI uses the
