@@ -18,9 +18,10 @@ from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 
 
-BACKGROUND = "#111722"
-PANEL = "#1b2433"
-INPUT = "#131c2b"
+BACKGROUND = "#0e1424"
+CHROME = "#121c2e"
+PANEL = "#18243a"
+INPUT = "#10192a"
 TEXT = "#edf2fa"
 MUTED = "#a9b9cf"
 ACCENT = "#b9a9ff"
@@ -65,6 +66,13 @@ def configure_style(root: tk.Tk) -> None:
         arrowcolor=MUTED, selectbackground="#4d3f75", selectforeground=TEXT,
     )
     style.configure("App.TFrame", background=BACKGROUND)
+    style.configure("Chrome.TFrame", background=CHROME)
+    style.configure("Chrome.TLabel", background=CHROME)
+    style.configure("Wordmark.TLabel", background=CHROME, font=("Segoe UI", 17, "bold"))
+    style.configure("Caption.TLabel", background=CHROME, foreground=MUTED, font=("Segoe UI", 9))
+    style.configure("Badge.TLabel", background="#153629", foreground="#86e4b2", padding=(9, 4))
+    style.configure("Nav.TButton", background=CHROME, anchor="w", padding=(13, 10), borderwidth=0)
+    style.map("Nav.TButton", background=[("selected", "#2c3452"), ("active", "#232e46")])
     style.configure("Title.TLabel", background=BACKGROUND, font=("Segoe UI", 25, "bold"))
     style.configure("Status.TLabel", background=BACKGROUND, foreground=MUTED)
     style.configure("Heading.TLabel", font=("Segoe UI", 13, "bold"))
@@ -73,7 +81,12 @@ def configure_style(root: tk.Tk) -> None:
     style.configure("Submit.TButton", background="#6853ad", foreground="#ffffff",
                     padding=(12, 9), font=("Segoe UI", 10, "bold"))
     style.map("Submit.TButton", background=[("disabled", BORDER), ("active", "#7964bf")])
-    style.map("TButton", foreground=[("disabled", MUTED)])
+    style.map("TButton", background=[("disabled", INPUT), ("active", BORDER)],
+              foreground=[("disabled", MUTED)])
+    for orientation in ("Vertical", "Horizontal"):
+        scrollbar = f"{orientation}.TScrollbar"
+        style.configure(scrollbar, background=BORDER, troughcolor=INPUT, gripcount=0)
+        style.map(scrollbar, background=[("disabled", PANEL), ("active", ACCENT)])
     style.configure("Treeview", background=INPUT, rowheight=29)
     style.configure("Treeview.Heading", background=PANEL, foreground=MUTED, padding=5)
     style.map("Treeview", background=[("selected", "#4d3f75")], foreground=[("selected", TEXT)])
@@ -108,16 +121,36 @@ class AstralWindow:
         root.minsize(900, 730)
         root.configure(background=BACKGROUND)
         configure_style(root)
-        page = ttk.Frame(root, style="App.TFrame", padding=(22, 14, 22, 12))
-        page.pack(fill="both", expand=True)
-        page.columnconfigure(0, weight=1)
-        page.rowconfigure(1, weight=1)
-        ttk.Label(page, text="Astral", style="Title.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 10)
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(1, weight=1)
+        header = ttk.Frame(root, style="Chrome.TFrame", padding=(16, 11))
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 1))
+        header.columnconfigure(2, weight=1)
+        brand = ttk.Frame(header, style="Chrome.TFrame")
+        brand.grid(row=0, column=0, sticky="w")
+        ttk.Label(brand, text="ASTRAL", style="Wordmark.TLabel").pack(anchor="w")
+        ttk.Label(brand, text="DEVELOPMENT CONTROL SYSTEM", style="Caption.TLabel").pack(anchor="w")
+        orchestrator = ttk.Frame(header, style="Chrome.TFrame")
+        orchestrator.grid(row=0, column=1, padx=(36, 12))
+        ttk.Label(orchestrator, text="Orchestrator", style="Chrome.TLabel").pack(side="left", padx=(0, 8))
+        ttk.Label(header, text="Supervisor running", style="Badge.TLabel").grid(row=0, column=3)
+
+        sidebar = ttk.Frame(root, style="Chrome.TFrame", padding=(10, 16), width=184)
+        sidebar.grid(row=1, column=0, sticky="ns")
+        sidebar.grid_propagate(False)
+        sidebar.columnconfigure(0, weight=1)
+        ttk.Label(sidebar, text="WORKSPACE", style="Caption.TLabel").grid(
+            row=0, column=0, sticky="w", padx=10, pady=(0, 8),
         )
-        self.navigation = ttk.Notebook(page)
-        self.navigation.grid(row=1, column=0, sticky="nsew")
-        self.command = ttk.Frame(self.navigation, padding=20, style="App.TFrame")
+        content = ttk.Frame(root, style="App.TFrame", padding=(18, 13, 18, 12))
+        content.grid(row=1, column=1, sticky="nsew")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(1, weight=1)
+        self.page_title = tk.StringVar(root)
+        ttk.Label(content, textvariable=self.page_title, style="Title.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 8),
+        )
+        self.command = ttk.Frame(content, style="App.TFrame")
         self.command.columnconfigure(0, weight=1)
         card = ttk.Frame(self.command, padding=18)
         card.grid(row=0, column=0, sticky="ew")
@@ -128,7 +161,8 @@ class AstralWindow:
         self.objective_input.configure(undo=False)
         objective_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=10)
         self.spawn_status = tk.StringVar(root, f"Saved Spawn worlds: {', '.join(worlds)}" if worlds else "")
-        ttk.Label(card, textvariable=self.spawn_status, wraplength=750).grid(row=5, column=0, columnspan=2, sticky="w")
+        self.spawn_label = ttk.Label(card, textvariable=self.spawn_status)
+        self.spawn_label.grid(row=5, column=0, columnspan=2, sticky="w")
         ttk.Label(card, text="Local project (optional for a linked Spawn world)").grid(row=2, column=0, sticky="w")
         ttk.Entry(card, textvariable=self.project).grid(row=3, column=0, sticky="ew")
         ttk.Button(card, text="Browse…", command=self.browse).grid(row=3, column=1, padx=(6, 0))
@@ -139,7 +173,8 @@ class AstralWindow:
         ttk.Button(extras, text="Attach images…", command=self.attach_images).pack(side="left")
         ttk.Button(extras, text="Clear images", command=self.clear_images).pack(side="left", padx=6)
         self.image_status = tk.StringVar(root, "No reference images")
-        ttk.Label(extras, textvariable=self.image_status, wraplength=600).pack(side="left")
+        self.image_label = ttk.Label(extras, textvariable=self.image_status)
+        self.image_label.pack(side="left", fill="x", expand=True)
         ttk.Button(card, text="Update Lock-ins…", command=self.update_lock_ins).grid(row=7, column=0, sticky="w", pady=4)
         self.lock_in_status = tk.StringVar(root)
         ttk.Label(card, textvariable=self.lock_in_status).grid(row=8, column=0, columnspan=2, sticky="w")
@@ -148,27 +183,57 @@ class AstralWindow:
         workflow.grid(row=1, column=0, sticky="ew", pady=12)
         ttk.Label(workflow, text="Current workflow", style="Heading.TLabel").pack(anchor="w")
         self.workflow = tk.StringVar(root, "Ready for an objective.")
-        ttk.Label(workflow, textvariable=self.workflow, wraplength=780, justify="left").pack(anchor="w", pady=6)
+        self.workflow_label = ttk.Label(workflow, textvariable=self.workflow, justify="left")
+        self.workflow_label.pack(anchor="w", pady=6)
         self.savi_brief = ""
         self.savi_prompt_index = 0
         self.copy_brief = ttk.Button(workflow, text="Copy Savi brief", command=self.copy_savi_brief)
         self.copy_references = ttk.Button(workflow, text="Copy reference file paths",
                                           command=self.copy_reference_paths)
-        self.navigation.add(self.command, text="Command Centre")
-        self.history_page = ttk.Frame(self.navigation, style="App.TFrame", padding=(0, 10, 0, 0))
+        self.command.bind("<Configure>", self.resize_command)
+        self.history_page = ttk.Frame(content, style="App.TFrame")
         self.history_page.columnconfigure(0, weight=1)
         self.history_page.rowconfigure(0, weight=1)
         self.build_history(self.history_page)
-        self.usage_tab = UsageTab(self.navigation, app_root, self.open_saved_attempt)
-        self.navigation.add(self.history_page, text="Task History")
-        self.navigation.add(self.usage_tab, text="Agents & Usage")
-        self.navigation.bind("<<NotebookTabChanged>>", self.tab_changed)
-        ttk.Label(page, textvariable=self.status, style="Status.TLabel", wraplength=840).grid(
-            row=2, column=0, sticky="w", pady=(8, 0)
-        )
+        self.usage_tab = UsageTab(content, app_root, self.open_saved_attempt)
+        self.usage_tab.build_header_selector(orchestrator)
+        destinations = {
+            self.command: ("Overview", "Command Centre"),
+            self.usage_tab: ("Agents", "Agents & Usage"),
+            self.history_page: ("Tasks", "Task History"),
+        }
+        self.page_titles = {view: title for view, (_, title) in destinations.items()}
+        self.nav_buttons = {}
+        for row, (view, (label, _)) in enumerate(destinations.items(), start=1):
+            button = ttk.Button(sidebar, text=label, style="Nav.TButton", command=lambda view=view: self.show_page(view))
+            button.grid(row=row, column=0, sticky="ew", pady=(0, 4))
+            self.nav_buttons[view] = button
+        self.current_page = None
+        self.show_page(self.command)
+        footer = ttk.Label(root, textvariable=self.status, style="Status.TLabel", padding=(16, 6))
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew")
+        footer.bind("<Configure>", lambda event: footer.configure(wraplength=max(1, event.width - 32)))
         self.refresh_history()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_job = root.after(70, self.poll_events)
+
+    def resize_command(self, event):
+        self.spawn_label.configure(wraplength=max(1, event.width - 36))
+        self.workflow_label.configure(wraplength=max(1, event.width - 36))
+        self.image_label.configure(wraplength=max(1, event.width - 280))
+
+    def show_page(self, view):
+        if view == self.current_page:
+            return
+        if self.current_page is not None:
+            self.current_page.grid_remove()
+            self.nav_buttons[self.current_page].state(["!selected"])
+        self.current_page = view
+        view.grid(row=1, column=0, sticky="nsew")
+        self.nav_buttons[view].state(["selected"])
+        self.page_title.set(self.page_titles[view])
+        if view == self.usage_tab:
+            self.usage_tab.refresh()
 
     def build_history(self, parent):
         panel = ttk.Frame(parent, padding=14)
@@ -189,15 +254,17 @@ class AstralWindow:
         self.tasks.heading("status", text="Status")
         self.tasks.heading("updated", text="Updated (UTC)")
         self.tasks.heading("model", text="Model (requested)")
-        self.tasks.column("request", width=375, minwidth=160)
-        self.tasks.column("project", width=180, minwidth=100)
-        self.tasks.column("status", width=100, minwidth=70)
+        self.tasks.column("request", width=166, minwidth=160)
+        self.tasks.column("project", width=110, minwidth=100)
+        self.tasks.column("status", width=92, minwidth=70)
         self.tasks.column("updated", width=147, minwidth=126, stretch=False)
-        self.tasks.column("model", width=145, minwidth=98)
+        self.tasks.column("model", width=110, minwidth=98)
         self.tasks.grid(row=0, column=0, sticky="ew")
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tasks.yview)
         scroll.grid(row=0, column=1, sticky="ns")
-        self.tasks.configure(yscrollcommand=scroll.set)
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tasks.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.tasks.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
         self.tasks.bind("<<TreeviewSelect>>", self.task_selected)
 
         ttk.Label(panel, text="Saved result", style="Heading.TLabel").grid(row=2, column=0, sticky="w")
@@ -449,29 +516,35 @@ class AstralWindow:
                     if value:
                         self.objective_input.delete("1.0", "end")
                 elif event == "running":
-                    self.refresh_history(value, announce=True)
+                    self.refresh_after_worker(value)
                 else:
                     self.active = False
                     self.set_form_state("normal")
                     if event == "error":
                         self.refresh_history()
                         self.status.set(value)
-                        if self.navigation.select() == str(self.command):
-                            self.workflow.set(value)
+                        self.workflow.set(value)
                     else:
-                        self.refresh_history(value, announce=True)
+                        self.refresh_after_worker(value)
         except Empty:
             pass
         self.poll_job = self.root.after(70, self.poll_events)
 
-    def refresh_history(self, task_id: str | None = None, *, announce: bool = False):
-        self.tab_changed()
+    def refresh_after_worker(self, task_id):
+        self.refresh_history(task_id, announce=True, keep_selection=self.current_page == self.history_page)
+
+    def refresh_history(self, task_id: str | None = None, *, announce: bool = False, keep_selection: bool = False):
+        if self.current_page == self.usage_tab:
+            self.usage_tab.refresh()
         try:
             rows = list_tasks(self.app_root)
         except (OSError, sqlite3.Error) as error:
             self.status.set(f"Could not load task history. {error}")
             return
         selected = self.tasks.selection()
+        announced_task = task_id
+        if keep_selection and selected:
+            task_id = selected[0]
         task_id = task_id or (selected[0] if selected else None)
         self.tasks.delete(*self.tasks.get_children())
         for task in rows:
@@ -496,19 +569,15 @@ class AstralWindow:
         self.tasks.selection_set(task_id)
         self.tasks.see(task_id)
         self.load_task(task_id)
-        if announce and self.history is not None:
-            latest = self.history.attempts[-1]
-            status = f"Task {task_id} · {latest['outcome']}"
+        if announce and announced_task and self.tasks.exists(announced_task):
+            latest = next(task for task in rows if task["task_id"] == announced_task)
+            status = f"Task {announced_task} · {latest['outcome']}"
             if latest["diagnostic"]:
                 status += f" — {latest['diagnostic']}"
             self.status.set(status)
 
-    def tab_changed(self, _event=None):
-        if self.navigation.select() == str(self.usage_tab):
-            self.usage_tab.refresh()
-
     def open_saved_attempt(self, task_id: str, number: int):
-        self.navigation.select(self.history_page)
+        self.show_page(self.history_page)
         self.refresh_history(task_id)
         if self.history is not None and self.history.task["task_id"] == task_id:
             for index, attempt in enumerate(self.history.attempts):
@@ -526,6 +595,10 @@ class AstralWindow:
 
     def load_task(self, task_id: str):
         previous_id = self.history.task["task_id"] if self.history is not None else None
+        index = self.attempt_picker.current()
+        previous_number = None
+        if previous_id == task_id and 0 <= index < len(self.history.attempts) - 1:
+            previous_number = self.history.attempts[index]["number"]
         try:
             self.history = get_task(self.app_root, task_id)
         except (OSError, sqlite3.Error) as error:
@@ -540,7 +613,10 @@ class AstralWindow:
         self.attempt_picker.configure(values=[
             f"Attempt {attempt['number']} · {attempt['outcome']}" for attempt in self.history.attempts
         ])
-        self.attempt_picker.current(len(self.history.attempts) - 1)
+        self.attempt_picker.current(next(
+            (index for index, attempt in enumerate(self.history.attempts) if attempt["number"] == previous_number),
+            len(self.history.attempts) - 1,
+        ))
         self.show_attempt()
         self.update_retry_controls()
 

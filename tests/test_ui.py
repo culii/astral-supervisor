@@ -73,13 +73,13 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
 
     def open_usage(self):
-        self.window.navigation.select(self.window.usage_tab)
+        self.window.nav_buttons[self.window.usage_tab].invoke()
         self.root.update()
         return self.window.usage_tab
 
     def test_command_centre_submission(self):
         self.open_window(self.fail)
-        self.assertEqual(self.window.navigation.select(), str(self.window.command))
+        self.assertEqual(self.window.current_page, self.window.command)
         def worker(root, prompt, output, timeout, *, sandbox, model):
             self.assertEqual(sandbox, "workspace-write")
             self.target.write_text("# Example\nReady for review\n", encoding="utf-8")
@@ -135,6 +135,32 @@ class DesktopTests(unittest.TestCase):
         saved = load_supervisor(self.app)
         self.assertEqual((saved.provider, saved.model), ("claude", "sonnet"))
         self.assertIn("Claude Code", panel.supervisor_status.get())
+        self.assertEqual(panel.header_model.get(), "Claude Code · sonnet")
+        panel.update_supervisor_choices(("gpt-example",))
+        panel.header_model.set("gpt-example")
+        panel.header_picker.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.assertEqual(panel.supervisor_provider.get(), "Codex")
+        self.assertEqual(panel.supervisor_model.get(), "gpt-example")
+        self.destroy()
+        self.open_window(self.fail)
+        self.assertEqual(self.window.usage_tab.header_model.get(), "gpt-example")
+        self.assertEqual(self.window.usage_tab.supervisor_model.get(), "gpt-example")
+
+    def test_sidebar_keeps_objective_draft_and_images(self):
+        self.open_window(self.fail)
+        self.fill_objective()
+        draft = self.window.objective_input.get("1.0", "end-1c")
+        reference = self.app / "reference.png"
+        reference.touch()
+        with patch("astral.ui.filedialog.askopenfilenames", return_value=(str(reference),)):
+            self.window.attach_images()
+        self.open_usage()
+        self.window.nav_buttons[self.window.history_page].invoke()
+        self.window.nav_buttons[self.window.command].invoke()
+        self.assertEqual(self.window.objective_input.get("1.0", "end-1c"), draft)
+        self.assertEqual(self.window.images, (reference.resolve(),))
+        self.assertTrue(self.window.nav_buttons[self.window.command].instate(["selected"]))
 
     def test_savi_attachment_and_lock_in_prompt_sequence(self):
         from astral.savi import save_lock_in_balance
@@ -235,11 +261,14 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
         usage.open_button.invoke()
         self.root.update()
-        self.assertEqual(self.window.navigation.select(), str(self.window.history_page))
-        self.assertEqual(self.window.navigation.tab(self.window.history_page, "text"), "Task History")
+        self.assertEqual(self.window.current_page, self.window.history_page)
+        self.assertEqual(self.window.page_title.get(), "Task History")
         self.assertEqual(self.window.tasks.selection(), ("retried",))
         self.assertEqual(self.window.attempt_picker.current(), 0)
         self.assertIn("First answer", self.window.answer.get("1.0", "end"))
+        self.window.nav_buttons[self.window.command].invoke()
+        self.window.nav_buttons[self.window.history_page].invoke()
+        self.assertEqual(self.window.attempt_picker.current(), 0)
 
     def test_empty_usage_and_reported_zero_after_refresh(self):
         self.open_window(self.fail)
@@ -295,6 +324,9 @@ class DesktopTests(unittest.TestCase):
         try:
             self.pump_until(lambda: ready.is_set() and "Edit · gpt-preview" in self.window.workflow.get())
             self.assertTrue(self.window.objective_button.instate(["disabled"]))
+            self.open_usage()
+            self.window.nav_buttons[self.window.command].invoke()
+            self.assertTrue(self.window.active)
             self.window.objective_button.invoke()
             self.assertEqual(received, [(self.repo, "gpt-preview")])
         finally:

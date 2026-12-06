@@ -53,14 +53,16 @@ class UsageTab(ttk.Frame):
         ttk.Label(routes, textvariable=self.stronger).pack(anchor="w")
         ttk.Label(routes, text="Model IDs are routing preferences.").pack(anchor="w", pady=(5, 0))
         ttk.Label(routes, textvariable=self.settings_error, wraplength=400).pack(anchor="w")
-        ttk.Label(routes, textvariable=self.catalog, wraplength=430, justify="left").pack(anchor="w", pady=(5, 0))
+        catalog_label = ttk.Label(routes, textvariable=self.catalog, justify="left")
+        catalog_label.pack(anchor="w", pady=(5, 0))
+        routes.bind("<Configure>", lambda event: catalog_label.configure(wraplength=max(1, event.width - 28)))
         self.build_supervisor(routes)
 
         summary = ttk.Frame(self, padding=14)
         summary.grid(row=0, column=1, sticky="nsew", padx=(7, 0), pady=(0, 10))
         ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
-        ttk.Label(summary, text="Subscription quota / remaining allowance: Unknown").pack(
+        ttk.Label(summary, text="Subscription quota / remaining allowance: Unknown", wraplength=230).pack(
             anchor="w", pady=(5, 0)
         )
 
@@ -86,6 +88,7 @@ class UsageTab(ttk.Frame):
             selection = Supervisor()
             status = str(error)
         self.supervisor_status = tk.StringVar(self, status or self.supervisor_label(selection))
+        self.saved_supervisor = selection
         self.supervisor_provider = tk.StringVar(self, PROVIDERS[selection.provider].label)
         self.supervisor_model = tk.StringVar(self, selection.model or "")
         self.supervisor_catalog = ()
@@ -100,13 +103,40 @@ class UsageTab(ttk.Frame):
         providers.bind("<<ComboboxSelected>>", lambda _: self.update_supervisor_choices(self.supervisor_catalog))
         self.supervisor_picker = ttk.Combobox(row, textvariable=self.supervisor_model, width=20)
         self.supervisor_picker.grid(row=1, column=1, sticky="ew", padx=4)
-        ttk.Button(row, text="Save supervisor", command=self.save_supervisor).grid(row=1, column=2)
+        ttk.Button(row, text="Save supervisor", command=self.save_supervisor).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(6, 0),
+        )
         row.columnconfigure(1, weight=1)
+
+    def build_header_selector(self, parent):
+        self.header_model = tk.StringVar(self)
+        self.header_picker = ttk.Combobox(parent, textvariable=self.header_model, width=29, state="readonly")
+        self.header_picker.pack(side="left")
+        self.header_picker.bind("<<ComboboxSelected>>", self.save_header_supervisor)
+        self.update_header_choices()
+
+    def update_header_choices(self):
+        choices = {"Astra (Default)": Supervisor()}
+        choices.update((model, Supervisor("codex", model)) for model in self.supervisor_catalog)
+        choices["Claude Code (Default)"] = Supervisor("claude")
+        selection = self.saved_supervisor
+        if selection not in choices.values():
+            label = selection.model if selection.provider == "codex" else f"Claude Code · {selection.model}"
+            choices[label] = selection
+        self.header_choices = choices
+        self.header_picker.configure(values=tuple(choices))
+        self.header_model.set(next(label for label, choice in choices.items() if choice == selection))
+
+    def save_header_supervisor(self, _event=None):
+        selection = self.header_choices[self.header_model.get()]
+        if not self.apply_supervisor(selection.provider, selection.model):
+            self.update_header_choices()
 
     def update_supervisor_choices(self, catalog):
         self.supervisor_catalog = catalog
         choices = catalog if self.supervisor_provider.get() == PROVIDERS["codex"].label else ()
         self.supervisor_picker.configure(values=choices)
+        self.update_header_choices()
 
     def supervisor_label(self, selection):
         provider = PROVIDERS[selection.provider]
@@ -114,12 +144,20 @@ class UsageTab(ttk.Frame):
 
     def save_supervisor(self):
         provider = next(key for key, value in PROVIDERS.items() if value.label == self.supervisor_provider.get())
+        self.apply_supervisor(provider, self.supervisor_model.get().strip())
+
+    def apply_supervisor(self, provider, model):
         try:
-            selection = save_supervisor(self.app_root, provider, self.supervisor_model.get().strip())
+            selection = save_supervisor(self.app_root, provider, model)
         except (ValueError, OSError) as error:
             self.supervisor_status.set(str(error))
-            return
+            return False
+        self.saved_supervisor = selection
+        self.supervisor_provider.set(PROVIDERS[selection.provider].label)
+        self.supervisor_model.set(selection.model or "")
+        self.update_supervisor_choices(self.supervisor_catalog)
         self.supervisor_status.set(self.supervisor_label(selection))
+        return True
 
     def build_table(self, panel):
         table = ttk.Frame(panel)

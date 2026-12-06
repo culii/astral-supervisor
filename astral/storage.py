@@ -139,7 +139,7 @@ def list_tasks(workspace: Path) -> list[sqlite3.Row]:
     with closing(connection):
         return connection.execute(
             """
-            SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.outcome,
+            SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.outcome, attempts.diagnostic,
                    attempts.requested_model, attempts.model_reason, attempts.objective_stage,
                    COALESCE(attempts.finished_at, attempts.started_at) AS updated_at
             FROM tasks JOIN attempts ON attempts.task_id = tasks.task_id

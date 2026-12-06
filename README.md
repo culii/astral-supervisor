@@ -41,9 +41,9 @@ account. Astral uses the last reported count to recommend a regular prompt or
 a deeper Lock In for larger builds. Spawn confirms availability and you start
 Lock In in Savi chat.
 
-Start new work in **Command Centre**. Use **Task History** to select a saved
-task and inspect the verification, answer, and diff for each attempt. The UI
-uses the same Astral history as the command line.
+Start new work in **Overview → Command Centre**. In **Tasks**, select a saved
+task to inspect each attempt’s verification, answer, and diff. The UI uses the
+same Astral history as the command line.
 
 The history shows each task’s project, latest status, and last update in UTC.
 Select a failed or incomplete edit and use **Retry** to run the saved request
@@ -52,7 +52,7 @@ previous selection. Each retry appears as a new attempt under the original
 task. Explicit sandbox startup and approval failures appear in the saved
 diagnostic alongside the Git verification result.
 
-**Agents & Usage** shows the configured Codex routes and reported tokens for
+**Agents → Agents & Usage** shows the configured Codex routes and reported tokens for
 each saved attempt, including failures and retries. Select a row to see its
 cached input and reasoning counts, then use **Open task & attempt** to inspect
 the original result. The totals include reported values, and the missing-data
