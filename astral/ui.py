@@ -9,9 +9,13 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .edit import prepare_edit
-from .models import ModelSelection, new_edit_model
+from .models import ModelSelection, new_edit_model, retry_model
 from .storage import attempt_verification, list_tasks, requested_model_label
-from .tasks import EDIT_RUNNER, Runner, get_task, run_edit
+from .tasks import EDIT_RUNNER, Runner, get_task, retry, retry_block_reason, run_edit
+from .usage import UsageTab
+from .objectives import can_resume_spawn, objective
+from .runner import run_codex
+from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 
 
 BACKGROUND = "#111722"
@@ -78,6 +82,9 @@ def configure_style(root: tk.Tk) -> None:
     style.configure("TButton", padding=(10, 5))
     style.configure("Run.TButton", background=ACCENT, foreground="#17112d", font=("Segoe UI", 10, "bold"))
     style.map("Run.TButton", background=[("disabled", BORDER), ("active", "#d0c4ff")])
+    style.configure("Submit.TButton", background="#6853ad", foreground="#ffffff",
+                    padding=(12, 9), font=("Segoe UI", 10, "bold"))
+    style.map("Submit.TButton", background=[("disabled", BORDER), ("active", "#7964bf")])
     style.map("TButton", foreground=[("disabled", MUTED)])
     style.configure("Treeview", background=INPUT, rowheight=29)
     style.configure("Treeview.Heading", background=PANEL, foreground=MUTED, padding=5)
@@ -88,10 +95,16 @@ def configure_style(root: tk.Tk) -> None:
 
 
 class AstralWindow:
-    def __init__(self, root: tk.Tk, app_root: Path, runner: Runner = EDIT_RUNNER):
+    def __init__(self, root: tk.Tk, app_root: Path, runner: Runner = EDIT_RUNNER, objective_runner=run_codex):
         self.root = root
         self.app_root = app_root
         self.runner = runner
+        self.objective_runner = objective_runner
+        self.pending_objective = None
+        self.spawn_paste = None
+        worlds = sorted(saved_worlds())
+        self.spawn_context = ", ".join(worlds) or None
+        self.spawn_build = False
         self.events: SimpleQueue[tuple[str, str]] = SimpleQueue()
         self.active = False
         self.plan: tuple[Draft, ModelSelection] | None = None
@@ -103,25 +116,61 @@ class AstralWindow:
         self.expected_line = tk.StringVar(root)
         self.model = tk.StringVar(root)
         self.complex_edit = tk.BooleanVar(root)
+        self.retry_override = tk.StringVar(root)
+        self.retry_info = tk.StringVar(root)
         self.form_controls = []
 
-        root.title("Astral · Overview & Tasks")
+        root.title("Astral")
         root.geometry("1220x850")
         root.minsize(900, 730)
         root.configure(background=BACKGROUND)
         configure_style(root)
         page = ttk.Frame(root, style="App.TFrame", padding=(22, 14, 22, 12))
         page.pack(fill="both", expand=True)
-        page.columnconfigure(0, weight=2, minsize=340)
-        page.columnconfigure(1, weight=3, minsize=480)
+        page.columnconfigure(0, weight=1)
         page.rowconfigure(1, weight=1)
-        ttk.Label(page, text="Overview & Tasks", style="Title.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 14)
+        ttk.Label(page, text="Astral", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 10)
         )
-        self.build_form(page)
-        self.build_history(page)
+        self.navigation = ttk.Notebook(page)
+        self.navigation.grid(row=1, column=0, sticky="nsew")
+        self.command = ttk.Frame(self.navigation, padding=20, style="App.TFrame")
+        self.command.columnconfigure(0, weight=1)
+        card = ttk.Frame(self.command, padding=18)
+        card.grid(row=0, column=0, sticky="ew")
+        card.columnconfigure(0, weight=1)
+        ttk.Label(card, text="What shall we build?", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        objective_frame, self.objective_input = text_area(card, height=4)
+        self.objective_input.bind("<<Paste>>", self.paste_objective)
+        self.objective_input.configure(undo=False)
+        objective_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=10)
+        self.spawn_status = tk.StringVar(root, f"Saved Spawn worlds: {', '.join(worlds)}" if worlds else "")
+        ttk.Label(card, textvariable=self.spawn_status, wraplength=750).grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Label(card, text="Local project (optional for a linked Spawn world)").grid(row=2, column=0, sticky="w")
+        ttk.Entry(card, textvariable=self.project).grid(row=3, column=0, sticky="ew")
+        ttk.Button(card, text="Browse…", command=self.browse).grid(row=3, column=1, padx=(6, 0))
+        self.objective_button = ttk.Button(card, text="Submit", style="Submit.TButton", command=self.submit_objective)
+        self.objective_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        workflow = ttk.Frame(self.command, padding=18)
+        workflow.grid(row=1, column=0, sticky="ew", pady=12)
+        ttk.Label(workflow, text="Current workflow", style="Heading.TLabel").pack(anchor="w")
+        self.workflow = tk.StringVar(root, "Ready for an objective.")
+        ttk.Label(workflow, textvariable=self.workflow, wraplength=780, justify="left").pack(anchor="w", pady=6)
+        self.savi_brief = ""
+        self.copy_brief = ttk.Button(workflow, text="Copy Savi brief", command=self.copy_savi_brief)
+        self.navigation.add(self.command, text="Command Centre")
+        self.overview = ttk.Frame(self.navigation, style="App.TFrame", padding=(0, 10, 0, 0))
+        self.overview.columnconfigure(0, weight=2, minsize=340)
+        self.overview.columnconfigure(1, weight=3, minsize=480)
+        self.overview.rowconfigure(1, weight=1)
+        self.build_form(self.overview)
+        self.build_history(self.overview)
+        self.usage_tab = UsageTab(self.navigation, app_root, self.open_saved_attempt)
+        self.navigation.add(self.overview, text="Overview & Tasks")
+        self.navigation.add(self.usage_tab, text="Agents & Usage")
+        self.navigation.bind("<<NotebookTabChanged>>", self.tab_changed)
         ttk.Label(page, textvariable=self.status, style="Status.TLabel", wraplength=840).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0)
+            row=2, column=0, sticky="w", pady=(8, 0)
         )
         for field in (self.project, self.expected_file, self.expected_line, self.model, self.complex_edit):
             field.trace_add("write", self.update_plan)
@@ -181,19 +230,24 @@ class AstralWindow:
         panel = ttk.Frame(parent, padding=14)
         panel.grid(row=1, column=1, sticky="nsew", padx=(7, 0))
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(4, weight=1)
+        panel.rowconfigure(5, weight=1)
         ttk.Label(panel, text="Task history", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(panel, text="Refresh", command=self.refresh_history).grid(row=0, column=1, sticky="e")
         table = ttk.Frame(panel)
         table.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 10))
         table.columnconfigure(0, weight=1)
         self.tasks = ttk.Treeview(
-            table, columns=("request", "status"), show="headings", height=6, selectmode="browse"
+            table, columns=("request", "project", "status", "updated"),
+            show="headings", height=6, selectmode="browse",
         )
         self.tasks.heading("request", text="Request")
+        self.tasks.heading("project", text="Project")
         self.tasks.heading("status", text="Status")
-        self.tasks.column("request", width=325, minwidth=190)
-        self.tasks.column("status", width=152, minwidth=130, stretch=False)
+        self.tasks.heading("updated", text="Updated (UTC)")
+        self.tasks.column("request", width=220, minwidth=64)
+        self.tasks.column("project", width=125, minwidth=72)
+        self.tasks.column("status", width=125, minwidth=98)
+        self.tasks.column("updated", width=147, minwidth=126, stretch=False)
         self.tasks.grid(row=0, column=0, sticky="ew")
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tasks.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -204,8 +258,21 @@ class AstralWindow:
         self.attempt_picker = ttk.Combobox(panel, state="readonly", takefocus=True)
         self.attempt_picker.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 8))
         self.attempt_picker.bind("<<ComboboxSelected>>", self.show_attempt)
-        tabs = ttk.Notebook(panel)
-        tabs.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        self.retry_bar = ttk.Frame(panel)
+        self.retry_bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.retry_bar.columnconfigure(1, weight=1)
+        ttk.Label(self.retry_bar, textvariable=self.retry_info).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 3)
+        )
+        self.retry_label = ttk.Label(self.retry_bar, text="Model override (optional)")
+        self.retry_label.grid(row=1, column=0, sticky="w", padx=(0, 6))
+        self.retry_entry = ttk.Entry(self.retry_bar, textvariable=self.retry_override, width=14)
+        self.retry_entry.grid(row=1, column=1, sticky="ew", padx=(0, 6))
+        self.retry_button = ttk.Button(self.retry_bar, text="Retry", command=self.submit_retry)
+        self.retry_button.grid(row=1, column=2, sticky="e")
+        self.retry_bar.grid_remove()
+        tabs = self.result_tabs = ttk.Notebook(panel)
+        tabs.grid(row=5, column=0, columnspan=2, sticky="nsew")
         summary_frame, self.summary = text_area(tabs, height=8)
         answer_frame, self.answer = text_area(tabs, height=8)
         diff_frame, self.diff = text_area(tabs, height=8, wrap="none")
@@ -258,35 +325,175 @@ class AstralWindow:
         if self.plan is None:
             return
         draft, selection = self.plan
+        self.start_worker("Validating the Git repository…", self.run_new_task, draft, selection)
+
+    def submit_retry(self):
+        if self.history is None or self.active:
+            return
+        if can_resume_spawn(self.app_root, self.history):
+            task = self.history.task
+            self.start_worker("Resuming Spawn inspection…", self.resume_spawn, task["task_id"], task["prompt"])
+            return
+        blocked = retry_block_reason(self.history)
+        if blocked:
+            self.status.set(blocked)
+            return
+        if self.active:
+            return
+        task_id = self.history.task["task_id"]
+        override = self.retry_override.get() or None
+        self.start_worker("Checking the saved task before retry…", self.run_retry, task_id, override)
+
+    def start_worker(self, status, operation, *args):
         self.active = True
         self.set_form_state("disabled")
-        self.status.set("Validating the Git repository…")
-        Thread(target=self.run_in_worker, args=(draft, selection)).start()
+        self.status.set(status)
+        Thread(target=self.run_in_worker, args=(operation, *args)).start()
 
-    def run_in_worker(self, draft: Draft, selection: ModelSelection):
+    def submit_objective(self):
+        if self.active:
+            return
+        self.savi_brief = ""
+        self.copy_brief.pack_forget()
+        request = self.objective_input.get("1.0", "end-1c")
         try:
-            target = prepare_edit(Path(draft.project), draft.expected_file, draft.line)
-            task_id, _ = run_edit(
-                self.app_root, target, draft.request, 120, self.runner, selection=selection,
-                on_started=lambda task_id: self.events.put(("running", task_id)),
-            )
+            join = self.spawn_paste if request == "Spawn invite ready" else parse_join(request)
+        except SpawnError as error:
+            self.clear_spawn_input()
+            self.workflow.set(str(error))
+            return
+        self.spawn_paste = None
+        if join is not None:
+            self.clear_spawn_input()
+            self.workflow.set("Checking Spawn connections…")
+            self.start_worker("Checking Spawn connections…", self.run_spawn, join)
+            return
+        if self.spawn_context and request.strip().lower() == "help me build":
+            self.spawn_build = True
+            self.objective_input.delete("1.0", "end")
+            self.workflow.set("Describe what you want to change in your linked Spawn world.")
+            return
+        if self.spawn_context and request.strip().lower() == "join a game":
+            self.workflow.set("Which game or room should a separate game-session task use?")
+            return
+        project = self.project.get()
+        self.workflow.set("Choosing the initial route…")
+        self.start_worker("Starting objective…", self.run_objective, project, request)
+
+    def copy_savi_brief(self):
+        if self.savi_brief:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.savi_brief)
+            self.status.set("Savi brief copied.")
+
+    def clear_spawn_input(self):
+        self.spawn_paste = None
+        self.objective_input.delete("1.0", "end")
+
+    def paste_objective(self, _event):
+        try:
+            pasted = self.root.clipboard_get()
+        except tk.TclError:
+            return None
+        try:
+            join = parse_join(pasted)
+        except SpawnError as error:
+            self.clear_spawn_input()
+            self.workflow.set(str(error))
+            return "break"
+        if join is None:
+            return None
+        self.clear_spawn_input()
+        self.spawn_paste = join
+        self.objective_input.insert("1.0", "Spawn invite ready")
+        self.workflow.set(f"Spawn onboarding for {join.world}. Submit to link an eligible provider.")
+        return "break"
+
+    def run_spawn(self, join):
+        try:
+            message = enroll(join, notify=lambda update: self.events.put(("stage", update)))
+        except SpawnError as error:
+            message = str(error)
+        except (OSError, sqlite3.Error):
+            message = "Could not access local Spawn enrollment storage. Check it before trying again."
+        self.events.put(("spawn_finished", message))
+
+    def run_objective(self, project, request):
+        world = WORLD.search(request)
+        use_spawn = self.spawn_build or "spawn" in request.lower()
+        context = self.spawn_context if use_spawn else None
+        if use_spawn and (world or context):
+            project = None
+        task_id = objective(self.app_root, project, request, self.objective_runner,
+                            notify=lambda message: self.events.put(("stage", message)),
+                            task_id=self.pending_objective, connection_context=context)
+        history = get_task(self.app_root, task_id)
+        latest = history.attempts[-1]
+        if latest["outcome"] == "handoff_recommended":
+            self.events.put(("savi_brief", latest["final_answer"]))
+        pending = task_id if latest["outcome"] == "needs_clarification" else ""
+        self.events.put(("clarification", pending))
+        return task_id
+
+    def started(self, task_id: str):
+        self.events.put(("running", task_id))
+
+    def run_new_task(self, draft: Draft, selection: ModelSelection) -> str:
+        target = prepare_edit(Path(draft.project), draft.expected_file, draft.line)
+        task_id, _ = run_edit(
+            self.app_root, target, draft.request, 120, self.runner, selection=selection,
+            on_started=self.started,
+        )
+        return task_id
+
+    def run_retry(self, task_id: str, override: str | None) -> str:
+        retry(self.app_root, task_id, runner=self.runner, model=override, on_started=self.started)
+        return task_id
+
+    def resume_spawn(self, task_id, request):
+        return objective(self.app_root, None, request, self.objective_runner, task_id=task_id, resume=True,
+                         notify=lambda message: self.events.put(("stage", message)))
+
+    def run_in_worker(self, operation, *args):
+        try:
+            task_id = operation(*args)
         except (ValueError, OSError, sqlite3.Error) as error:
             self.events.put(("error", str(error)))
         except Exception:
             self.events.put(("error", "An unexpected error stopped the run. Check the saved task history."))
         else:
-            self.events.put(("finished", task_id))
+            if task_id is not None:
+                self.events.put(("finished", task_id))
 
     def set_form_state(self, state: str):
+        self.objective_button.configure(state=state)
         for control in self.form_controls:
             control.configure(state=state)
         self.run_button.configure(state=state if self.plan else "disabled")
+        self.update_retry_controls()
 
     def poll_events(self):
         try:
             while True:
                 event, value = self.events.get_nowait()
-                if event == "running":
+                if event == "stage":
+                    self.workflow.set(value)
+                elif event == "savi_brief":
+                    self.savi_brief = value
+                    self.copy_brief.pack(anchor="w", pady=(4, 0))
+                elif event == "spawn_finished":
+                    self.active = False
+                    if " · verified · permission:" in value:
+                        self.spawn_context = value.split("\nNext objective:", 1)[0]
+                        self.spawn_status.set("Saved Spawn worlds: " + ", ".join(sorted(set(WORLD.findall(self.spawn_context)))))
+                    self.set_form_state("normal")
+                    self.workflow.set(value)
+                    self.status.set("Ready for an objective.")
+                elif event == "clarification":
+                    self.pending_objective = value or None
+                    if value:
+                        self.objective_input.delete("1.0", "end")
+                elif event == "running":
                     self.refresh_history(value, announce=True)
                 else:
                     self.active = False
@@ -294,6 +501,8 @@ class AstralWindow:
                     if event == "error":
                         self.refresh_history()
                         self.status.set(value)
+                        if self.navigation.select() == str(self.command):
+                            self.workflow.set(value)
                     else:
                         self.refresh_history(value, announce=True)
         except Empty:
@@ -301,6 +510,7 @@ class AstralWindow:
         self.poll_job = self.root.after(70, self.poll_events)
 
     def refresh_history(self, task_id: str | None = None, *, announce: bool = False):
+        self.tab_changed()
         try:
             rows = list_tasks(self.app_root)
         except (OSError, sqlite3.Error) as error:
@@ -311,8 +521,17 @@ class AstralWindow:
         self.tasks.delete(*self.tasks.get_children())
         for task in rows:
             request = " ".join(task["prompt"].split()) or "(empty request)"
-            self.tasks.insert("", "end", iid=task["task_id"], values=(request, task["outcome"]))
+            project = Path(task["workspace"])
+            updated = task["updated_at"][:19].replace("T", " ")
+            self.tasks.insert(
+                "", "end", iid=task["task_id"],
+                values=(request, project.name or str(project), task["outcome"], updated),
+            )
         if not rows:
+            self.history = None
+            self.attempt_picker.configure(values=())
+            self.attempt_picker.set("")
+            self.update_retry_controls()
             set_text(self.summary, "No saved tasks yet.")
             set_text(self.answer, "")
             set_text(self.diff, "")
@@ -329,24 +548,78 @@ class AstralWindow:
                 status += f" — {latest['diagnostic']}"
             self.status.set(status)
 
+    def tab_changed(self, _event=None):
+        if self.navigation.select() == str(self.usage_tab):
+            self.usage_tab.refresh()
+
+    def open_saved_attempt(self, task_id: str, number: int):
+        self.navigation.select(self.overview)
+        self.refresh_history(task_id)
+        if self.history is not None and self.history.task["task_id"] == task_id:
+            for index, attempt in enumerate(self.history.attempts):
+                if attempt["number"] == number:
+                    self.attempt_picker.current(index)
+                    self.result_tabs.select(0)
+                    self.show_attempt()
+                    return
+        self.status.set("The selected attempt is no longer available.")
+
     def task_selected(self, _event):
         selected = self.tasks.selection()
         if selected and (self.history is None or self.history.task["task_id"] != selected[0]):
             self.load_task(selected[0])
 
     def load_task(self, task_id: str):
+        previous_id = self.history.task["task_id"] if self.history is not None else None
         try:
             self.history = get_task(self.app_root, task_id)
         except (OSError, sqlite3.Error) as error:
             self.status.set(f"Could not load the saved task. {error}")
             return
         if self.history is None:
+            self.update_retry_controls()
             return
+        if previous_id != task_id:
+            self.retry_override.set("")
+            self.result_tabs.select(0)
         self.attempt_picker.configure(values=[
             f"Attempt {attempt['number']} · {attempt['outcome']}" for attempt in self.history.attempts
         ])
         self.attempt_picker.current(len(self.history.attempts) - 1)
         self.show_attempt()
+        self.update_retry_controls()
+
+    def update_retry_controls(self):
+        self.retry_button.configure(state="disabled")
+        if self.history is not None and can_resume_spawn(self.app_root, self.history):
+            self.retry_info.set("Resume saved Spawn inspection")
+            self.retry_bar.grid()
+            self.retry_label.grid_remove()
+            self.retry_entry.grid_remove()
+            self.retry_button.grid()
+            self.retry_button.configure(state="disabled" if self.active else "normal")
+            return
+        if self.history is None or self.history.task["expect_file"] is None:
+            self.retry_bar.grid_remove()
+            return
+        latest = self.history.attempts[-1]
+        if latest["outcome"] == "success":
+            self.retry_bar.grid_remove()
+            return
+        reason = retry_block_reason(self.history)
+        self.retry_bar.grid()
+        if reason:
+            self.retry_info.set(reason)
+            for control in (self.retry_label, self.retry_entry, self.retry_button):
+                control.grid_remove()
+        else:
+            model = retry_model(None, latest["requested_model"], latest["number"])
+            self.retry_info.set(f"Retry model: {model.label} from attempt {latest['number']}")
+            for control in (self.retry_label, self.retry_entry, self.retry_button):
+                control.grid()
+            state = "disabled" if self.active else "normal"
+            self.retry_entry.configure(state=state)
+            self.retry_button.configure(state=state)
 
     def show_attempt(self, _event=None):
         index = self.attempt_picker.current()
@@ -356,6 +629,8 @@ class AstralWindow:
         attempt = self.history.attempts[index]
         is_edit = task["expect_file"] is not None
         rule = "Read-only smoke test"
+        if attempt["objective_stage"]:
+            rule = f"Objective stage: {attempt['objective_stage']}"
         if is_edit:
             rule = f"Only {task['expect_file']} may change. It must contain {task['expect_line']!r}."
         exit_code = attempt["exit_code"]

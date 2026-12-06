@@ -97,6 +97,7 @@ def new_task(
 def retry(
     app_root: Path, task_id: str, timeout: float = 120, runner: Runner = EDIT_RUNNER,
     *, model: str | None = None,
+    on_started: Callable[[str], None] | None = None,
 ) -> tuple[int, str]:
     connection = connect(app_root)
     if connection is None:
@@ -108,16 +109,11 @@ def retry(
             history = read_history(connection, task_id)
             if history is None:
                 raise EditError(f"Task {task_id} was not found.")
+            blocked = retry_block_reason(history)
+            if blocked:
+                raise EditError(blocked)
             task, latest = history.task, history.attempts[-1]
-            if latest["outcome"] == "success":
-                raise EditError("This task already completed successfully.")
-            if latest["outcome"] == "running":
-                raise EditError(f"Attempt {latest['number']} is already marked as running.")
             project = Path(task["workspace"])
-            if not project.is_absolute() or not task["expect_file"] or task["expect_line"] is None:
-                raise EditError(
-                    "This task lacks the original project path or edit verification rule needed to retry."
-                )
             try:
                 target = prepare_edit(project, task["expect_file"], task["expect_line"])
                 if target.root != project:
@@ -127,10 +123,23 @@ def retry(
             number = latest["number"] + 1
             selection = retry_model(model, latest["requested_model"], latest["number"])
             start_attempt(connection, task_id, number, selection)
+        if on_started is not None:
+            on_started(task_id)
         outcome = execute_attempt(
             connection, task_id, number, project, task["prompt"], timeout, runner, target, selection
         )
     return number, outcome
+
+
+def retry_block_reason(history: TaskHistory) -> str | None:
+    task, latest = history.task, history.attempts[-1]
+    if latest["outcome"] == "success":
+        return "This task already completed successfully."
+    if latest["outcome"] == "running":
+        return f"Attempt {latest['number']} is already marked as running."
+    if not Path(task["workspace"]).is_absolute() or not task["expect_file"] or task["expect_line"] is None:
+        return "This task lacks the original project path or edit verification rule needed to retry."
+    return None
 
 
 def start_attempt(
@@ -202,6 +211,9 @@ def execute_attempt(
         elif result.model_rejected:
             outcome = "model_unavailable"
             diagnostic = "Codex rejected the model or it is unavailable to the signed-in account."
+        elif result.tool_failure:
+            outcome = "tool_failure"
+            diagnostic = result.tool_failure
         elif result.exit_code != 0:
             outcome = "nonzero_exit"
             diagnostic = f"Codex exited with code {result.exit_code}."
@@ -220,6 +232,9 @@ def execute_attempt(
         else:
             outcome = "success"
             diagnostic = f"The final answer matched {EXPECTED_ANSWER}."
+
+    if result is not None and result.tool_failure and outcome != "tool_failure":
+        diagnostic += f" {result.tool_failure}"
 
     diff = None
     verification = "passed" if outcome == "success" else "failed"

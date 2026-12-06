@@ -1,0 +1,266 @@
+"""Bounded objective workflow. Each worker stage has a durable attempt."""
+
+import ast
+from contextlib import closing
+import json
+from pathlib import Path
+import re
+import tempfile
+from uuid import uuid4
+
+from .edit import git, git_paths, prepare_edit, status, target_file, verify_edit
+from .models import load_models, ModelSelection
+from .runner import run_codex
+from .savi import record_handoff, savi_route
+from .spawn import WORLD, saved_worlds
+from . import spawn_layout
+from .spawn_workspace import discover_worlds, open_world
+from .storage import connect
+from .tasks import get_task, start_attempt, utc_now
+
+
+PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
+FILE = re.compile(r"[\w./-]+\.(?:md|txt|py|html|css|js|ts|tsx|jsx)\b", re.I)
+APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md|txt))\.?$", re.I)
+FORMAT = ('Return JSON with findings (string), affected_files, remaining_work and proposed_checks '
+          '(arrays of strings). Put your answer or summary in findings. For standard checks '
+          'use "git diff", "exact replacement", or "python syntax". Describe other checks in plain English.')
+
+
+def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
+              connection_context=None, *, resume=False):
+    request = request.strip()
+    if not request:
+        raise ValueError("What would you like to build?")
+    if not task_id:
+        reason = savi_route(request, connection_context, use_saved_world=not project)
+        if reason:
+            return record_handoff(app, project, request, reason, connection_context, notify)
+    first = 1
+    clarification = None
+    if task_id:
+        history = get_task(app, task_id)
+        prior_outcome = "blocked" if resume else "needs_clarification"
+        if not history or history.attempts[-1]["outcome"] != prior_outcome:
+            raise ValueError("This objective is no longer waiting for clarification.")
+        if resume and not can_resume_spawn(app, history):
+            raise ValueError("This objective cannot be resumed as a Spawn inspection.")
+        first = history.attempts[-1]["number"] + 1
+        project = history.task["workspace"]
+        if resume:
+            request = history.task["prompt"]
+        else:
+            clarification = request
+    answer = bool(re.match(r"^(explain|what|why|how|describe|summarize)\b", request, re.I))
+    pair = PAIR.search(request)
+    append = APPEND.fullmatch(request)
+    files = FILE.findall(request)
+    relative = files[0] if len(files) == 1 else None
+    needs_workspace = not answer or relative or re.search(r"\b(this|our|repo|project|codebase)\b", request, re.I)
+    if not project and needs_workspace:
+        worlds = (set(WORLD.findall(request.lower())) or
+                  set(WORLD.findall(connection_context or "")) or saved_worlds() or discover_worlds())
+        if len(worlds) > 1:
+            raise ValueError("Which linked Spawn world should Astral use? Enter its @owner/world address.")
+        if worlds:
+            world = next(iter(worlds))
+            notify(f"Opening the working copy for {world}…")
+            project, connection_context = open_world(app, world)
+    if not project and needs_workspace:
+        raise ValueError("Which project folder should Astral use for this objective?")
+    workspace = Path(project or app).resolve()
+    if project:
+        workspace = Path(git(workspace, "rev-parse", "--show-toplevel").decode().strip()).resolve()
+    everyday, stronger = load_models(app)
+    task_id = task_id or uuid4().hex
+    stage = "Inspect"
+    if answer:
+        stage = "Answer"
+    elif append or (relative and pair and request.lower().startswith(("replace ", "rename ", "change "))
+                    and not re.search(r"\b(?:also|across|investigate|refactor)\b", request, re.I)):
+        stage = "Edit"
+    reason = {"Answer": "Information request.", "Edit": "One named file and a literal replacement.",
+              "Inspect": "Inspect the workspace to resolve the scope."}[stage]
+    if clarification:
+        request = f"{history.task['prompt']}\nClarification: {clarification}"
+    managed_world = spawn_layout.is_spawn_workspace(app, workspace)
+    trail_request = managed_world and (workspace / "trail.yml").is_file() and bool(
+        re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
+    )
+    reference = None
+    last_stage = first + 2 if resume else 3
+    strong = False
+    with closing(connect(app, create=True)) as db:
+        for number in range(first, last_stage + 1):
+            model = stronger if strong and stronger else everyday
+            selection = ModelSelection(model, f"{stage}: {reason}")
+            with db:
+                if number == 1:
+                    db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
+                               (task_id, str(workspace), request))
+                elif (clarification or resume) and number == first:
+                    db.execute("BEGIN IMMEDIATE")
+                    latest = db.execute("SELECT number, outcome FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
+                                        (task_id,)).fetchone()
+                    if latest["number"] != first - 1 or latest["outcome"] != prior_outcome:
+                        raise ValueError("This objective has already been resumed.")
+                    db.execute("UPDATE tasks SET prompt=? WHERE task_id=?", (request, task_id))
+                start_attempt(db, task_id, number, selection)
+                db.execute("UPDATE attempts SET objective_stage=? WHERE task_id=? AND number=?",
+                           (stage, task_id, number))
+            notify(f"{stage} · {selection.label}\n{reason}")
+            checks = []
+            diff = final = result = next_stage = None
+            findings = ""
+            outcome = "needs_review"
+            verified = "not run"
+            try:
+                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}"
+                if connection_context:
+                    prompt += f"\nVerified Spawn connection context: {connection_context}"
+                if connection_context or managed_world:
+                    prompt += "\nKeep edits in the local working copy for review. Do not commit, push, or change the live world."
+                if stage == "Inspect" and trail_request:
+                    prompt += "\n" + spawn_layout.PLAN_PROMPT
+                if stage == "Edit":
+                    replacement = append[1].strip('"\'') if append else pair[2]
+                    target = prepare_edit(workspace, relative, replacement)
+                    path = target_file(workspace, relative)
+                    before = path.read_text(encoding="utf-8")
+                    if append:
+                        expected = before + ("\n" if before and not before.endswith("\n") else "") + replacement + "\n"
+                    elif before.count(pair[1]) != 1 or pair[1] == replacement:
+                        raise ValueError("Review needed: the original text must occur exactly once.")
+                    else:
+                        expected = before.replace(pair[1], replacement)
+                    prompt += f"\nEdit only {relative}. Preserve all surrounding text."
+                elif stage == "Review":
+                    prompt += (f"\nReview the existing diff and its effects on {sorted(consumers)!r}. "
+                               f"Previous findings and outstanding checks: {json.dumps(data)}. Leave files untouched.")
+                with tempfile.TemporaryDirectory(prefix="astral-") as temp:
+                    output = Path(temp) / "result"
+                    guide = workspace / "AGENTS.md"
+                    if managed_world and guide.is_file() and spawn_layout.REFERENCE in guide.read_text(encoding="utf-8"):
+                        if reference is None:
+                            try:
+                                reference = spawn_layout.fetch_reference()
+                            except ValueError:
+                                outcome = "blocked"
+                                raise
+                        ref_path = Path(temp) / "spawn-reference.txt"
+                        ref_path.write_text(reference, encoding="utf-8")
+                        prompt += f"\nRead the complete required Spawn reference from {ref_path}. It has already been retrieved by Astral."
+                    result = runner(workspace, prompt, output, 120, model=model,
+                                    sandbox="workspace-write" if stage == "Edit" else "read-only")
+                    final = output.read_text(encoding="utf-8") if output.exists() else None
+                if result.tool_failure or result.exit_code or result.timed_out or result.model_rejected:
+                    outcome = "blocked"
+                    if stage == "Edit":
+                        try:
+                            diff = verify_edit(target).diff
+                        except (ValueError, OSError):
+                            checks.append("Could not collect the post-failure diff.")
+                    raise ValueError(result.tool_failure or f"Codex did not complete the stage (exit {result.exit_code}).")
+                if stage == "Edit":
+                    checked = verify_edit(target)
+                    diff = checked.diff
+                if model and result.actual_model and model != result.actual_model:
+                    raise ValueError("Codex reported a different model from the requested route.")
+                data = json.loads(final or "")
+                if not isinstance(data, dict) or not isinstance(data.get("findings"), str) or not data["findings"].strip():
+                    raise ValueError("Worker findings require review.")
+                for key in ("affected_files", "remaining_work", "proposed_checks"):
+                    if not isinstance(data.get(key), list) or not all(isinstance(v, str) for v in data[key]):
+                        raise ValueError(f"Worker field {key} requires review.")
+                findings = data["findings"]
+                if stage == "Answer":
+                    outcome = "answered"
+                elif stage == "Inspect":
+                    if trail_request and data.get("layout_edits"):
+                        diff = spawn_layout.apply_layout(workspace, data["layout_edits"])
+                        verified = "local layout checks passed; playtest pending"
+                        checks.append("Applied the bounded horizontal trail edits locally. Protected pad approaches and landings stayed intact. Playtest at normal jump distance before publishing.")
+                    elif pair and len(data["affected_files"]) == 1:
+                        candidate = data["affected_files"][0]
+                        if relative and candidate != relative:
+                            raise ValueError("Inspection identified a different file. Review the scope.")
+                        relative = candidate
+                        next_stage, reason = "Edit", "Inspection narrowed the objective to one literal change. Using the everyday route."
+                    else:
+                        if number == 1:
+                            outcome = "needs_clarification"
+                        checks.append("Which single text change should Astral make? See the saved inspection findings.")
+                elif stage == "Edit":
+                    verified = "failed"
+                    if not diff or target_file(workspace, relative).read_text(encoding="utf-8") != expected:
+                        raise ValueError("Verification failed: the exact replacement was not observed.")
+                    if status(workspace) != {relative} or checked.outcome == "unexpected_changes":
+                        raise ValueError("Verification failed: the Git changes exceeded the expected file.")
+                    checks.append("Passed: exact replacement and single-file Git diff.")
+                    consumers = set(data["affected_files"]) - {relative}
+                    performed = {"git diff", "exact replacement"}
+                    if path.suffix == ".py":
+                        ast.parse(expected)
+                        checks.append(f"Passed: Python syntax in {relative}.")
+                        performed.update(("syntax", "python syntax"))
+                    if path.suffix in {".py", ".js", ".jsx", ".ts", ".tsx", ".css"}:
+                        matches = git(workspace, "grep", "-l", "-z", "-w", "-F", "-e", path.stem,
+                                      "--", "*.py", "*.js", "*.jsx", "*.ts", "*.tsx", "*.html", allowed=(0, 1))
+                        consumers.update(git_paths(matches) - {relative})
+                    manual_checks = [check for check in data["proposed_checks"]
+                                     if check.lower() not in performed]
+                    manual_checks.extend(data["remaining_work"])
+                    if consumers or data["remaining_work"] or manual_checks:
+                        verified = "targeted checks passed"
+                        strong = True
+                        next_stage = "Review"
+                        reason = "Shared dependencies or outstanding checks require wider validation. " + (
+                            "Using the stronger route." if stronger else "Using the available route.")
+                    else:
+                        verified, outcome = "passed", "success"
+                else:
+                    checked = verify_edit(target)
+                    diff = checked.diff
+                    if (checked.outcome == "unexpected_changes" or status(workspace) != {relative}
+                            or target_file(workspace, relative).read_text(encoding="utf-8") != expected):
+                        raise ValueError("Review needed: the working tree changed during validation.")
+                    checks.append("Passed: preserved edit and single-file Git diff.")
+                    for name in sorted(consumers):
+                        dependency = target_file(workspace, name)
+                        if dependency.suffix == ".py":
+                            ast.parse(dependency.read_text(encoding="utf-8"))
+                            checks.append(f"Passed: Python syntax in {name}.")
+                    if manual_checks:
+                        checks.append("Checks requiring review: " + ", ".join(manual_checks))
+                    if data["remaining_work"] or consumers or manual_checks:
+                        verified = "needs review"
+                        checks.append("Review shared behavior before accepting the change.")
+                    else:
+                        verified, outcome = "passed", "success"
+            except (ValueError, OSError, SyntaxError, RuntimeError) as error:
+                checks.append(str(error))
+                next_stage = None
+            if next_stage and number == last_stage:
+                next_stage = None
+                outcome = "needs_review"
+                checks.append("Stage limit reached. Review the outstanding work.")
+            if next_stage:
+                outcome = "stage_complete"
+            diagnostic = " ".join(checks) or selection.reason
+            with db:
+                db.execute("""UPDATE attempts SET finished_at=?, outcome=?, exit_code=?, final_answer=?,
+                           diagnostic=?, verification=?, diff=?, actual_model=?, token_usage=?
+                           WHERE task_id=? AND number=?""",
+                           (utc_now(), outcome, result.exit_code if result else None, final, diagnostic,
+                            verified, diff, result.actual_model if result else None,
+                            json.dumps(result.usage) if result and result.usage else None, task_id, number))
+            if not next_stage:
+                notify(f"{stage} · {selection.label} · {outcome}\n{selection.reason}\n{diagnostic}\n{findings}".strip())
+                return task_id
+            stage = next_stage
+
+
+def can_resume_spawn(app, history):
+    latest = history.attempts[-1]
+    return (latest["outcome"] == "blocked" and latest["objective_stage"] == "Inspect"
+            and spawn_layout.is_spawn_workspace(app, Path(history.task["workspace"]).resolve()))

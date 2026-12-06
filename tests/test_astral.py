@@ -112,19 +112,39 @@ class UsageTests(unittest.TestCase):
             b'"cached_input_tokens":0,"output_tokens":4,"total_tokens":true,'
             b'"unrecognized":"raw output"}}\n'
         )
-        usage, model, rejected = read_events(events)
+        usage, model, rejected, tool_failure = read_events(events)
         self.assertEqual(usage, {"input_tokens": 18, "cached_input_tokens": 0, "output_tokens": 4})
         self.assertEqual(model, "gpt-test")
         self.assertFalse(rejected)
+        self.assertIsNone(tool_failure)
 
     def test_structured_model_rejection(self):
-        usage, model, rejected = read_events(io.BytesIO(
+        usage, model, rejected, tool_failure = read_events(io.BytesIO(
             b'{"type":"turn.failed","error":{"message":"The model does not exist or you '
             b'do not have access to it."}}\n'
         ))
         self.assertTrue(rejected)
         self.assertIsNone(model)
         self.assertIsNone(usage)
+        self.assertIsNone(tool_failure)
+
+    def test_recognizes_tool_error_events_but_not_assistant_text_or_generic_failures(self):
+        data = io.BytesIO(
+            b'{"type":"item.completed","item":{"type":"agent_message",'
+            b'"text":"The Windows sandbox could not start."}}\n'
+            b'{"type":"error","message":"Access is denied."}\n'
+        )
+        self.assertIsNone(read_events(data)[3])
+        data = io.BytesIO(
+            b'{"type":"item.completed","item":{"type":"command_execution","exit_code":1,'
+            b'"aggregated_output":"The Windows sandbox could not start. Private details."}}\n'
+            b'{"type":"turn.completed","usage":{}}\n'
+        )
+        self.assertEqual(read_events(data)[3], "Codex reported a sandbox startup failure.")
+        data = io.BytesIO(
+            b'{"type":"turn.failed","error":{"code":"approval_denied","message":"Private details."}}\n'
+        )
+        self.assertEqual(read_events(data)[3], "Codex reported that the approval request failed or was denied.")
 
     def test_runner_passes_model_as_separate_argument_and_detects_stderr_rejection(self):
         workspace = Path.cwd()

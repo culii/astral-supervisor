@@ -8,10 +8,49 @@ a signed-in Codex CLI on `PATH`.
 python -m astral ui
 ```
 
+Start in **Command Centre** with a question or an objective. For example,
+`Change "Save" to "Publish" in button.py` or `Append Ready for review to README.md`.
+Astral inspects uncertain requests before editing. It checks the resulting
+text and Git diff, checks Python syntax where applicable, and records each
+stage under the same task. Shared behavior and outstanding checks can require
+human review. A workflow runs at most three worker stages.
+
+Paste a fresh Spawn world join prompt into **What shall we build?** and select
+**Submit** to link an eligible local provider. Install Bun and the
+[official Spawn client](https://www.spawn.co/llms.txt) first with
+`bun add -g https://www.spawn.co/agent/spawnco-client.tgz`.
+Astral gives Codex first choice and keeps each provider’s credential in its
+own directory under the user’s local application data. The Command Centre
+shows the account and world standing returned by Spawn’s identity check.
+
+Command Centre restores saved Spawn worlds when Astral reopens. With the local
+project field empty, a code objective uses the sole linked world or the
+`@owner/world` address in the request. Astral checks editor access and opens
+or creates the working copy under `.astral/worlds`. Review the resulting
+local edits before publishing them to Spawn.
+
+For creative Spawn planning, creator-side generation, or an explicit Savi
+handoff request, Command Centre can recommend Savi and prepare a copyable brief.
+Paste it into your Savi chat in the target world. Astral saves the recommendation
+and brief in task history.
+
 Use **Overview & Tasks** to choose a local Git repo, fill in the edit and its
 exact-line verification rule, and review the route before running. Select a
 saved task and attempt to inspect its verification, answer, and diff. The UI
 uses the same Astral history as the command line.
+
+The history shows each task’s project, latest status, and last update in UTC.
+Select a failed or incomplete edit and use **Retry** to run the saved request
+and verification rule again. Leave the model override blank to reuse the
+previous selection. Each retry appears as a new attempt under the original
+task. Explicit sandbox startup and approval failures appear in the saved
+diagnostic alongside the Git verification result.
+
+**Agents & Usage** shows the configured Codex routes and reported tokens for
+each saved attempt, including failures and retries. Select a row to see its
+cached input and reasoning counts, then use **Open task & attempt** to inspect
+the original result. The totals include reported values, and the missing-data
+count includes attempts without an input or output count.
 
 ```powershell
 python -m astral smoke

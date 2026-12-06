@@ -7,7 +7,7 @@ import sqlite3
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
-MODEL_COLUMNS = ("requested_model", "model_reason", "actual_model")
+ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -35,6 +35,7 @@ CREATE TABLE attempts (
     requested_model TEXT,
     model_reason TEXT,
     actual_model TEXT,
+    objective_stage TEXT,
     PRIMARY KEY (task_id, number)
 )
 """
@@ -61,7 +62,7 @@ def connect(workspace: Path, *, create: bool = False) -> sqlite3.Connection | No
 
 
 def migrate(connection: sqlite3.Connection) -> None:
-    if set(MODEL_COLUMNS).issubset(attempt_columns(connection)):
+    if set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection)):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -69,7 +70,7 @@ def migrate(connection: sqlite3.Connection) -> None:
         if not columns:
             create_attempt_history(connection)
             return
-        for column in MODEL_COLUMNS:
+        for column in ATTEMPT_COLUMNS:
             if column not in columns:
                 connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} TEXT")
 
@@ -138,10 +139,26 @@ def list_tasks(workspace: Path) -> list[sqlite3.Row]:
     with closing(connection):
         return connection.execute(
             """
-            SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.started_at, attempts.outcome
+            SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.outcome,
+                   COALESCE(attempts.finished_at, attempts.started_at) AS updated_at
             FROM tasks JOIN attempts ON attempts.task_id = tasks.task_id
               AND attempts.number = (SELECT MAX(number) FROM attempts WHERE task_id = tasks.task_id)
-            ORDER BY attempts.started_at DESC, tasks.task_id
+            ORDER BY updated_at DESC, tasks.task_id
+            """
+        ).fetchall()
+
+
+def list_attempts(workspace: Path) -> list[sqlite3.Row]:
+    connection = connect(workspace)
+    if connection is None:
+        return []
+    with closing(connection):
+        return connection.execute(
+            """
+            SELECT task_id, number, started_at, outcome, requested_model,
+                   actual_model, model_reason, token_usage, objective_stage
+            FROM attempts
+            ORDER BY started_at DESC, number DESC, task_id
             """
         ).fetchall()
 
@@ -157,4 +174,6 @@ def attempt_verification(attempt: sqlite3.Row, is_edit: bool) -> str:
 
 
 def requested_model_label(attempt: sqlite3.Row) -> str:
+    if attempt["objective_stage"] == "Savi handoff":
+        return "Local brief"
     return attempt["requested_model"] or ("CLI default" if attempt["model_reason"] else "unknown")

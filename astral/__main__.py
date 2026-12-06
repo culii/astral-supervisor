@@ -121,6 +121,8 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print(f"\nAttempt {attempt['number']}")
     label = "missing_change (incomplete)" if outcome == "missing_change" else outcome
     print(f"Outcome: {label}")
+    if attempt["objective_stage"]:
+        print(f"Stage: {attempt['objective_stage']}")
     print(f"Started (UTC): {attempt['started_at']}")
     print(f"Finished (UTC): {attempt['finished_at'] or '(pending)'}")
     exit_code = attempt["exit_code"]
@@ -135,7 +137,7 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print(f"Model selection reason: {attempt['model_reason'] or 'unknown'}")
     print(f"Actual model: {attempt['actual_model'] or 'unknown'}")
     print(f"Token usage: {attempt['token_usage'] or 'unknown'}")
-    if is_edit:
+    if is_edit or attempt["diff"] is not None:
         print("Diff:")
         diff = attempt["diff"]
         print("(unavailable)" if diff is None else diff.rstrip("\n") or "(no changes)")

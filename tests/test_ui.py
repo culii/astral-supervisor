@@ -1,8 +1,12 @@
+from contextlib import closing
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from threading import Event
 import time
 import unittest
+from unittest.mock import patch
 
 try:
     import tkinter as tk
@@ -10,10 +14,10 @@ except ImportError:
     tk = None
 
 from astral.edit import git
-from astral.models import MODEL_SETTINGS
+from astral.models import CLI_DEFAULT, MODEL_SETTINGS
 from astral.runner import ProcessResult
-from astral.storage import DATABASE, list_tasks
-from astral.tasks import get_task, smoke
+from astral.storage import DATABASE, connect, list_tasks
+from astral.tasks import EDIT_RUNNER, get_task, smoke, start_attempt
 
 
 @unittest.skipIf(tk is None, "Tkinter is unavailable")
@@ -70,6 +74,158 @@ class DesktopTests(unittest.TestCase):
         self.window.request.insert("1.0", "Append Ready for review to README.md.")
         self.root.update()
 
+    def open_usage(self):
+        self.window.navigation.select(self.window.usage_tab)
+        self.root.update()
+        return self.window.usage_tab
+
+    def test_command_centre_submission(self):
+        self.open_window(self.fail)
+        self.assertEqual(self.window.navigation.select(), str(self.window.command))
+        def worker(root, prompt, output, timeout, *, sandbox, model):
+            self.assertEqual(sandbox, "workspace-write")
+            self.target.write_text("# Example\nReady for review\n", encoding="utf-8")
+            output.write_text('{"findings":"README updated","affected_files":["README.md"],'
+                              '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
+            return ProcessResult(0)
+        self.window.objective_runner = worker
+        self.window.project.set(str(self.repo))
+        self.window.objective_input.insert("1.0", "Append Ready for review to README.md")
+        self.window.objective_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        self.assertIn("success", self.window.workflow.get())
+        self.assertIn("README updated", self.window.workflow.get())
+
+    def test_spawn_paste_bypasses_normal_objective(self):
+        self.open_window(self.fail)
+        self.window.objective_runner = self.fail
+        invite = "sbk_fake_ui_invite"
+        pasted = f"You're joining Example on Spawn at @example/test. spawn login --invite {invite}."
+        with (
+            patch.object(self.root, "clipboard_get", return_value=pasted),
+            patch("astral.ui.enroll", return_value="Codex · @@test · @example/test · verified · permission: editor") as enroll,
+        ):
+            self.assertEqual(self.window.paste_objective(None), "break")
+            self.assertNotIn(invite, self.window.objective_input.get("1.0", "end"))
+            self.window.objective_button.invoke()
+            self.pump_until(lambda: not self.window.active)
+        self.assertEqual(enroll.call_args.args[0].invite, invite)
+        self.assertNotIn(invite, self.window.workflow.get())
+        self.assertEqual(list_tasks(self.app), [])
+
+    def test_command_centre_can_copy_the_saved_savi_brief(self):
+        self.open_window(self.fail)
+        self.window.objective_runner = self.fail
+        self.window.objective_input.insert("1.0", "Design a cooperative quest for @example/park")
+        self.window.objective_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        self.assertIn("Savi recommended", self.window.workflow.get())
+        with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
+            self.window.copy_brief.invoke()
+        saved = get_task(self.app, self.window.tasks.selection()[0]).attempts[0]
+        copy.assert_called_once_with(saved["final_answer"])
+
+    def test_reopened_command_centre_uses_saved_spawn_world(self):
+        from astral.storage import list_tasks
+        world = "@example/park"
+        with patch("astral.ui.saved_worlds", return_value={world}), patch(
+            "astral.objectives.saved_worlds", return_value={world}
+        ), patch("astral.objectives.open_world", return_value=(self.repo, world)) as checkout, patch("astral.ui.enroll") as enroll:
+            self.open_window(self.fail)
+            self.assertIn(world, self.window.spawn_status.get())
+            self.assertFalse(self.window.project.get())
+
+            def worker(root, prompt, output, timeout, *, sandbox, model):
+                self.assertEqual(root, self.repo)
+                self.target.write_text("# Example\nReady for review\n", encoding="utf-8")
+                output.write_text('{"findings":"README updated","affected_files":["README.md"],'
+                                  '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
+                return ProcessResult(0)
+
+            self.window.objective_runner = worker
+            self.window.objective_input.insert("1.0", "Append Ready for review to README.md")
+            self.window.objective_button.invoke()
+            self.pump_until(lambda: not self.window.active)
+        checkout.assert_called_once_with(self.app, world)
+        enroll.assert_not_called()
+        self.assertEqual(list_tasks(self.app)[0]["outcome"], "success")
+
+    def test_usage_routes_totals_and_attempt_navigation(self):
+        with closing(connect(self.app, create=True)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO tasks (task_id, workspace, prompt) VALUES (?, ?, ?)",
+                [(task_id, str(self.repo), task_id) for task_id in ("retried", "partial", "older")],
+            )
+            connection.executemany(
+                """
+                INSERT INTO attempts (task_id, number, started_at, outcome, requested_model,
+                                      actual_model, model_reason, token_usage, final_answer)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    ("retried", 1, "2026-01-04T13:02:00+00:00", "tool_failure", None, None,
+                     "Delegated to the Codex CLI.", '{"input_tokens":12,"output_tokens":0}', "First answer"),
+                    ("retried", 2, "2026-01-04T13:03:00+00:00", "success", "gpt-choice", "gpt-report",
+                     "Explicit retry --model override.",
+                     '{"input_tokens":0,"output_tokens":5,"cached_input_tokens":0,"reasoning_output_tokens":2}',
+                     "Retry answer"),
+                    ("older", 1, "2025-12-01T10:00:00+00:00", "success", None, None, None, None, "Older answer"),
+                    ("partial", 1, "2026-01-04T13:01:00+00:00", "success", None, None,
+                     "Delegated to the Codex CLI.", '{"input_tokens":7}', None),
+                ],
+            )
+        (self.app / MODEL_SETTINGS).write_text(
+            '{"everyday_model":"gpt-everyday","stronger_model":"gpt-stronger"}', encoding="utf-8",
+        )
+        self.open_window(self.fail)
+        usage = self.open_usage()
+        self.assertEqual(usage.everyday.get(), "Everyday: gpt-everyday")
+        self.assertEqual(usage.stronger.get(), "Stronger: gpt-stronger")
+        self.assertEqual(usage.table.get_children(), ("retried:2", "retried:1", "partial:1", "older:1"))
+        self.assertEqual(usage.table.set("retried:1", "status"), "tool_failure")
+        self.assertEqual(usage.table.set("retried:1", "requested"), "Codex CLI default")
+        self.assertEqual(usage.table.set("retried:1", "reported"), "Unknown")
+        self.assertEqual(str(usage.table.set("retried:1", "output")), "0")
+        self.assertEqual(usage.table.set("older:1", "input"), "Unknown")
+        self.assertEqual(usage.table.set("older:1", "output"), "Unknown")
+        self.assertEqual(usage.table.set("retried:2", "requested"), "gpt-choice")
+        self.assertEqual(usage.table.set("retried:2", "reported"), "gpt-report")
+        self.assertEqual(usage.totals.get(), "Input tokens: 19\nOutput tokens: 5\nAttempts missing input or output: 2")
+
+        usage.table.selection_set("retried:2")
+        self.root.update()
+        self.assertIn("Cached input tokens: 0", usage.detail.get())
+        self.assertIn("Reasoning tokens: 2", usage.detail.get())
+        usage.table.selection_set("retried:1")
+        self.root.update()
+        usage.open_button.invoke()
+        self.root.update()
+        self.assertEqual(self.window.navigation.select(), str(self.window.overview))
+        self.assertEqual(self.window.tasks.selection(), ("retried",))
+        self.assertEqual(self.window.attempt_picker.current(), 0)
+        self.assertIn("First answer", self.window.answer.get("1.0", "end"))
+
+    def test_empty_usage_and_reported_zero_after_refresh(self):
+        self.open_window(self.fail)
+        usage = self.open_usage()
+        self.assertEqual(usage.everyday.get(), "Everyday: Codex CLI default")
+        self.assertEqual(usage.stronger.get(), "Stronger: Not configured")
+        self.assertEqual(usage.table.get_children(), ())
+        self.assertEqual(
+            usage.totals.get(), "Input tokens: Unknown\nOutput tokens: Unknown\nAttempts missing input or output: 0",
+        )
+
+        def seed_smoke(root, prompt, last_message, timeout):
+            last_message.write_text("ASTRAL_OK", encoding="utf-8")
+            return ProcessResult(0, usage={"input_tokens": 0})
+
+        task_id, _ = smoke(self.app, 10, seed_smoke)
+        usage.refresh()
+        self.assertEqual(usage.table.get_children(), (f"{task_id}:1",))
+        self.assertEqual(
+            usage.totals.get(), "Input tokens: 0\nOutput tokens: Unknown\nAttempts missing input or output: 1",
+        )
+
     def test_load_existing_history_run_fake_edit_and_reopen(self):
         def seed_smoke(root, prompt, last_message, timeout):
             last_message.write_text("ASTRAL_OK", encoding="utf-8")
@@ -93,6 +249,7 @@ class DesktopTests(unittest.TestCase):
 
         self.open_window(edit)
         self.assertEqual(self.window.tasks.selection(), (old_id,))
+        self.assertEqual(self.window.tasks.item(old_id, "values")[1:3], (self.app.name, "success"))
         self.assertIn("ASTRAL_OK", self.window.answer.get("1.0", "end"))
         self.assertIn("Token usage: unknown", self.window.summary.get("1.0", "end"))
         self.fill_form()
@@ -129,9 +286,9 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Edited the README.", self.window.answer.get("1.0", "end"))
         self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
 
-    def test_workspace_error_and_unchanged_edit_are_visible(self):
+    def test_invalid_workspace_and_unchanged_edit_are_visible(self):
         def blocked(root, prompt, last_message, timeout):
-            last_message.write_text("The Windows sandbox could not write to the workspace.", encoding="utf-8")
+            last_message.write_text("The edit was not applied.", encoding="utf-8")
             return ProcessResult(0)
 
         self.open_window(blocked)
@@ -146,5 +303,125 @@ class DesktopTests(unittest.TestCase):
         self.window.run_button.invoke()
         self.pump_until(lambda: not self.window.active)
         self.assertIn("missing_change", self.window.status.get())
-        self.assertIn("could not write to the workspace", self.window.answer.get("1.0", "end"))
+        self.assertIn("The edit was not applied.", self.window.answer.get("1.0", "end"))
+        self.assertIn(
+            "Diagnostic: The expected file change or exact line is missing.",
+            self.window.summary.get("1.0", "end"),
+        )
         self.assertIn("No Git changes", self.window.diff.get("1.0", "end"))
+
+    def test_retry_fake_codex_process_and_reopen_both_attempts(self):
+        script = self.app / "fake_codex.py"
+        script.write_text(
+            r"""import json
+from pathlib import Path
+import sys
+
+attempt, *args = sys.argv[1:]
+result = Path(args[args.index("--output-last-message") + 1])
+if attempt == "1":
+    print("Error: Windows sandbox failed: open sandbox provisioning service. private process detail",
+          file=sys.stderr)
+    result.write_text("The first attempt made no edit.", encoding="utf-8")
+else:
+    with Path("README.md").open("a", encoding="utf-8") as target:
+        target.write("Ready for review\n")
+    result.write_text("Edited the README on retry.", encoding="utf-8")
+print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
+""",
+            encoding="utf-8",
+        )
+        popen = subprocess.Popen
+        commands = []
+
+        def launch(command, **kwargs):
+            if command[0] == sys.executable:
+                commands.append(command)
+                command = [sys.executable, str(script), str(len(commands)), *command[1:]]
+            return popen(command, **kwargs)
+
+        self.open_window(EDIT_RUNNER)
+        self.fill_form()
+        self.window.model.set("gpt-first")
+        with (
+            patch("astral.runner.resolve_codex", return_value=sys.executable),
+            patch("astral.runner.subprocess.Popen", side_effect=launch),
+        ):
+            self.window.run_button.invoke()
+            self.pump_until(lambda: not self.window.active)
+            task_id = self.window.tasks.selection()[0]
+            self.assertIn("tool_failure", self.window.status.get())
+            self.assertIn("Retry model: gpt-first from attempt 1", self.window.retry_info.get())
+            self.assertIn("Request: Append Ready for review to README.md.", self.window.summary.get("1.0", "end"))
+            self.assertIn("Only README.md may change", self.window.summary.get("1.0", "end"))
+            self.assertEqual(git(self.repo, "status", "--porcelain"), b"")
+            first = get_task(self.app, task_id).attempts[0]
+            self.assertEqual(first["verification"], "missing_change")
+            self.assertEqual(first["diff"], "")
+
+            original = self.target.read_bytes()
+            self.target.write_bytes(b"# Keep this local edit\n")
+            self.window.retry_button.invoke()
+            self.pump_until(lambda: not self.window.active)
+            self.assertIn("The Git working tree must be clean", self.window.status.get())
+            self.assertEqual(self.target.read_bytes(), b"# Keep this local edit\n")
+            self.assertEqual(len(commands), 1)
+            self.target.write_bytes(original)
+
+            self.window.retry_button.invoke()
+            usage = self.open_usage()
+            self.pump_until(lambda: not self.window.active)
+            self.assertEqual(usage.table.get_children(), (f"{task_id}:2", f"{task_id}:1"))
+            self.assertEqual(usage.table.set(f"{task_id}:2", "status"), "success")
+            self.assertIn("Output tokens: 10", usage.totals.get())
+            self.assertEqual(self.window.tasks.selection(), (task_id,))
+            self.assertIn("· success", self.window.status.get())
+
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertEqual(command[command.index("--sandbox") + 1], "workspace-write")
+            self.assertEqual(command[command.index("--model") + 1], "gpt-first")
+        self.window.close()
+        self.root = None
+        self.open_window(self.fail)
+        self.assertEqual(self.window.tasks.get_children(), (task_id,))
+        self.assertEqual(tuple(self.window.attempt_picker["values"]), ("Attempt 1 · tool_failure", "Attempt 2 · success"))
+        second = get_task(self.app, task_id).attempts[1]
+        updated = second["finished_at"][:19].replace("T", " ")
+        self.assertEqual(self.window.tasks.item(task_id, "values")[1:], (self.repo.name, "success", updated))
+        self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
+        self.assertIn("Edited the README on retry.", self.window.answer.get("1.0", "end"))
+        self.assertIn("Reusing the requested model from attempt 1.", self.window.summary.get("1.0", "end"))
+        self.window.attempt_picker.current(0)
+        self.window.show_attempt()
+        summary = self.window.summary.get("1.0", "end")
+        self.assertIn("Codex reported a sandbox startup failure.", summary)
+        self.assertIn("Verification: missing_change", summary)
+        self.assertNotIn("private process detail", summary)
+
+    def test_retry_override_and_active_attempt_reason(self):
+        calls = []
+
+        def runner(root, prompt, last_message, timeout, *, model=None):
+            calls.append(model)
+            last_message.write_text("No edit was made.", encoding="utf-8")
+            return ProcessResult(0)
+
+        self.open_window(runner)
+        self.fill_form()
+        self.window.run_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        task_id = self.window.tasks.selection()[0]
+        self.window.retry_override.set("gpt-replacement")
+        self.window.retry_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        self.assertEqual(calls, [None, "gpt-replacement"])
+        self.assertEqual(get_task(self.app, task_id).attempts[1]["requested_model"], "gpt-replacement")
+
+        with closing(connect(self.app)) as connection, connection:
+            start_attempt(connection, task_id, 3, CLI_DEFAULT)
+        self.window.retry_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        self.assertIn("Attempt 3 is already marked as running.", self.window.status.get())
+        self.assertEqual(self.window.retry_info.get(), "Attempt 3 is already marked as running.")
+        self.assertEqual(len(calls), 2)

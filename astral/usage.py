@@ -1,0 +1,188 @@
+"""Tkinter view of configured model routes and reported attempt usage."""
+
+import json
+from pathlib import Path
+import sqlite3
+import tkinter as tk
+from tkinter import ttk
+
+from .models import ModelSettingsError, load_models
+from .storage import list_attempts
+
+
+UNKNOWN = "Unknown"
+CLI_DEFAULT = "Codex CLI default"
+INPUT_TOKENS = "input_tokens"
+OUTPUT_TOKENS = "output_tokens"
+
+
+def reported_tokens(raw: str | None) -> dict[str, int]:
+    if not raw:
+        return {}
+    try:
+        usage = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(usage, dict):
+        return {}
+    return {name: count for name, count in usage.items() if type(count) is int and count >= 0}
+
+
+class UsageTab(ttk.Frame):
+    def __init__(self, parent, app_root: Path, open_attempt):
+        super().__init__(parent, style="App.TFrame", padding=(0, 10, 0, 0))
+        self.app_root = app_root
+        self.open_attempt = open_attempt
+        self.rows = {}
+        self.everyday = tk.StringVar(self)
+        self.stronger = tk.StringVar(self)
+        self.settings_error = tk.StringVar(self)
+        self.totals = tk.StringVar(self)
+        self.detail = tk.StringVar(self)
+
+        self.columnconfigure(0, weight=1, uniform="usage_summary")
+        self.columnconfigure(1, weight=1, uniform="usage_summary")
+        self.rowconfigure(1, weight=1)
+        routes = ttk.Frame(self, padding=14)
+        routes.grid(row=0, column=0, sticky="nsew", padx=(0, 7), pady=(0, 10))
+        ttk.Label(routes, text="Configured models", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(routes, text="Provider: Codex").pack(anchor="w", pady=(6, 0))
+        ttk.Label(routes, textvariable=self.everyday).pack(anchor="w")
+        ttk.Label(routes, textvariable=self.stronger).pack(anchor="w")
+        ttk.Label(routes, text="Model IDs are routing preferences.").pack(anchor="w", pady=(5, 0))
+        ttk.Label(routes, textvariable=self.settings_error, wraplength=400).pack(anchor="w")
+
+        summary = ttk.Frame(self, padding=14)
+        summary.grid(row=0, column=1, sticky="nsew", padx=(7, 0), pady=(0, 10))
+        ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
+        ttk.Label(summary, text="Subscription quota / remaining allowance: Unknown").pack(
+            anchor="w", pady=(5, 0)
+        )
+
+        panel = ttk.Frame(self, padding=14)
+        panel.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+        ttk.Label(panel, text="Recent usage", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(panel, text="Refresh", command=self.refresh).grid(row=0, column=1, sticky="e")
+        self.build_table(panel)
+        ttk.Label(panel, textvariable=self.detail, justify="left", wraplength=670).grid(
+            row=3, column=0, sticky="w", pady=(8, 0)
+        )
+        self.open_button = ttk.Button(panel, text="Open task & attempt", command=self.open_selected)
+        self.open_button.grid(row=3, column=1, sticky="se", padx=(8, 0))
+        self.selection_changed()
+
+    def build_table(self, panel):
+        table = ttk.Frame(panel)
+        table.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        columns = (
+            ("time", "Started (UTC)", 146),
+            ("task", "Task ID", 218),
+            ("attempt", "Attempt", 64),
+            ("status", "Status", 105),
+            ("requested", "Requested model", 130),
+            ("reported", "Reported model", 120),
+            ("reason", "Selection reason", 160),
+            ("input", "Input tokens", 90),
+            ("output", "Output tokens", 94),
+        )
+        self.table = ttk.Treeview(
+            table, columns=[key for key, _, _ in columns], show="headings", selectmode="browse",
+        )
+        for key, title, width in columns:
+            self.table.heading(key, text=title)
+            self.table.column(
+                key, width=width, minwidth=width, stretch=False,
+                anchor="e" if key in ("attempt", "input", "output") else "w",
+            )
+        self.table.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(table, orient="vertical", command=self.table.yview)
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.table.xview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.table.bind("<<TreeviewSelect>>", self.selection_changed)
+        self.table.bind("<Double-1>", self.open_row)
+        self.table.bind("<Return>", self.open_selected)
+
+    def refresh(self):
+        try:
+            everyday, stronger = load_models(self.app_root)
+        except ModelSettingsError as error:
+            self.everyday.set(f"Everyday: {UNKNOWN}")
+            self.stronger.set(f"Stronger: {UNKNOWN}")
+            self.settings_error.set(str(error))
+        else:
+            self.everyday.set(f"Everyday: {everyday or CLI_DEFAULT}")
+            self.stronger.set(f"Stronger: {stronger or 'Not configured'}")
+            self.settings_error.set("")
+        try:
+            attempts = list_attempts(self.app_root)
+        except (OSError, sqlite3.Error) as error:
+            self.detail.set(f"Could not refresh usage. {error}")
+            return
+
+        selected = self.table.selection()
+        self.table.delete(*self.table.get_children())
+        self.rows.clear()
+        inputs, outputs = [], []
+        missing = 0
+        for attempt in attempts:
+            tokens = reported_tokens(attempt["token_usage"])
+            if INPUT_TOKENS in tokens:
+                inputs.append(tokens[INPUT_TOKENS])
+            if OUTPUT_TOKENS in tokens:
+                outputs.append(tokens[OUTPUT_TOKENS])
+            if INPUT_TOKENS not in tokens or OUTPUT_TOKENS not in tokens:
+                missing += 1
+            row_id = f"{attempt['task_id']}:{attempt['number']}"
+            self.rows[row_id] = attempt, tokens
+            requested = attempt["requested_model"] or (CLI_DEFAULT if attempt["model_reason"] else UNKNOWN)
+            if attempt["objective_stage"] == "Savi handoff":
+                requested = "Local brief"
+            self.table.insert("", "end", iid=row_id, values=(
+                attempt["started_at"][:19].replace("T", " "), attempt["task_id"],
+                attempt["number"], attempt["outcome"], requested, attempt["actual_model"] or UNKNOWN,
+                attempt["model_reason"] or UNKNOWN, tokens.get(INPUT_TOKENS, UNKNOWN),
+                tokens.get(OUTPUT_TOKENS, UNKNOWN),
+            ))
+        total_input = f"{sum(inputs):,}" if inputs else UNKNOWN
+        total_output = f"{sum(outputs):,}" if outputs else UNKNOWN
+        self.totals.set(
+            f"Input tokens: {total_input}\nOutput tokens: {total_output}\n"
+            f"Attempts missing input or output: {missing}"
+        )
+        if selected and selected[0] in self.rows:
+            self.table.selection_set(selected[0])
+            self.table.see(selected[0])
+        self.selection_changed()
+
+    def selection_changed(self, _event=None):
+        selected = self.table.selection()
+        if not selected:
+            self.detail.set("Select an attempt to see its usage details." if self.rows else "No saved attempts yet.")
+            self.open_button.configure(state="disabled")
+            return
+        attempt, tokens = self.rows[selected[0]]
+        self.detail.set(
+            f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
+            f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
+            f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"
+        )
+        self.open_button.configure(state="normal")
+
+    def open_row(self, event):
+        row_id = self.table.identify_row(event.y)
+        if row_id:
+            self.table.selection_set(row_id)
+            self.open_selected()
+
+    def open_selected(self, _event=None):
+        selected = self.table.selection()
+        if selected:
+            attempt, _ = self.rows[selected[0]]
+            self.open_attempt(attempt["task_id"], attempt["number"])

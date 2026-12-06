@@ -1,0 +1,147 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from astral.edit import git
+from astral.objectives import objective
+from astral.runner import ProcessResult
+from astral.tasks import get_task
+
+
+class ObjectiveTests(unittest.TestCase):
+    def exercise(self, request, *, shared=False, blocked=False):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            repo = app / "project"
+            repo.mkdir()
+            (app / ".astral").mkdir()
+            (app / ".astral/models.json").write_text('{"everyday_model":"daily","stronger_model":"strong"}')
+            source = repo / "button.py"
+            source.write_text('label = "Old"\n')
+            if shared:
+                (repo / "toolbar.py").write_text("import button\n")
+            git(repo, "init")
+            git(repo, "add", ".")
+            git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Initial")
+            calls = []
+
+            def worker(root, prompt, output, timeout, *, sandbox, model):
+                stage = prompt.split()[0]
+                calls.append((stage, model))
+                self.assertEqual(sandbox, "workspace-write" if stage == "Edit" else "read-only")
+                if blocked:
+                    return ProcessResult(1, tool_failure="Codex reported a sandbox startup failure.")
+                if stage == "Edit":
+                    source.write_text('label = "New"\n')
+                output.write_text(json.dumps(dict(findings="Checked button.py", affected_files=["button.py"],
+                                                  remaining_work=[], proposed_checks=["syntax"])))
+                return ProcessResult(0)
+
+            task_id = objective(app, repo, request, runner=worker)
+            saved = get_task(app, task_id)
+            self.assertEqual(saved.task["prompt"], request)
+            self.assertEqual([a["objective_stage"] for a in saved.attempts], [c[0] for c in calls])
+            return calls, saved.attempts
+
+    def test_small_edit(self):
+        calls, attempts = self.exercise('Change "Old" to "New" in button.py')
+        self.assertEqual(calls, [("Edit", "daily")])
+        self.assertEqual(attempts[-1]["outcome"], "success")
+        self.assertIn("Python syntax", attempts[-1]["diagnostic"])
+
+    def test_shared_dependency(self):
+        calls, attempts = self.exercise('Change "Old" to "New" in button.py', shared=True)
+        self.assertEqual(calls, [("Edit", "daily"), ("Review", "strong")])
+        self.assertIn("Shared dependencies", attempts[-1]["model_reason"])
+        self.assertIn("toolbar.py", attempts[-1]["diagnostic"])
+        self.assertIn('+label = "New"', attempts[0]["diff"])
+
+    def test_inspection_simplifies_scope(self):
+        calls, attempts = self.exercise('Investigate the UI and change "Old" to "New"')
+        self.assertEqual(calls, [("Inspect", "daily"), ("Edit", "daily")])
+        self.assertIn("narrowed", attempts[-1]["model_reason"])
+        self.assertEqual(attempts[-1]["outcome"], "success")
+
+    def test_sandbox_failure_stops(self):
+        calls, attempts = self.exercise('Change "Old" to "New" in button.py', blocked=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(attempts[-1]["outcome"], "blocked")
+        self.assertIn("sandbox", attempts[-1]["diagnostic"])
+
+    def test_savi_brief_persists_without_a_model_call(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            updates = []
+            with patch("astral.savi.saved_worlds", return_value={"@example/park"}):
+                task_id = objective(app, None, "Design a cooperative quest for two players",
+                                    runner=self.fail, notify=updates.append)
+            attempt = get_task(app, task_id).attempts[0]
+            self.assertEqual(attempt["outcome"], "handoff_recommended")
+            self.assertIsNone(attempt["requested_model"])
+            self.assertIn("@example/park", attempt["final_answer"])
+            self.assertIn("cooperative quest for two players", attempt["final_answer"])
+            self.assertIn("Copy the brief into your Savi chat", updates[-1])
+
+    def test_savi_handoff_uses_explicit_world(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            task_id = objective(app, None, "Ask Savi to redesign the spawn area in @example/new",
+                                runner=self.fail, connection_context="@example/old")
+            brief = get_task(app, task_id).attempts[0]["final_answer"]
+            self.assertIn("Target world: @example/new", brief)
+            self.assertNotIn("@example/old", brief)
+
+    def test_linked_spawn_code_edit_stays_on_codex(self):
+        calls, _ = self.exercise('Change "Old" to "New" in button.py for the Spawn world')
+        self.assertEqual(calls, [("Edit", "daily")])
+
+    def test_blocked_spawn_inspection_resumes_with_reference_and_bounded_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            world = app / ".astral/worlds/example/park"
+            world.mkdir(parents=True)
+            (world / "AGENTS.md").write_text("Read https://www.spawn.co/core/_/page before editing.")
+            trail = world / "trail.yml"
+            trail.write_text("".join(
+                f"hop{i}:\n  hop: {{ kind: {5 if i == 4 else 0}, n: {i} }}\n  at: [1, {i}, 2, 0]\n"
+                for i in range(7)
+            ))
+            git(world, "init")
+            git(world, "add", ".")
+            git(world, "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Initial")
+            with patch("astral.spawn_layout.fetch_reference", side_effect=ValueError("Reference unavailable")):
+                task_id = objective(app, world, "Vary the parkour gaps and keep the jump pads", runner=self.fail)
+            saved = get_task(app, task_id)
+            self.assertEqual(saved.attempts[-1]["outcome"], "blocked")
+            self.assertEqual(git(world, "status", "--porcelain"), b"")
+
+            def inspect(root, prompt, output, timeout, *, sandbox, model):
+                self.assertEqual(sandbox, "read-only")
+                self.assertEqual((output.parent / "spawn-reference.txt").read_text(), "Reference text")
+                output.write_text(json.dumps(dict(findings="One ordinary block can move.",
+                    affected_files=["trail.yml"], remaining_work=[], proposed_checks=["Player Mode"],
+                    layout_edits=[dict(block="hop2", field="at", before=[1, 2, 2, 0], after=[1, 2.25, 2, 0])])))
+                return ProcessResult(0)
+
+            with patch("astral.spawn_layout.fetch_reference", return_value="Reference text"):
+                self.assertEqual(objective(app, None, saved.task["prompt"], task_id=task_id, resume=True,
+                                           runner=inspect), task_id)
+            attempts = get_task(app, task_id).attempts
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[-1]["outcome"], "needs_review")
+            self.assertIn("playtest pending", attempts[-1]["verification"])
+            self.assertIn("+  at: [1, 2.25, 2, 0]", attempts[-1]["diff"])
+
+            from astral.spawn_layout import plan_layout
+
+            git(world, "add", "trail.yml")
+            git(world, "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Local edit")
+            before = trail.read_bytes()
+            with self.assertRaisesRegex(ValueError, "protected block"):
+                plan_layout(world, [dict(block="hop5", field="at", before=[1, 5, 2, 0], after=[1, 5.25, 2, 0])])
+            self.assertEqual(trail.read_bytes(), before)

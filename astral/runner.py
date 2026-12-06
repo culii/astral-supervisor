@@ -19,6 +19,7 @@ class ProcessResult:
     usage: dict[str, int] | None = None
     actual_model: str | None = None
     model_rejected: bool = False
+    tool_failure: str | None = None
 
 
 def resolve_codex() -> str:
@@ -63,8 +64,43 @@ MODEL_REJECTION = re.compile(
     re.IGNORECASE,
 )
 
+TOOL_FAILURES = (
+    (
+        re.compile(
+            r"\b(?:sandbox_startup_failed|sandbox_setup_failed|sandbox_unavailable)\b"
+            r"|\b(?:could not|failed to) (?:start|initialize|launch|provision|set up) "
+            r"(?:the )?(?:(?:windows|workspace) )?sandbox\b"
+            r"|\bsandbox (?:startup|setup(?: refresh)?) (?:failed|failure)\b"
+            r"|\bsandbox (?:could not|failed to) (?:start|initialize|launch)\b"
+            r"|\bwindows sandbox failed: (?:open sandbox provisioning service"
+            r"|registered core process has no package identity)",
+            re.IGNORECASE,
+        ),
+        "Codex reported a sandbox startup failure.",
+    ),
+    (
+        re.compile(
+            r"\b(?:approval_failed|approval_denied|approval_rejected)\b"
+            r"|\bapproval(?: request(?: for [^.\r\n]{1,80}?)?)? "
+            r"(?:was )?(?:failed|denied|rejected)\b"
+            r"|\b(?:could not|failed to) (?:request|obtain) approval\b"
+            r"|\bapproval policy is never; reject command\b",
+            re.IGNORECASE,
+        ),
+        "Codex reported that the approval request failed or was denied.",
+    ),
+)
 
-def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool]:
+
+def explicit_tool_failure(detail: object) -> str | None:
+    if isinstance(detail, str):
+        for pattern, diagnostic in TOOL_FAILURES:
+            if pattern.search(detail):
+                return diagnostic
+    return None
+
+
+def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | None]:
     fields = (
         "input_tokens",
         "cached_input_tokens",
@@ -76,6 +112,7 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool]:
     usage = None
     actual_model = None
     rejected = False
+    tool_failure = None
     for line in stdout:
         try:
             event = json.loads(line)
@@ -87,10 +124,15 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool]:
         if event_type in ("error", "turn.failed"):
             error = event.get("error", event)
             if isinstance(error, dict):
-                rejected |= any(
-                    isinstance(detail, str) and MODEL_REJECTION.search(detail) is not None
-                    for detail in (error.get("code"), error.get("message"))
-                )
+                for detail in (error.get("code"), error.get("message")):
+                    tool_failure = tool_failure or explicit_tool_failure(detail)
+                    if isinstance(detail, str) and MODEL_REJECTION.search(detail):
+                        rejected = True
+        if event_type == "item.completed" and tool_failure is None:
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "command_execution":
+                if item.get("status") == "failed" or item.get("exit_code") not in (None, 0):
+                    tool_failure = explicit_tool_failure(item.get("aggregated_output"))
         if event_type != "turn.completed":
             continue
         rejected = False
@@ -109,7 +151,7 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool]:
             }
             if numeric_counts:
                 usage = numeric_counts
-    return usage, actual_model, rejected
+    return usage, actual_model, rejected, tool_failure
 
 
 def run_codex(
@@ -133,6 +175,7 @@ def run_codex(
         with subprocess.Popen(
             command,
             cwd=workspace,
+            env={key: value for key, value in os.environ.items() if not key.upper().startswith("SPAWN_")},
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,
@@ -150,8 +193,14 @@ def run_codex(
                 raise
 
         stdout.seek(0)
-        usage, actual_model, rejected = read_events(stdout)
-        if process.returncode and not timed_out and not rejected:
-            stderr.seek(0)
-            rejected = any(MODEL_REJECTION.search(line.decode("utf-8", "replace")) for line in stderr)
-        return ProcessResult(process.returncode, timed_out, usage, actual_model, rejected)
+        usage, actual_model, rejected, tool_failure = read_events(stdout)
+        check_model_error = process.returncode != 0 and not timed_out
+        stderr.seek(0)
+        for line in stderr:
+            detail = line.decode("utf-8", "replace")
+            tool_failure = tool_failure or explicit_tool_failure(detail)
+            if check_model_error and not rejected:
+                rejected = MODEL_REJECTION.search(detail) is not None
+            if tool_failure and (rejected or not check_model_error):
+                break
+        return ProcessResult(process.returncode, timed_out, usage, actual_model, rejected, tool_failure)
