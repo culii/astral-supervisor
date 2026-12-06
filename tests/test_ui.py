@@ -210,6 +210,85 @@ class DesktopTests(unittest.TestCase):
         checkout.assert_called_once_with(self.app, world)
         enroll.assert_not_called()
         self.assertEqual(list_tasks(self.app)[0]["outcome"], "success")
+        self.destroy()
+        with patch("astral.ui.saved_worlds", return_value={world}):
+            self.open_window(self.fail)
+        self.assertIn(world, self.window.spawn_status.get())
+        self.assertEqual(len(self.window.recent_tasks.get_children()), 1)
+
+    def test_overview_loads_empty_and_older_history_without_inference(self):
+        self.open_window(self.fail)
+        self.window.objective_runner = self.fail
+        self.assertEqual(self.window.recent_tasks.get_children(), ())
+        self.assertEqual(self.window.recent_status.get(), "No saved tasks yet.")
+        with closing(connect(self.app, create=True)) as connection, connection:
+            connection.execute("INSERT INTO tasks (task_id, workspace, prompt) VALUES (?, ?, ?)",
+                               ("older", str(self.repo), "Saved objective"))
+            connection.execute("""
+                INSERT INTO attempts (task_id, number, started_at, outcome)
+                VALUES ('older', 1, '2025-01-01', 'success')
+            """)
+        self.open_usage()
+        self.window.nav_buttons[self.window.command].invoke()
+        self.assertEqual(self.window.recent_tasks.get_children(), ("older",))
+        self.assertEqual(self.window.recent_tasks.set("older", "status"), "success")
+        self.assertIn("Selected model: Unknown", self.window.route.get())
+        self.assertIn("Reported model: Unknown", self.window.route.get())
+        self.assertIn("Provider: Unknown", self.window.route.get())
+        self.assertFalse(self.window.active)
+
+    def test_overview_tracks_route_changes_and_opens_latest_attempt(self):
+        from astral.providers import save_supervisor
+
+        save_supervisor(self.app, "codex", "gpt-inspector")
+        inspecting, editing = Event(), Event()
+        release_inspection, release_edit = Event(), Event()
+        calls = []
+
+        def worker(root, prompt, output, timeout, *, sandbox, model):
+            stage = prompt.split()[0]
+            calls.append((stage, model))
+            if stage == "Inspect":
+                inspecting.set()
+                self.assertTrue(release_inspection.wait(6))
+            else:
+                editing.set()
+                self.assertTrue(release_edit.wait(6))
+                self.target.write_text("# Updated\n", encoding="utf-8")
+            output.write_text('{"findings":"Checked README","affected_files":["README.md"],'
+                              '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
+            return ProcessResult(0, actual_model="gpt-inspector" if stage == "Inspect" else None)
+
+        self.open_window(self.fail)
+        self.window.objective_runner = worker
+        self.window.project.set(str(self.repo))
+        self.window.objective_input.insert("1.0", 'Investigate the README and change "Example" to "Updated"')
+        self.window.objective_button.invoke()
+        try:
+            self.pump_until(lambda: inspecting.is_set() and "Stage: Inspect" in self.window.route.get())
+            self.assertIn("Provider: Codex", self.window.route.get())
+            self.assertIn("Selected model: gpt-inspector", self.window.route.get())
+            self.assertTrue(self.window.objective_button.instate(["disabled"]))
+            self.window.submit_objective()
+            release_inspection.set()
+            self.pump_until(lambda: editing.is_set() and "Stage: Edit" in self.window.route.get())
+            self.assertIn("Selected model: Codex CLI default", self.window.route.get())
+            self.assertIn("Reported model: Unknown", self.window.route.get())
+            self.assertIn("Inspection narrowed", self.window.route.get())
+            task_id, = self.window.recent_tasks.get_children()
+            self.assertEqual(self.window.recent_tasks.set(task_id, "status"), "running")
+        finally:
+            release_inspection.set()
+            release_edit.set()
+        self.pump_until(lambda: not self.window.active)
+        self.assertEqual(calls, [("Inspect", "gpt-inspector"), ("Edit", None)])
+        self.assertEqual(self.window.recent_tasks.set(task_id, "status"), "success")
+        self.assertIn("Stage: Edit · success", self.window.route.get())
+        self.window.recent_tasks.selection_set(task_id)
+        self.root.update()
+        self.assertEqual(self.window.current_page, self.window.history_page)
+        self.assertEqual(self.window.tasks.selection(), (task_id,))
+        self.assertEqual(self.window.attempt_picker.current(), 1)
 
     def test_usage_routes_totals_and_attempt_navigation(self):
         with closing(connect(self.app, create=True)) as connection, connection:

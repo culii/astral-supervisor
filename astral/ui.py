@@ -151,46 +151,62 @@ class AstralWindow:
             row=0, column=0, sticky="w", pady=(0, 8),
         )
         self.command = ttk.Frame(content, style="App.TFrame")
-        self.command.columnconfigure(0, weight=1)
-        card = ttk.Frame(self.command, padding=18)
-        card.grid(row=0, column=0, sticky="ew")
+        self.command.columnconfigure(0, weight=3, uniform="overview")
+        self.command.columnconfigure(1, weight=2, uniform="overview")
+        self.command.rowconfigure(1, weight=1)
+        card = ttk.Frame(self.command, padding=14)
+        card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         card.columnconfigure(0, weight=1)
         ttk.Label(card, text="What shall we build?", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
-        objective_frame, self.objective_input = text_area(card, height=4)
+        objective_frame, self.objective_input = text_area(card, height=3)
         self.objective_input.bind("<<Paste>>", self.paste_objective)
         self.objective_input.configure(undo=False)
         objective_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=10)
         self.spawn_status = tk.StringVar(root, f"Saved Spawn worlds: {', '.join(worlds)}" if worlds else "")
         self.spawn_label = ttk.Label(card, textvariable=self.spawn_status)
         self.spawn_label.grid(row=5, column=0, columnspan=2, sticky="w")
-        ttk.Label(card, text="Local project (optional for a linked Spawn world)").grid(row=2, column=0, sticky="w")
+        ttk.Label(card, text="Local project (optional for Spawn)").grid(row=2, column=0, sticky="w")
         ttk.Entry(card, textvariable=self.project).grid(row=3, column=0, sticky="ew")
         ttk.Button(card, text="Browse…", command=self.browse).grid(row=3, column=1, padx=(6, 0))
         self.objective_button = ttk.Button(card, text="Submit", style="Submit.TButton", command=self.submit_objective)
         self.objective_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         extras = ttk.Frame(card)
-        extras.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        extras.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Button(extras, text="Attach images…", command=self.attach_images).pack(side="left")
         ttk.Button(extras, text="Clear images", command=self.clear_images).pack(side="left", padx=6)
         self.image_status = tk.StringVar(root, "No reference images")
-        self.image_label = ttk.Label(extras, textvariable=self.image_status)
-        self.image_label.pack(side="left", fill="x", expand=True)
-        ttk.Button(card, text="Update Lock-ins…", command=self.update_lock_ins).grid(row=7, column=0, sticky="w", pady=4)
+        self.image_label = ttk.Label(card, textvariable=self.image_status)
+        self.image_label.grid(row=7, column=0, columnspan=2, sticky="w")
+        lock_ins = ttk.Frame(card)
+        lock_ins.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        update_lock_ins = ttk.Button(lock_ins, text="Update Lock-ins…", command=self.update_lock_ins)
+        update_lock_ins.pack(side="left")
         self.lock_in_status = tk.StringVar(root)
-        ttk.Label(card, textvariable=self.lock_in_status).grid(row=8, column=0, columnspan=2, sticky="w")
+        lock_in_label = ttk.Label(lock_ins, textvariable=self.lock_in_status)
+        lock_in_label.pack(side="left", padx=(6, 0))
+        lock_ins.bind("<Configure>", lambda event: lock_in_label.configure(
+            wraplength=max(1, event.width - update_lock_ins.winfo_reqwidth() - 6),
+        ))
         self.show_lock_ins()
-        workflow = ttk.Frame(self.command, padding=18)
-        workflow.grid(row=1, column=0, sticky="ew", pady=12)
+        workflow = ttk.Frame(self.command, padding=14)
+        workflow.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         ttk.Label(workflow, text="Current workflow", style="Heading.TLabel").pack(anchor="w")
+        self.route = tk.StringVar(root, "No saved workflow.")
+        route_label = ttk.Label(workflow, textvariable=self.route, justify="left")
+        route_label.pack(fill="x", pady=(7, 5))
+        workflow.bind("<Configure>", lambda event: route_label.configure(wraplength=max(1, event.width - 28)))
         self.workflow = tk.StringVar(root, "Ready for an objective.")
-        self.workflow_label = ttk.Label(workflow, textvariable=self.workflow, justify="left")
-        self.workflow_label.pack(anchor="w", pady=6)
+        messages, message_text = text_area(workflow, height=4)
+        messages.pack(fill="both", expand=True, pady=(4, 0))
+        set_text(message_text, self.workflow.get())
+        self.workflow.trace_add("write", lambda *_: set_text(message_text, self.workflow.get()))
         self.savi_brief = ""
         self.savi_prompt_index = 0
         self.copy_brief = ttk.Button(workflow, text="Copy Savi brief", command=self.copy_savi_brief)
         self.copy_references = ttk.Button(workflow, text="Copy reference file paths",
                                           command=self.copy_reference_paths)
-        self.command.bind("<Configure>", self.resize_command)
+        card.bind("<Configure>", self.resize_command)
+        self.build_recent_tasks()
         self.history_page = ttk.Frame(content, style="App.TFrame")
         self.history_page.columnconfigure(0, weight=1)
         self.history_page.rowconfigure(0, weight=1)
@@ -213,14 +229,43 @@ class AstralWindow:
         footer = ttk.Label(root, textvariable=self.status, style="Status.TLabel", padding=(16, 6))
         footer.grid(row=2, column=0, columnspan=2, sticky="ew")
         footer.bind("<Configure>", lambda event: footer.configure(wraplength=max(1, event.width - 32)))
-        self.refresh_history()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_job = root.after(70, self.poll_events)
 
     def resize_command(self, event):
         self.spawn_label.configure(wraplength=max(1, event.width - 36))
-        self.workflow_label.configure(wraplength=max(1, event.width - 36))
-        self.image_label.configure(wraplength=max(1, event.width - 280))
+        self.image_label.configure(wraplength=max(1, event.width - 36))
+
+    def build_recent_tasks(self):
+        panel = ttk.Frame(self.command, padding=14)
+        panel.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(14, 0))
+        ttk.Label(panel, text="Recent tasks", style="Heading.TLabel").pack(anchor="w")
+        self.recent_status = tk.StringVar(self.root)
+        ttk.Label(panel, textvariable=self.recent_status).pack(anchor="w")
+        table = ttk.Frame(panel)
+        table.pack(fill="both", expand=True, pady=(6, 0))
+        self.recent_tasks = ttk.Treeview(table, columns=("request", "status"), show="headings",
+                                         height=4, selectmode="browse")
+        self.recent_tasks.heading("request", text="Request")
+        self.recent_tasks.heading("status", text="Latest status")
+        self.recent_tasks.column("request", width=250)
+        self.recent_tasks.column("status", width=160, stretch=False)
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.recent_tasks.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.recent_tasks.configure(yscrollcommand=scrollbar.set)
+        self.recent_tasks.pack(fill="both", expand=True)
+        self.recent_tasks.bind("<<TreeviewSelect>>", self.open_recent_task)
+        self.recent_attempts = {}
+
+    def open_recent_task(self, _event=None):
+        selected = self.recent_tasks.selection()
+        if not selected or self.current_page != self.command:
+            return
+        task_id = selected[0]
+        number = self.recent_attempts.get(task_id)
+        if number is not None:
+            self.recent_tasks.selection_remove(task_id)
+            self.open_saved_attempt(task_id, number)
 
     def show_page(self, view):
         if view == self.current_page:
@@ -234,6 +279,8 @@ class AstralWindow:
         self.page_title.set(self.page_titles[view])
         if view == self.usage_tab:
             self.usage_tab.refresh()
+        elif view == self.command:
+            self.refresh_history(keep_selection=True)
 
     def build_history(self, parent):
         panel = ttk.Frame(parent, padding=14)
@@ -317,6 +364,7 @@ class AstralWindow:
 
     def start_worker(self, status, operation, *args):
         self.active = True
+        self.route.set("Waiting for the next stage.")
         self.set_form_state("disabled")
         self.status.set(status)
         Thread(target=self.run_in_worker, args=(operation, *args)).start()
@@ -452,7 +500,8 @@ class AstralWindow:
             project = None
         task_id = objective(self.app_root, project, request, self.objective_runner,
                             notify=lambda message: self.events.put(("stage", message)),
-                            task_id=self.pending_objective, connection_context=context, images=images)
+                            task_id=self.pending_objective, connection_context=context, images=images,
+                            on_started=self.started)
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
@@ -470,7 +519,7 @@ class AstralWindow:
 
     def resume_spawn(self, task_id, request):
         return objective(self.app_root, None, request, self.objective_runner, task_id=task_id, resume=True,
-                         notify=lambda message: self.events.put(("stage", message)))
+                         notify=lambda message: self.events.put(("stage", message)), on_started=self.started)
 
     def run_in_worker(self, operation, *args):
         try:
@@ -509,6 +558,7 @@ class AstralWindow:
                         self.spawn_context = value.split("\nNext objective:", 1)[0]
                         self.spawn_status.set("Saved Spawn worlds: " + ", ".join(sorted(set(WORLD.findall(self.spawn_context)))))
                     self.set_form_state("normal")
+                    self.route.set("Spawn onboarding complete.")
                     self.workflow.set(value)
                     self.status.set("Ready for an objective.")
                 elif event == "clarification":
@@ -522,6 +572,7 @@ class AstralWindow:
                     self.set_form_state("normal")
                     if event == "error":
                         self.refresh_history()
+                        self.route.set("Execution stopped. See the message below.")
                         self.status.set(value)
                         self.workflow.set(value)
                     else:
@@ -533,6 +584,38 @@ class AstralWindow:
     def refresh_after_worker(self, task_id):
         self.refresh_history(task_id, announce=True, keep_selection=self.current_page == self.history_page)
 
+    def refresh_overview(self, rows, active_task):
+        self.recent_tasks.delete(*self.recent_tasks.get_children())
+        self.recent_attempts.clear()
+        for task in rows[:6]:
+            task_id = task["task_id"]
+            self.recent_attempts[task_id] = task["number"]
+            request = " ".join(task["prompt"].split()) or "(empty request)"
+            self.recent_tasks.insert("", "end", iid=task_id, values=(request, task["outcome"]))
+        self.recent_status.set("Select a task to open its latest attempt." if rows else "No saved tasks yet.")
+        if not rows or (self.active and active_task is None):
+            return
+        latest = next((task for task in rows if task["task_id"] == active_task), rows[0])
+        reason = latest["model_reason"]
+        stage = latest["objective_stage"] or "Unknown"
+        local = stage in ("Savi handoff", "Trail spacing", "Spawn dev")
+        provider = latest["model_provider"]
+        if not provider and not local:
+            if reason and reason.endswith("Supervisor: Claude Code."):
+                provider = "Claude Code"
+            elif latest["requested_model"] or reason:
+                provider = "Codex"
+        model = requested_model_label(latest)
+        if model == "CLI default":
+            model = "Codex CLI default"
+        self.route.set(
+            f"Stage: {stage} · {latest['outcome']}\n"
+            f"Provider: {provider or ('Local' if local else 'Unknown')}\n"
+            f"Selected model: {model if model != 'unknown' else 'Unknown'}\n"
+            f"Reported model: {latest['actual_model'] or 'Unknown'}\n"
+            f"Route reason: {reason or 'Unknown'}"
+        )
+
     def refresh_history(self, task_id: str | None = None, *, announce: bool = False, keep_selection: bool = False):
         if self.current_page == self.usage_tab:
             self.usage_tab.refresh()
@@ -543,6 +626,7 @@ class AstralWindow:
             return
         selected = self.tasks.selection()
         announced_task = task_id
+        self.refresh_overview(rows, announced_task)
         if keep_selection and selected:
             task_id = selected[0]
         task_id = task_id or (selected[0] if selected else None)

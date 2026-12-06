@@ -31,7 +31,7 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
-              connection_context=None, *, resume=False, images=()):
+              connection_context=None, *, resume=False, images=(), on_started=None):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
@@ -134,8 +134,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         raise ValueError("This objective has already been resumed.")
                     db.execute("UPDATE tasks SET prompt=? WHERE task_id=?", (request, task_id))
                 start_attempt(db, task_id, number, selection)
-                db.execute("UPDATE attempts SET objective_stage=? WHERE task_id=? AND number=?",
-                           (stage, task_id, number))
+                db.execute("UPDATE attempts SET objective_stage=?, model_provider=? WHERE task_id=? AND number=?",
+                           (stage, None if local_spacing else active_provider.label, task_id, number))
+            if on_started:
+                on_started(task_id)
             if local_spacing:
                 notify(f"{stage} · Local calculation\n{reason}")
                 finish_spacing(db, app, workspace, task_id, number, notify, deploy_base)

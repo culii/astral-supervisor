@@ -7,7 +7,7 @@ import sqlite3
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
-ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage")
+ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -36,6 +36,7 @@ CREATE TABLE attempts (
     model_reason TEXT,
     actual_model TEXT,
     objective_stage TEXT,
+    model_provider TEXT,
     PRIMARY KEY (task_id, number)
 )
 """
@@ -140,7 +141,8 @@ def list_tasks(workspace: Path) -> list[sqlite3.Row]:
         return connection.execute(
             """
             SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.outcome, attempts.diagnostic,
-                   attempts.requested_model, attempts.model_reason, attempts.objective_stage,
+                   attempts.number, attempts.requested_model, attempts.model_reason,
+                   attempts.actual_model, attempts.objective_stage, attempts.model_provider,
                    COALESCE(attempts.finished_at, attempts.started_at) AS updated_at
             FROM tasks JOIN attempts ON attempts.task_id = tasks.task_id
               AND attempts.number = (SELECT MAX(number) FROM attempts WHERE task_id = tasks.task_id)
