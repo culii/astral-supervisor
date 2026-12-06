@@ -6,7 +6,7 @@ from queue import Empty, SimpleQueue
 import sqlite3
 from threading import Thread
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 
 from .edit import prepare_edit
 from .codex_catalog import available_models, cached_models
@@ -16,6 +16,7 @@ from .tasks import EDIT_RUNNER, Runner, get_task, retry, retry_block_reason, run
 from .usage import UsageTab
 from .objectives import can_resume_spawn, objective
 from .runner import run_codex
+from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 
 
@@ -106,6 +107,8 @@ class AstralWindow:
         worlds = sorted(saved_worlds())
         self.spawn_context = ", ".join(worlds) or None
         self.spawn_build = False
+        self.images = ()
+        self.savi_images = ()
         self.events: SimpleQueue[tuple[str, str]] = SimpleQueue()
         self.active = False
         self.plan: tuple[Draft, ModelSelection] | None = None
@@ -152,13 +155,26 @@ class AstralWindow:
         ttk.Button(card, text="Browse…", command=self.browse).grid(row=3, column=1, padx=(6, 0))
         self.objective_button = ttk.Button(card, text="Submit", style="Submit.TButton", command=self.submit_objective)
         self.objective_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        extras = ttk.Frame(card)
+        extras.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Button(extras, text="Attach images…", command=self.attach_images).pack(side="left")
+        ttk.Button(extras, text="Clear images", command=self.clear_images).pack(side="left", padx=6)
+        self.image_status = tk.StringVar(root, "No reference images")
+        ttk.Label(extras, textvariable=self.image_status, wraplength=600).pack(side="left")
+        ttk.Button(card, text="Update Lock-ins…", command=self.update_lock_ins).grid(row=7, column=0, sticky="w", pady=4)
+        self.lock_in_status = tk.StringVar(root)
+        ttk.Label(card, textvariable=self.lock_in_status).grid(row=8, column=0, columnspan=2, sticky="w")
+        self.show_lock_ins()
         workflow = ttk.Frame(self.command, padding=18)
         workflow.grid(row=1, column=0, sticky="ew", pady=12)
         ttk.Label(workflow, text="Current workflow", style="Heading.TLabel").pack(anchor="w")
         self.workflow = tk.StringVar(root, "Ready for an objective.")
         ttk.Label(workflow, textvariable=self.workflow, wraplength=780, justify="left").pack(anchor="w", pady=6)
         self.savi_brief = ""
+        self.savi_prompt_index = 0
         self.copy_brief = ttk.Button(workflow, text="Copy Savi brief", command=self.copy_savi_brief)
+        self.copy_references = ttk.Button(workflow, text="Copy reference file paths",
+                                          command=self.copy_reference_paths)
         self.navigation.add(self.command, text="Command Centre")
         self.overview = ttk.Frame(self.navigation, style="App.TFrame", padding=(0, 10, 0, 0))
         self.overview.columnconfigure(0, weight=2, minsize=340)
@@ -358,7 +374,9 @@ class AstralWindow:
         if self.active:
             return
         self.savi_brief = ""
+        self.savi_prompt_index = 0
         self.copy_brief.pack_forget()
+        self.copy_references.pack_forget()
         request = self.objective_input.get("1.0", "end-1c")
         try:
             join = self.spawn_paste if request == "Spawn invite ready" else parse_join(request)
@@ -381,14 +399,67 @@ class AstralWindow:
             self.workflow.set("Which game or room should a separate game-session task use?")
             return
         project = self.project.get()
+        self.savi_images = self.images
+        self.clear_images()
         self.workflow.set("Choosing the initial route…")
-        self.start_worker("Starting objective…", self.run_objective, project, request)
+        self.start_worker("Starting objective…", self.run_objective, project, request, self.savi_images)
+
+    def attach_images(self):
+        if self.active:
+            return
+        paths = filedialog.askopenfilenames(parent=self.root, title="Select image references",
+                                            filetypes=[("Images", "*.png *.jpg *.jpeg *.webp")])
+        if not paths:
+            return
+        images = tuple(Path(path).resolve() for path in paths)
+        if any(not path.is_file() or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp")
+               for path in images):
+            self.status.set("Select PNG, JPEG, or WebP image files.")
+            return
+        self.images = tuple(dict.fromkeys((*self.images, *images)))
+        self.image_status.set(", ".join(path.name for path in self.images))
+
+    def clear_images(self):
+        self.images = ()
+        self.image_status.set("No reference images")
+
+    def show_lock_ins(self):
+        balance = lock_in_balance(self.app_root)
+        label = (f"@{balance.account} last reported {balance.remaining} Lock-ins on {balance.checked_at[:10]} (UTC)"
+                 if balance else "Spawn Lock-ins remaining: Unknown")
+        self.lock_in_status.set(label)
+
+    def update_lock_ins(self):
+        balance = lock_in_balance(self.app_root)
+        account = simpledialog.askstring("Spawn Lock-ins", "Creator account shown in Spawn",
+                                         initialvalue=f"@{balance.account}" if balance else "", parent=self.root)
+        if account is None:
+            return
+        remaining = simpledialog.askinteger("Spawn Lock-ins", "Remaining count shown in Spawn",
+                                            initialvalue=balance.remaining if balance else None,
+                                            minvalue=0, parent=self.root)
+        if remaining is not None:
+            try:
+                save_lock_in_balance(self.app_root, account, remaining)
+                self.show_lock_ins()
+            except (ValueError, OSError, sqlite3.Error) as error:
+                self.status.set(str(error))
 
     def copy_savi_brief(self):
         if self.savi_brief:
+            prompts = self.savi_brief.split(PROMPT_SEPARATOR)
+            index = self.savi_prompt_index
             self.root.clipboard_clear()
-            self.root.clipboard_append(self.savi_brief)
-            self.status.set("Savi brief copied.")
+            self.root.clipboard_append(prompts[index])
+            self.status.set(f"Savi prompt {index + 1} of {len(prompts)} copied.")
+            self.savi_prompt_index = (index + 1) % len(prompts)
+            if len(prompts) > 1:
+                self.copy_brief.configure(text=f"Copy Savi prompt {self.savi_prompt_index + 1} of {len(prompts)}")
+
+    def copy_reference_paths(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(" ".join(f'"{path}"' for path in self.savi_images))
+        self.status.set("Reference paths copied. Select these images in Savi’s attachment picker.")
 
     def clear_spawn_input(self):
         self.spawn_paste = None
@@ -422,15 +493,15 @@ class AstralWindow:
             message = "Could not access local Spawn enrollment storage. Check it before trying again."
         self.events.put(("spawn_finished", message))
 
-    def run_objective(self, project, request):
+    def run_objective(self, project, request, images=()):
         world = WORLD.search(request)
         use_spawn = self.spawn_build or "spawn" in request.lower()
-        context = self.spawn_context if use_spawn else None
+        context = self.spawn_context if use_spawn or not project else None
         if use_spawn and (world or context):
             project = None
         task_id = objective(self.app_root, project, request, self.objective_runner,
                             notify=lambda message: self.events.put(("stage", message)),
-                            task_id=self.pending_objective, connection_context=context)
+                            task_id=self.pending_objective, connection_context=context, images=images)
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
@@ -489,7 +560,11 @@ class AstralWindow:
                     self.workflow.set(value)
                 elif event == "savi_brief":
                     self.savi_brief = value
+                    count = len(value.split(PROMPT_SEPARATOR))
+                    self.copy_brief.configure(text=f"Copy Savi prompt 1 of {count}" if count > 1 else "Copy Savi brief")
                     self.copy_brief.pack(anchor="w", pady=(4, 0))
+                    if self.savi_images:
+                        self.copy_references.pack(anchor="w", pady=(4, 0))
                 elif event == "spawn_finished":
                     self.active = False
                     if " · verified · permission:" in value:

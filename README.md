@@ -30,10 +30,16 @@ or creates the working copy under `.astral/worlds`. Astral automatically
 sends verified edits from linked Spawn working copies to Spawn dev for playtesting.
 Builders decide when to publish the tested build to live.
 
-For creative Spawn planning, creator-side generation, or an explicit Savi
-handoff request, Command Centre can recommend Savi and prepare a copyable brief.
-Paste it into your Savi chat in the target world. Astral saves the recommendation
-and brief in task history.
+Command Centre prefers Savi for Spawn game work because Savi is included with
+Spawn. Use **Attach images** to add visual references. Astral drafts one or more
+copyable prompts locally, then you can paste the prompts and attach the selected
+files in Savi chat. Explicit Codex requests and targeted local file edits use
+the code workflow.
+
+Use **Update Lock-ins** to record the remaining count shown for your Spawn
+account. Astral uses the last reported count to recommend a regular prompt or
+a deeper Lock In for larger builds. Spawn confirms availability and you start
+Lock In in Savi chat.
 
 Use **Overview & Tasks** to choose a local Git repo, fill in the edit and its
 exact-line verification rule, and review the route before running. Select a

@@ -173,6 +173,10 @@ class UsageTests(unittest.TestCase):
             self.assertIsNone(result.actual_model)
             run_codex(workspace, "prompt", last_message, 10)
             self.assertNotIn("--model", popen.call_args.args[0])
+            image_path = workspace / "reference image.png"
+            run_codex(workspace, "Look at this", last_message, 10, images=(image_path,))
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("--image") + 1], str(image_path))
 
 
 if __name__ == "__main__":

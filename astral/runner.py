@@ -156,7 +156,7 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | 
 
 def run_codex(
     workspace: Path, prompt: str, last_message: Path, timeout: float,
-    *, sandbox: str = "read-only", model: str | None = None,
+    *, sandbox: str = "read-only", model: str | None = None, images: tuple[Path, ...] = (),
 ) -> ProcessResult:
     command = [
         resolve_codex(),
@@ -169,6 +169,8 @@ def run_codex(
     ]
     if model is not None:
         command.extend(("--model", model_id(model)))
+    for image in images:
+        command.extend(("--image", str(image)))
     command.extend(("--", prompt))
     # A temporary file has no pipe buffer to fill while we wait for Codex.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:

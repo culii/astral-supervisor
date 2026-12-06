@@ -30,14 +30,14 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
-              connection_context=None, *, resume=False):
+              connection_context=None, *, resume=False, images=()):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
     if not task_id:
         reason = savi_route(request, connection_context, use_saved_world=not project)
         if reason:
-            return record_handoff(app, project, request, reason, connection_context, notify)
+            return record_handoff(app, project, request, reason, connection_context, notify, images=images)
     first = 1
     clarification = None
     if task_id:
@@ -103,7 +103,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     consumers = set()
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
-            route = objective_route(stage, request, len(consumers))
+            route = "visual" if images and number == first else objective_route(stage, request, len(consumers))
             configured = stronger if strong and stronger else everyday
             model = None if local_spacing else configured or pick_model(catalog, route)
             selection = ModelSelection(model, f"{stage}: {reason}" +
@@ -170,8 +170,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         ref_path = Path(temp) / "spawn-reference.txt"
                         ref_path.write_text(reference, encoding="utf-8")
                         prompt += f"\nRead the complete required Spawn reference from {ref_path}. It has already been retrieved by Astral."
+                    attachments = {"images": images} if images and number == first else {}
                     result = runner(workspace, prompt, output, timeout, model=model,
-                                    sandbox="workspace-write" if stage == "Edit" else "read-only")
+                                    sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments)
                     final = output.read_text(encoding="utf-8") if output.exists() else None
                 if result.tool_failure or result.exit_code or result.timed_out or result.model_rejected:
                     outcome = "blocked"

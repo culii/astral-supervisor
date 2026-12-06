@@ -8,6 +8,7 @@ from astral.edit import git
 from astral.objectives import objective
 from astral.models import objective_route, pick_model
 from astral.runner import ProcessResult
+from astral.savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from astral.tasks import get_task
 
 
@@ -114,6 +115,35 @@ class ObjectiveTests(unittest.TestCase):
     def test_linked_spawn_code_edit_stays_on_codex(self):
         calls, _ = self.exercise('Change "Old" to "New" in button.py for the Spawn world')
         self.assertEqual(calls, [("Edit", "daily")])
+
+    def test_spawn_parkour_defaults_to_regular_savi(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            save_lock_in_balance(app, "@creator", 1)
+            task_id = objective(app, None, "Vary the jumps in the @example/park parkour", runner=self.fail)
+            attempt = get_task(app, task_id).attempts[0]
+            self.assertEqual(attempt["outcome"], "handoff_recommended")
+            self.assertNotIn("/lock-in", attempt["final_answer"])
+            self.assertEqual(lock_in_balance(app).remaining, 1)
+
+    def test_large_spawn_build_uses_reported_balance_and_reference_names(self):
+        request = "Overhaul terrain, multiplayer matchmaking, and progression in @example/park"
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            reference = app / "references" / "layout.png"
+            unknown_id = objective(app, None, request, runner=self.fail)
+            self.assertIn("Check the remaining count", get_task(app, unknown_id).attempts[0]["diagnostic"])
+            for remaining in (0, 2):
+                save_lock_in_balance(app, "@creator", remaining)
+                task_id = objective(app, None, request, runner=self.fail, images=(reference,))
+                attempt = get_task(app, task_id).attempts[0]
+                first, second = attempt["final_answer"].split(PROMPT_SEPARATOR)
+                self.assertEqual(first.startswith("/lock-in "), remaining > 0)
+                self.assertIn("layout.png", first)
+                self.assertNotIn(str(app), attempt["final_answer"])
+                self.assertIn("first pass", second)
+                self.assertIn(f"reported {remaining}", attempt["diagnostic"])
+                self.assertEqual(lock_in_balance(app).remaining, remaining)
 
     def test_blocked_spawn_inspection_resumes_with_reference_and_bounded_layout(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -125,6 +125,30 @@ class DesktopTests(unittest.TestCase):
         saved = get_task(self.app, self.window.tasks.selection()[0]).attempts[0]
         copy.assert_called_once_with(saved["final_answer"])
 
+    def test_savi_attachment_and_lock_in_prompt_sequence(self):
+        from astral.savi import save_lock_in_balance
+
+        reference = self.app / "layout.png"
+        reference.touch()
+        save_lock_in_balance(self.app, "@creator", 1)
+        self.open_window(self.fail)
+        self.window.objective_runner = self.fail
+        with patch("astral.ui.filedialog.askopenfilenames", return_value=(str(reference),)):
+            self.window.attach_images()
+        self.assertIn("layout.png", self.window.image_status.get())
+        self.window.objective_input.insert("1.0", "Overhaul terrain, multiplayer and progression for @example/park")
+        self.window.objective_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        self.assertIn("reported 1", self.window.lock_in_status.get())
+        self.assertIn("Attach the selected reference images", self.window.workflow.get())
+        with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
+            self.window.copy_brief.invoke()
+            self.assertTrue(copy.call_args.args[0].startswith("/lock-in "))
+            self.window.copy_brief.invoke()
+            self.assertIn("first pass", copy.call_args.args[0])
+            self.window.copy_references.invoke()
+            self.assertEqual(copy.call_args.args[0], f'"{reference.resolve()}"')
+
     def test_reopened_command_centre_uses_saved_spawn_world(self):
         from astral.storage import list_tasks
         world = "@example/park"
