@@ -7,7 +7,8 @@ import sqlite3
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
-ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider")
+ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider",
+                   "savi_world", "savi_references")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -37,6 +38,8 @@ CREATE TABLE attempts (
     actual_model TEXT,
     objective_stage TEXT,
     model_provider TEXT,
+    savi_world TEXT,
+    savi_references TEXT,
     PRIMARY KEY (task_id, number)
 )
 """

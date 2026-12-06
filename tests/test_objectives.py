@@ -145,7 +145,7 @@ class ObjectiveTests(unittest.TestCase):
             unknown_id = objective(app, None, request, runner=self.fail)
             self.assertIn("Check the remaining count", get_task(app, unknown_id).attempts[0]["diagnostic"])
             for remaining in (0, 2):
-                save_lock_in_balance(app, "@creator", remaining)
+                save_lock_in_balance(app, "@example", remaining)
                 task_id = objective(app, None, request, runner=self.fail, images=(reference,))
                 attempt = get_task(app, task_id).attempts[0]
                 first, second = attempt["final_answer"].split(PROMPT_SEPARATOR)

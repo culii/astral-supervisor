@@ -6,7 +6,7 @@ import tempfile
 from threading import Event
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     import tkinter as tk
@@ -111,6 +111,83 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn(invite, self.window.workflow.get())
         self.assertEqual(list_tasks(self.app), [])
 
+    def test_spawn_panel_restores_worlds_handoff_and_references(self):
+        from astral.savi import lock_in_balance, record_handoff, save_lock_in_balance
+        from astral.spawn import Identity, Join, enroll
+
+        directory = self.app / "spawn"
+        world, other = "@creator/park", "@other/arena"
+        images = tuple(self.app / name for name in ("layout.png", "lighting.png"))
+        for path in images:
+            path.touch()
+        identity = Identity("@@builder", {world: "editor"})
+        client = Mock()
+        client.identity.side_effect = [identity, None, Identity("@@builder", {world: "editor", other: "viewer"}),
+                                       Identity("@@builder", {world: "editor", other: "viewer"}), None]
+        with patch("astral.spawn.private_directory", side_effect=lambda path: path.mkdir(parents=True, exist_ok=True)):
+            enroll(Join("sbk_test_second_world", other), client=client, providers=("Codex",), directory=directory)
+            enroll(Join("sbk_test_first_world", world), client=client, providers=("Codex",), directory=directory)
+        save_lock_in_balance(self.app, "creator", 0)
+        save_lock_in_balance(self.app, "other", 3)
+        request = "Overhaul terrain, multiplayer and progression"
+        task_id = record_handoff(self.app, None, request, "Test handoff", world, lambda _: None,
+                                 images=images)
+        record_handoff(self.app, None, "Refine the arena", "Older workflow", other, lambda _: None)
+        with closing(connect(self.app)) as db, db:
+            db.execute("UPDATE attempts SET savi_world=NULL, savi_references=NULL WHERE task_id<>?", (task_id,))
+        with patch("astral.spawn.spawn_directory", return_value=directory), patch(
+            "astral.spawn.OfficialClient.identity", side_effect=AssertionError("Offline screen made a live check"),
+        ):
+            self.open_window(self.fail)
+            self.window.nav_buttons[self.window.spawn_page].invoke()
+            self.destroy()
+            self.open_window(self.fail)
+            page = self.window.spawn_page
+            self.window.nav_buttons[page].invoke()
+            self.assertEqual(set(page.world_picker["values"]), {world, other})
+            self.assertEqual(page.handoff["prompt"], "Refine the arena")
+            self.assertEqual(page.references.set("empty", "file"), "No saved paths")
+            page.world.set(world)
+            page.show_world()
+            self.assertIn("Previously verified", page.link_status.get())
+            labels = [widget.cget("text") for widget in page.connection_list.winfo_children()]
+            self.assertIn("Codex · @@builder", labels)
+            self.assertIn("Permission: editor", labels[1])
+            self.assertRegex(labels[1], r"Last verified: \d{4}-\d{2}-\d{2}")
+            self.assertIn("@creator · 0 remaining", page.balance.get())
+            self.assertIn("Source: Creator report", page.balance.get())
+            self.assertIn(lock_in_balance(self.app, "creator").checked_at[:19].replace("T", " "), page.balance.get())
+            self.assertIn(request, page.objective.get("1.0", "end"))
+            self.assertEqual(page.brief_status.get(), "Ready to copy")
+            self.assertEqual(len(page.prompts), 2)
+            self.assertFalse(page.prompts[0].startswith("/lock-in"))
+            page.prompt_picker.current(1)
+            page.show_prompt()
+            images[0].unlink()
+            with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
+                page.copy_prompt.invoke()
+                page.copy_prompt.invoke()
+                self.assertEqual([call.args[0] for call in copy.call_args_list], [page.prompts[1]] * 2)
+                self.assertEqual(page.brief_status.get(), "Ready to copy")
+                page.references.selection_set("0", "1")
+                page.copy_paths.invoke()
+                copy.assert_called_with(f'"{images[1]}"')
+            self.assertEqual(page.references.set("0", "status"), "Missing")
+            self.assertEqual(page.references.set("1", "file"), images[1].name)
+            page.open_task.invoke()
+            self.assertEqual(self.window.tasks.selection(), (task_id,))
+            self.assertEqual(self.window.attempts.selection(), ("1",))
+
+    def test_spawn_panel_empty_store(self):
+        with patch("astral.spawn.spawn_directory", return_value=self.app / "missing"):
+            self.open_window(self.fail)
+            page = self.window.spawn_page
+            self.window.nav_buttons[page].invoke()
+        self.assertEqual(page.world.get(), "")
+        self.assertIn("No prepared brief", page.brief_status.get())
+        self.assertIn("Remaining: Unknown", page.balance.get())
+        self.assertTrue(page.open_task.instate(["disabled"]))
+
     def test_command_centre_can_copy_the_saved_savi_brief(self):
         self.open_window(self.fail)
         self.window.objective_runner = self.fail
@@ -167,7 +244,7 @@ class DesktopTests(unittest.TestCase):
 
         reference = self.app / "layout.png"
         reference.touch()
-        save_lock_in_balance(self.app, "@creator", 1)
+        save_lock_in_balance(self.app, "@example", 1)
         self.open_window(self.fail)
         self.window.objective_runner = self.fail
         with patch("astral.ui.filedialog.askopenfilenames", return_value=(str(reference),)):

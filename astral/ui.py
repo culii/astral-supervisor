@@ -20,6 +20,7 @@ from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
+from .spawn_panel import SpawnPanel
 
 
 BACKGROUND = "#0e1424"
@@ -221,9 +222,12 @@ class AstralWindow:
         self.build_history(self.history_page)
         self.usage_tab = UsageTab(content, app_root, self.open_saved_attempt)
         self.usage_tab.build_header_selector(orchestrator)
+        self.spawn_page = SpawnPanel(content, app_root, self.open_saved_attempt, self.update_lock_ins,
+                                     self.copy_to_clipboard, text_area, set_text)
         destinations = {
             self.command: ("Overview", "Command Centre"),
             self.usage_tab: ("Agents", "Agents & Usage"),
+            self.spawn_page: ("Spawn & Savi", "Spawn & Savi"),
             self.history_page: ("Tasks", "Task History"),
         }
         self.page_titles = {view: title for view, (_, title) in destinations.items()}
@@ -287,6 +291,8 @@ class AstralWindow:
         self.page_title.set(self.page_titles[view])
         if view == self.usage_tab:
             self.usage_tab.refresh()
+        elif view == self.spawn_page:
+            self.spawn_page.refresh()
         elif view == self.command:
             self.refresh_history(keep_selection=True)
 
@@ -468,21 +474,29 @@ class AstralWindow:
                  if balance else "Spawn Lock-ins remaining: Unknown")
         self.lock_in_status.set(label)
 
-    def update_lock_ins(self):
-        balance = lock_in_balance(self.app_root)
-        account = simpledialog.askstring("Spawn Lock-ins", "Creator account shown in Spawn",
-                                         initialvalue=f"@{balance.account}" if balance else "", parent=self.root)
+    def update_lock_ins(self, creator=None):
+        balance = lock_in_balance(self.app_root, creator)
+        account = creator or simpledialog.askstring("Spawn Lock-ins", "Creator account shown in Spawn",
+                                                     initialvalue=f"@{balance.account}" if balance else "", parent=self.root)
         if account is None:
             return
-        remaining = simpledialog.askinteger("Spawn Lock-ins", "Remaining count shown in Spawn",
+        remaining = simpledialog.askinteger("Spawn Lock-ins", f"Remaining count shown in Spawn for @{account.lstrip('@')}",
                                             initialvalue=balance.remaining if balance else None,
                                             minvalue=0, parent=self.root)
         if remaining is not None:
             try:
                 save_lock_in_balance(self.app_root, account, remaining)
                 self.show_lock_ins()
+                if self.current_page == self.spawn_page:
+                    self.spawn_page.refresh()
             except (ValueError, OSError, sqlite3.Error) as error:
                 self.status.set(str(error))
+
+    def copy_to_clipboard(self, value, message):
+        if value is not None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(value)
+        self.status.set(message)
 
     def copy_savi_brief(self):
         if self.savi_brief:
@@ -601,6 +615,8 @@ class AstralWindow:
                     self.route.set("Spawn onboarding complete.")
                     self.workflow.set(value)
                     self.status.set("Ready for an objective.")
+                    if self.current_page == self.spawn_page:
+                        self.spawn_page.refresh()
                 elif event == "clarification":
                     self.pending_objective = value or None
                     if value:
@@ -622,6 +638,8 @@ class AstralWindow:
         self.poll_job = self.root.after(70, self.poll_events)
 
     def refresh_after_worker(self, task_id):
+        if self.current_page == self.spawn_page:
+            self.spawn_page.refresh()
         self.refresh_history(task_id, announce=True, keep_selection=self.current_page == self.history_page)
 
     def refresh_overview(self, rows, active_task):

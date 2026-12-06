@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -22,15 +23,21 @@ class LockInBalance:
     checked_at: str
 
 
-def lock_in_balance(app):
+def lock_in_balance(app, account=None):
     connection = connect(app)
     if connection is None:
         return None
     with closing(connection) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='savi_creator_balances'").fetchone():
+            row = (db.execute("SELECT * FROM savi_creator_balances WHERE account=?", (account,)).fetchone()
+                   if account is not None else db.execute(
+                       "SELECT * FROM savi_creator_balances ORDER BY checked_at DESC LIMIT 1"
+                   ).fetchone())
+            return LockInBalance(*row) if row else None
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='savi_balance'").fetchone():
             return None
         row = db.execute("SELECT account, remaining, checked_at FROM savi_balance WHERE id=1").fetchone()
-        return LockInBalance(*row) if row else None
+        return LockInBalance(*row) if row and (account is None or row["account"] == account) else None
 
 
 def save_lock_in_balance(app, account, remaining):
@@ -40,10 +47,31 @@ def save_lock_in_balance(app, account, remaining):
     if type(remaining) is not int or remaining < 0:
         raise ValueError("Enter a nonnegative remaining Lock-in count.")
     with closing(connect(app, create=True)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS savi_balance (
-                   id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL,
+        db.execute("""CREATE TABLE IF NOT EXISTS savi_creator_balances (
+                   account TEXT PRIMARY KEY,
                    remaining INTEGER NOT NULL CHECK(remaining>=0), checked_at TEXT NOT NULL)""")
-        db.execute("INSERT OR REPLACE INTO savi_balance VALUES (1, ?, ?, ?)", (account, remaining, utc_now()))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='savi_balance'").fetchone():
+            db.execute("""INSERT OR IGNORE INTO savi_creator_balances
+                          SELECT account, remaining, checked_at FROM savi_balance""")
+        db.execute("INSERT OR REPLACE INTO savi_creator_balances VALUES (?, ?, ?)", (account, remaining, utc_now()))
+
+
+def saved_handoffs(app):
+    connection = connect(app)
+    if connection is None:
+        return {}
+    with closing(connection) as db:
+        rows = db.execute("""SELECT t.prompt, a.* FROM attempts a JOIN tasks t USING (task_id)
+                             WHERE objective_stage='Savi handoff' AND outcome='handoff_recommended'
+                               AND final_answer IS NOT NULL
+                             ORDER BY COALESCE(finished_at, started_at) DESC, a.task_id, a.number DESC""")
+        latest = {}
+        for row in rows:
+            first_line = row["final_answer"].split("\n", 1)[0].removeprefix("/lock-in ")
+            world = row["savi_world"] or first_line.removeprefix("Target world: ")
+            world = world.lower() if WORLD.fullmatch(world) and not CREDENTIAL.search(world) else None
+            latest.setdefault(world, row)
+        return latest
 
 
 def savi_route(request, connection_context, *, use_saved_world=False):
@@ -117,7 +145,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or "")) or saved_worlds())
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
-    prompts, advice = make_prompts(request.replace(PROMPT_SEPARATOR, "\n\n"), target, images, lock_in_balance(app))
+    images = tuple(str(Path(image).resolve()) for image in images if not CREDENTIAL.search(str(image)))
+    creator = target[1:].split("/", 1)[0].lower() if WORLD.fullmatch(target) else None
+    balance = lock_in_balance(app, creator) if creator else None
+    prompts, advice = make_prompts(request.replace(PROMPT_SEPARATOR, "\n\n"), target, images, balance)
     brief = PROMPT_SEPARATOR.join(prompts)
     task_id = uuid4().hex
     with closing(connect(app, create=True)) as db, db:
@@ -125,9 +156,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                    (task_id, str(Path(project or app).resolve()), request))
         start_attempt(db, task_id, 1, ModelSelection(None, reason))
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', finished_at=?,
-                   outcome='handoff_recommended', final_answer=?, diagnostic=?, verification='not run'
+                   outcome='handoff_recommended', final_answer=?, diagnostic=?, verification='not run',
+                   savi_world=?, savi_references=?
                    WHERE task_id=? AND number=1""",
-                   (utc_now(), brief, f"{reason} {advice}", task_id))
+                   (utc_now(), brief, f"{reason} {advice}", target if WORLD.fullmatch(target) else None,
+                    json.dumps(images), task_id))
     next_step = ("Copy the brief into your Savi chat in Spawn." if len(prompts) == 1
                  else f"Copy the {len(prompts)} Savi prompts in order, after reviewing each pass.")
     if images:

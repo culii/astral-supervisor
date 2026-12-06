@@ -41,6 +41,11 @@ account. Astral uses the last reported count to recommend a regular prompt or
 a deeper Lock In for larger builds. Spawn confirms availability and you start
 Lock In in Savi chat.
 
+Open **Spawn & Savi** to see saved provider links and the latest handoff for a
+world. Select a prompt to copy it again, or select available image references
+to copy their paths. Paste the prompt and attach the images in Savi chat.
+The Lock-in card uses the creator report for the selected world's owner.
+
 Start new work in **Overview → Command Centre**. In **Tasks**, select a saved
 task to inspect each attempt’s verification, answer, and diff. The UI uses the
 same Astral history as the command line.

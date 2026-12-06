@@ -3,6 +3,7 @@
 from contextlib import closing
 import csv
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -175,6 +176,33 @@ def saved_worlds():
         return set()
 
 
+def saved_links():
+    """Return offline enrollment metadata, with a fallback for older verified invites."""
+    database = spawn_directory() / "enrollment.sqlite3"
+    if not database.is_file():
+        return []
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        links = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='verified_links'").fetchone():
+            for world, provider, handle, permission, checked in db.execute("SELECT * FROM verified_links"):
+                links[world, provider] = (handle, permission, checked)
+        accounts = dict(db.execute("SELECT provider, username FROM accounts"))
+        for world, provider in db.execute("SELECT DISTINCT world, provider FROM enrollment WHERE state='verified'"):
+            username = accounts.get(provider)
+            links.setdefault((world, provider), (f"@@{username}" if username else None, None, None))
+    return [
+        (world, provider, handle if handle and HANDLE.fullmatch(handle) and not CREDENTIAL.search(handle) else None,
+         permission if permission in ("owner", "admin", "editor", "viewer") else None, checked)
+        for (world, provider), (handle, permission, checked) in sorted(links.items())
+        if world and WORLD.fullmatch(world) and not CREDENTIAL.search(world) and provider in PROVIDERS
+    ]
+
+
+def save_verified_link(db, provider, identity, world):
+    db.execute("""INSERT OR REPLACE INTO verified_links VALUES (?, ?, ?, ?, ?)""",
+               (world, provider, identity.handle, identity.worlds[world], datetime.now(timezone.utc).isoformat()))
+
+
 def enroll(join, *, client=None, providers=None, directory=None, notify=lambda message: None):
     """Serialize enrollment and retain reservations across interrupted joins."""
     client = OfficialClient() if client is None else client
@@ -188,6 +216,9 @@ def enroll(join, *, client=None, providers=None, directory=None, notify=lambda m
         db.execute("""CREATE TABLE IF NOT EXISTS enrollment (
                    fingerprint TEXT PRIMARY KEY, world TEXT, provider TEXT, state TEXT)""")
         db.execute("""CREATE TABLE IF NOT EXISTS accounts (provider TEXT PRIMARY KEY, username TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS verified_links (
+                   world TEXT, provider TEXT, handle TEXT, permission TEXT, checked_at TEXT,
+                   PRIMARY KEY (world, provider))""")
         with db:
             db.execute("BEGIN IMMEDIATE")
             identities, tokens, unavailable = {}, {}, set()
@@ -213,6 +244,7 @@ def enroll(join, *, client=None, providers=None, directory=None, notify=lambda m
                                     for name, username in accounts.items()):
                     raise SpawnError("This Spawn account belongs to the other provider. Enrollment is paused.")
             for provider, identity in linked.items():
+                save_verified_link(db, provider, identity, join.world)
                 db.execute("UPDATE enrollment SET state='verified' WHERE world=? AND provider=? AND state IN ('pending', 'uncertain')",
                            (join.world, provider))
             pending = db.execute("SELECT provider, state FROM enrollment WHERE world=? AND state IN ('pending', 'uncertain')",
@@ -264,6 +296,7 @@ def enroll(join, *, client=None, providers=None, directory=None, notify=lambda m
         if verified and verified.handle == f"@@{username}" and verified.handle not in other_handles and join.world in verified.worlds:
             with db:
                 db.execute("UPDATE enrollment SET state='verified' WHERE fingerprint=?", (digest,))
+                save_verified_link(db, provider, verified, join.world)
             return connection(provider, verified, join.world) + NEXT_ACTIONS
         if verdict == "expired":
             with db:
