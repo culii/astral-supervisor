@@ -7,6 +7,7 @@ import sqlite3
 import sys
 
 from .edit import EditError, prepare_edit
+from .models import ModelSettingsError, model_id
 from .tasks import APP_ROOT, get_task, retry, run_edit, smoke
 
 
@@ -18,6 +19,13 @@ def positive_seconds(value: str) -> float:
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
     return seconds
+
+
+def model_argument(value: str) -> str:
+    try:
+        return model_id(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def main() -> int:
@@ -32,6 +40,8 @@ def main() -> int:
     run_command.add_argument("--project", type=Path, required=True)
     run_command.add_argument("--expect-file", required=True)
     run_command.add_argument("--expect-line", required=True)
+    run_command.add_argument("--model", type=model_argument, metavar="ID")
+    run_command.add_argument("--complex", action="store_true", help="Request the stronger model route")
     run_command.add_argument(
         "--timeout", type=positive_seconds, default=120, metavar="SECONDS",
         help="Seconds to wait for Codex (default: %(default)s)",
@@ -39,6 +49,7 @@ def main() -> int:
     run_command.add_argument("request")
     retry_command = commands.add_parser("retry", help="Retry a failed edit task")
     retry_command.add_argument("task_id")
+    retry_command.add_argument("--model", type=model_argument, metavar="ID")
     show_command = commands.add_parser("show", help="Display a recorded task")
     show_command.add_argument("task_id")
     args = parser.parse_args()
@@ -46,7 +57,7 @@ def main() -> int:
 
     try:
         if args.command == "retry":
-            number, outcome = retry(APP_ROOT, args.task_id)
+            number, outcome = retry(APP_ROOT, args.task_id, model=args.model)
             print(f"Task ID: {args.task_id}")
             print(f"Attempt: {number}")
             print(f"Status: {outcome}")
@@ -63,7 +74,10 @@ def main() -> int:
                     f"contain the exact line {target.line!r}.",
                     flush=True,
                 )
-                task_id, outcome = run_edit(APP_ROOT, target, args.request, args.timeout)
+                task_id, outcome = run_edit(
+                    APP_ROOT, target, args.request, args.timeout,
+                    model=args.model, complex_edit=args.complex,
+                )
             print(f"Task ID: {task_id}")
             print(f"Status: {outcome}")
             return 0 if outcome == "success" else 1
@@ -71,7 +85,7 @@ def main() -> int:
         history = get_task(workspace, args.task_id)
         if history is None and workspace.resolve() != APP_ROOT:
             history = get_task(APP_ROOT, args.task_id)
-    except (EditError, OSError, sqlite3.Error) as error:
+    except (EditError, ModelSettingsError, OSError, sqlite3.Error) as error:
         print(f"Astral: {error}", file=sys.stderr)
         return 1
     if history is None:
@@ -111,8 +125,13 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print(f"Verification: {verification}")
     if attempt["diagnostic"]:
         print(f"Diagnostic: {attempt['diagnostic']}")
-    if attempt["token_usage"]:
-        print(f"Token usage: {attempt['token_usage']}")
+    requested_model = attempt["requested_model"]
+    if requested_model is None:
+        requested_model = "CLI default" if attempt["model_reason"] else "unknown"
+    print(f"Requested model: {requested_model}")
+    print(f"Model selection reason: {attempt['model_reason'] or 'unknown'}")
+    print(f"Actual model: {attempt['actual_model'] or 'unknown'}")
+    print(f"Token usage: {attempt['token_usage'] or 'unknown'}")
     if is_edit:
         print("Diff:")
         diff = attempt["diff"]

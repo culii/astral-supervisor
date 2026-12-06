@@ -1,5 +1,6 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 import io
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -8,8 +9,9 @@ from unittest.mock import patch
 
 from astral.__main__ import main
 from astral.edit import EditError, git, prepare_edit, status
+from astral.models import MODEL_SETTINGS
 from astral.runner import ProcessResult
-from astral.storage import DATABASE, migrate
+from astral.storage import DATABASE, TASK_SCHEMA, migrate
 from astral.tasks import get_task, retry, run_edit
 
 
@@ -79,6 +81,11 @@ class EditTests(unittest.TestCase):
     def edit_notes(self):
         self.file.write_text("Original\nNew line\n", encoding="utf-8")
 
+    def configure_models(self, **models):
+        path = self.app / MODEL_SETTINGS
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(models), encoding="utf-8-sig")
+
     def test_success_with_existing_smoke_record_and_show(self):
         database = self.app / DATABASE
         database.parent.mkdir()
@@ -138,6 +145,7 @@ class EditTests(unittest.TestCase):
         task_id = first["task_id"]
         self.assertEqual((first["number"], first["outcome"]), (1, "missing_change"))
         self.assertFalse(status(self.repo))
+        self.configure_models(everyday_model="gpt-new-default", stronger_model="gpt-stronger")
 
         def second_runner(root, prompt, last_message, timeout):
             self.assertEqual(root, self.repo)
@@ -159,7 +167,10 @@ class EditTests(unittest.TestCase):
         with (
             patch("sys.argv", ["astral", "retry", task_id]),
             patch("astral.__main__.APP_ROOT", self.app),
-            patch("astral.__main__.retry", side_effect=lambda app, task: retry(app, task, runner=second_runner)),
+            patch(
+                "astral.__main__.retry",
+                side_effect=lambda app, task, **kwargs: retry(app, task, runner=second_runner, **kwargs),
+            ),
             redirect_stdout(output),
         ):
             self.assertEqual(main(), 0)
@@ -175,6 +186,8 @@ class EditTests(unittest.TestCase):
         self.assertEqual(history.attempts[0], first)
         second = history.attempts[1]
         self.assertEqual(second["outcome"], "success")
+        self.assertIsNone(second["requested_model"])
+        self.assertIn("delegating again", second["model_reason"])
         self.assertEqual(second["exit_code"], 0)
         self.assertEqual(second["verification"], "passed")
         self.assertEqual(second["final_answer"], "Edit completed.")
@@ -197,6 +210,176 @@ class EditTests(unittest.TestCase):
         self.assertIn("The expected file change or exact line is missing.", text)
         self.assertIn("Only the expected file changed and it contains the exact line.", text)
         self.assertIn("+New line", text)
+
+    def test_manual_model_rejection_and_retry_override(self):
+        self.configure_models(everyday_model="gpt-everyday", stronger_model="gpt-stronger")
+        target = prepare_edit(self.repo, "notes.txt", "New line")
+        received = []
+
+        def rejected(root, prompt, last_message, timeout, *, model=None):
+            received.append(model)
+            return ProcessResult(1, model_rejected=True)
+
+        task_id, outcome = run_edit(
+            self.app, target, "Apply the requested edit.", 15, rejected, model="gpt-unavailable"
+        )
+        self.assertEqual(outcome, "model_unavailable")
+        self.assertEqual(retry(self.app, task_id, runner=rejected), (2, "model_unavailable"))
+
+        def accepted(root, prompt, last_message, timeout, *, model=None):
+            received.append(model)
+            self.edit_notes()
+            last_message.write_text("Finished.", encoding="utf-8")
+            return ProcessResult(0, usage={"output_tokens": 5}, actual_model=model)
+
+        output = io.StringIO()
+        with (
+            patch("sys.argv", ["astral", "retry", task_id, "--model", "gpt-available"]),
+            patch("astral.__main__.APP_ROOT", self.app),
+            patch(
+                "astral.__main__.retry",
+                side_effect=lambda app, task, **kwargs: retry(app, task, runner=accepted, **kwargs),
+            ),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 0)
+        self.assertIn("Requested model: gpt-available", output.getvalue())
+        self.assertIn("Model selection reason: Explicit retry --model override", output.getvalue())
+        self.assertEqual(received, ["gpt-unavailable", "gpt-unavailable", "gpt-available"])
+        first, second, third = get_task(self.app, task_id).attempts
+        self.assertEqual(first["requested_model"], "gpt-unavailable")
+        self.assertIn("signed-in account", first["diagnostic"])
+        self.assertIsNone(first["actual_model"])
+        self.assertIn("Reusing", second["model_reason"])
+        self.assertEqual(third["requested_model"], "gpt-available")
+        self.assertEqual(third["actual_model"], "gpt-available")
+        self.assertIn('"output_tokens": 5', third["token_usage"])
+
+    def test_configured_routing_matrix(self):
+        cases = (
+            ({}, False, None, None, "CLI default"),
+            ({}, True, None, None, "stronger_model is unset"),
+            ({"stronger_model": "gpt-strong"}, False, None, None, "CLI default"),
+            ({"everyday_model": "gpt-everyday"}, True, None, "gpt-everyday", "stronger_model is unset"),
+            (
+                {"everyday_model": "gpt-everyday", "stronger_model": "gpt-strong"},
+                False, None, "gpt-everyday", "everyday route",
+            ),
+            (
+                {"everyday_model": "gpt-everyday", "stronger_model": "gpt-strong"},
+                True, None, "gpt-strong", "Stronger route",
+            ),
+            (
+                {"everyday_model": "gpt-everyday", "stronger_model": "gpt-strong"},
+                True, "gpt-manual", "gpt-manual", "Explicit run --model override",
+            ),
+        )
+        for settings, complex_edit, override, expected, reason in cases:
+            with self.subTest(settings=settings, complex_edit=complex_edit, override=override):
+                if settings:
+                    self.configure_models(**settings)
+                else:
+                    (self.app / MODEL_SETTINGS).unlink(missing_ok=True)
+                target = prepare_edit(self.repo, "notes.txt", "New line")
+
+                def fake_runner(root, prompt, last_message, timeout, *, model=None):
+                    self.assertEqual(model, expected)
+                    last_message.write_text("Finished.", encoding="utf-8")
+                    return ProcessResult(0)
+
+                task_id, outcome = run_edit(
+                    self.app, target, "Apply the requested edit.", 15, fake_runner,
+                    model=override, complex_edit=complex_edit,
+                )
+                self.assertEqual(outcome, "missing_change")
+                attempt = get_task(self.app, task_id).attempts[0]
+                self.assertEqual(attempt["requested_model"], expected)
+                self.assertIn(reason, attempt["model_reason"])
+
+    def test_cli_passes_complex_and_manual_override(self):
+        self.configure_models(stronger_model="gpt-strong")
+        args = [
+            "astral", "run", "--project", str(self.repo), "--expect-file", "notes.txt",
+            "--expect-line", "New line", "--complex", "--model", "gpt-manual",
+            "Apply the requested edit.",
+        ]
+
+        def fake_runner(root, prompt, last_message, timeout, *, model=None):
+            self.assertIn("Requested model: gpt-manual", output.getvalue())
+            self.assertEqual(model, "gpt-manual")
+            return ProcessResult(1, model_rejected=True)
+
+        output = io.StringIO()
+        with (
+            patch("sys.argv", args),
+            patch("astral.__main__.APP_ROOT", self.app),
+            patch(
+                "astral.__main__.run_edit",
+                side_effect=lambda *args, **kwargs: run_edit(*args, runner=fake_runner, **kwargs),
+            ) as launch,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 1)
+        self.assertTrue(launch.call_args.kwargs["complex_edit"])
+        self.assertIn("Status: model_unavailable", output.getvalue())
+
+    def test_reopens_attempts_from_before_model_selection(self):
+        database = self.app / DATABASE
+        database.parent.mkdir()
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute(TASK_SCHEMA)
+            connection.execute(
+                """
+                CREATE TABLE attempts (
+                    task_id TEXT, number INTEGER, started_at TEXT, finished_at TEXT, outcome TEXT,
+                    exit_code INTEGER, final_answer TEXT, diagnostic TEXT, token_usage TEXT,
+                    verification TEXT, diff TEXT, PRIMARY KEY (task_id, number)
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO tasks VALUES ('old-edit', ?, 'Saved request', 'notes.txt', 'New line')",
+                (str(self.repo),),
+            )
+            connection.execute(
+                """
+                INSERT INTO attempts VALUES ('old-edit', 1, 'start', 'finish', 'success', 0,
+                    'Saved answer', 'Saved diagnostic', NULL, 'passed', 'Saved diff')
+                """
+            )
+        output = io.StringIO()
+        with (
+            patch("sys.argv", ["astral", "show", "old-edit"]),
+            patch("astral.__main__.Path.cwd", return_value=self.app),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 0)
+        text = output.getvalue()
+        self.assertIn("Saved answer", text)
+        self.assertIn("Requested model: unknown", text)
+        self.assertIn("Actual model: unknown", text)
+        self.assertIn("Token usage: unknown", text)
+        self.assertIn("Saved diff", text)
+        attempts = get_task(self.app, "old-edit").attempts
+        self.assertEqual([attempt["number"] for attempt in attempts], [1])
+        self.assertIsNone(attempts[0]["model_reason"])
+
+    def test_reported_model_mismatch_is_not_silent(self):
+        target = prepare_edit(self.repo, "notes.txt", "New line")
+
+        def fake_runner(root, prompt, last_message, timeout, *, model=None):
+            self.edit_notes()
+            last_message.write_text("Finished.", encoding="utf-8")
+            return ProcessResult(0, actual_model="gpt-different")
+
+        task_id, outcome = run_edit(
+            self.app, target, "Apply the requested edit.", 15, fake_runner, model="gpt-requested"
+        )
+        attempt = get_task(self.app, task_id).attempts[0]
+        self.assertEqual(outcome, "model_mismatch")
+        self.assertEqual(attempt["requested_model"], "gpt-requested")
+        self.assertEqual(attempt["actual_model"], "gpt-different")
+        self.assertEqual(attempt["verification"], "passed")
 
     def test_retry_dirty_repo_preserves_edits_and_history(self):
         first = self.execute()

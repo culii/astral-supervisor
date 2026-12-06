@@ -41,6 +41,38 @@ and the expected line to be absent. If either check blocks the retry, the
 worktree and attempt history are preserved. `show` lists each attempt in order
 with its outcome, verification, and diff.
 
+## Model selection
+
+Use `run --model ID` to select a model for one edit, or
+`retry TASK_ID --model ID` to change the model for a retry. A retry without an
+override reuses the previous request, including delegation to the Codex CLI
+default. Each attempt records the requested model and selection reason.
+`show` displays the actual model and token counts if Codex reports them.
+
+To set local defaults, first test each intended ID with your signed-in CLI from
+the Astral folder. Replace `VERIFIED_MODEL_ID` with the ID you want to check.
+
+```powershell
+$modelId = 'VERIFIED_MODEL_ID'
+codex exec --sandbox read-only --model $modelId 'Reply with exactly ASTRAL_OK.'
+```
+
+Put the verified IDs in `.astral/models.json` under the Astral folder. The file
+stores model preferences. Codex continues to manage its sign-in separately.
+
+```json
+{
+  "everyday_model": "VERIFIED_EVERYDAY_ID",
+  "stronger_model": "VERIFIED_STRONGER_ID"
+}
+```
+
+Omit either setting if you have no verified ID for it. New single-file edits use
+the everyday model. Add `--complex` to `run` to select the stronger model when
+configured. If it is unset, Astral uses the everyday model or delegates to the
+CLI default. An explicit `--model` takes precedence over routing. `smoke`
+continues to use the Codex CLI default.
+
 Runs default to a 120-second timeout. Use `--timeout 60` with `smoke` or `run`
 to change it for that invocation.
 Astral saves the final answer and reported token counts. Raw subprocess logs

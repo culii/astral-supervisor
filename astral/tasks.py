@@ -1,6 +1,5 @@
 """Run Codex tasks and record each attempt with its verification result."""
 
-from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 from functools import partial
@@ -8,9 +7,11 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+from typing import Protocol
 from uuid import uuid4
 
 from .edit import EditError, EditTarget, prepare_edit, verify_edit
+from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
 from .storage import TaskHistory, connect, read_history
 
@@ -18,8 +19,14 @@ from .storage import TaskHistory, connect, read_history
 PROMPT = "Reply with exactly ASTRAL_OK."
 EXPECTED_ANSWER = "ASTRAL_OK"
 APP_ROOT = Path(__file__).resolve().parent.parent
-Runner = Callable[[Path, str, Path, float], ProcessResult]
 EDIT_RUNNER = partial(run_codex, sandbox="workspace-write")
+
+
+class Runner(Protocol):
+    def __call__(
+        self, workspace: Path, prompt: str, last_message: Path, timeout: float,
+        /, *, model: str | None = None,
+    ) -> ProcessResult: ...
 
 
 def utc_now() -> str:
@@ -39,8 +46,12 @@ def run_edit(
     request: str,
     timeout: float,
     runner: Runner = EDIT_RUNNER,
+    *,
+    model: str | None = None,
+    complex_edit: bool = False,
 ) -> tuple[str, str]:
-    return new_task(app_root, target.root, request, timeout, runner, target)
+    selection = new_edit_model(app_root, model, complex_edit=complex_edit)
+    return new_task(app_root, target.root, request, timeout, runner, target, selection)
 
 
 def new_task(
@@ -50,6 +61,7 @@ def new_task(
     timeout: float,
     runner: Runner,
     target: EditTarget | None = None,
+    selection: ModelSelection = CLI_DEFAULT,
 ) -> tuple[str, str]:
     task_id = uuid4().hex
     with closing(connect(app_root, create=True)) as connection:
@@ -65,15 +77,16 @@ def new_task(
                     target.line if target else None,
                 ),
             )
-            start_attempt(connection, task_id, 1)
+            start_attempt(connection, task_id, 1, selection)
         outcome = execute_attempt(
-            connection, task_id, 1, workspace, request, timeout, runner, target
+            connection, task_id, 1, workspace, request, timeout, runner, target, selection
         )
     return task_id, outcome
 
 
 def retry(
-    app_root: Path, task_id: str, timeout: float = 120, runner: Runner = EDIT_RUNNER
+    app_root: Path, task_id: str, timeout: float = 120, runner: Runner = EDIT_RUNNER,
+    *, model: str | None = None,
 ) -> tuple[int, str]:
     connection = connect(app_root)
     if connection is None:
@@ -102,17 +115,23 @@ def retry(
             except EditError as error:
                 raise EditError(f"Retry blocked. {error}") from error
             number = latest["number"] + 1
-            start_attempt(connection, task_id, number)
+            selection = retry_model(model, latest["requested_model"], latest["number"])
+            start_attempt(connection, task_id, number, selection)
         outcome = execute_attempt(
-            connection, task_id, number, project, task["prompt"], timeout, runner, target
+            connection, task_id, number, project, task["prompt"], timeout, runner, target, selection
         )
     return number, outcome
 
 
-def start_attempt(connection: sqlite3.Connection, task_id: str, number: int) -> None:
+def start_attempt(
+    connection: sqlite3.Connection, task_id: str, number: int, selection: ModelSelection
+) -> None:
     connection.execute(
-        "INSERT INTO attempts (task_id, number, started_at, outcome) VALUES (?, ?, ?, 'running')",
-        (task_id, number, utc_now()),
+        """
+        INSERT INTO attempts (task_id, number, started_at, outcome, requested_model, model_reason)
+        VALUES (?, ?, ?, 'running', ?, ?)
+        """,
+        (task_id, number, utc_now(), selection.model_id, selection.reason),
     )
 
 
@@ -125,9 +144,14 @@ def execute_attempt(
     timeout: float,
     runner: Runner,
     target: EditTarget | None,
+    selection: ModelSelection,
 ) -> str:
     prompt = request
     if target:
+        print(
+            f"Requested model: {selection.label}\nModel selection reason: {selection.reason}",
+            flush=True,
+        )
         prompt += (
             f"\n\nEdit only {target.relative!r}. The file must contain this exact line "
             f"after the edit: {target.line!r}. Leave the change in the working tree "
@@ -139,7 +163,8 @@ def execute_attempt(
     try:
         with tempfile.TemporaryDirectory(prefix="astral-") as directory:
             last_message = Path(directory) / "last-message.txt"
-            result = runner(workspace, prompt, last_message, timeout)
+            kwargs = {} if selection.model_id is None else {"model": selection.model_id}
+            result = runner(workspace, prompt, last_message, timeout, **kwargs)
             try:
                 answer = last_message.read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -164,9 +189,15 @@ def execute_attempt(
         if result.timed_out:
             outcome = "timeout"
             diagnostic = f"Codex exceeded the {timeout:g}-second timeout."
+        elif result.model_rejected:
+            outcome = "model_unavailable"
+            diagnostic = "Codex rejected the model or it is unavailable to the signed-in account."
         elif result.exit_code != 0:
             outcome = "nonzero_exit"
             diagnostic = f"Codex exited with code {result.exit_code}."
+        elif selection.model_id and result.actual_model and result.actual_model != selection.model_id:
+            outcome = "model_mismatch"
+            diagnostic = "Codex reported a different model from the requested model."
         elif answer is None or not answer.strip():
             outcome = "missing_result"
             diagnostic = missing_diagnostic
@@ -206,7 +237,7 @@ def execute_attempt(
             """
             UPDATE attempts
             SET finished_at = ?, outcome = ?, exit_code = ?, final_answer = ?,
-                diagnostic = ?, token_usage = ?, verification = ?, diff = ?
+                diagnostic = ?, token_usage = ?, verification = ?, diff = ?, actual_model = ?
             WHERE task_id = ? AND number = ?
             """,
             (
@@ -218,6 +249,7 @@ def execute_attempt(
                 json.dumps(result.usage) if result and result.usage else None,
                 verification,
                 diff,
+                result.actual_model if result is not None else None,
                 task_id,
                 number,
             ),

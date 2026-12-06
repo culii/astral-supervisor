@@ -6,6 +6,7 @@ import sqlite3
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
+MODEL_COLUMNS = ("requested_model", "model_reason", "actual_model")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -30,6 +31,9 @@ CREATE TABLE attempts (
     token_usage TEXT,
     verification TEXT,
     diff TEXT,
+    requested_model TEXT,
+    model_reason TEXT,
+    actual_model TEXT,
     PRIMARY KEY (task_id, number)
 )
 """
@@ -56,52 +60,58 @@ def connect(workspace: Path, *, create: bool = False) -> sqlite3.Connection | No
 
 
 def migrate(connection: sqlite3.Connection) -> None:
-    if table_exists(connection, "attempts"):
+    if set(MODEL_COLUMNS).issubset(attempt_columns(connection)):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        if table_exists(connection, "attempts"):
+        columns = attempt_columns(connection)
+        if not columns:
+            create_attempt_history(connection)
             return
-        legacy = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
-        if legacy:
-            connection.execute("ALTER TABLE tasks RENAME TO legacy_tasks")
-        connection.execute(TASK_SCHEMA)
-        connection.execute(ATTEMPT_SCHEMA)
-        connection.execute(
-            "CREATE UNIQUE INDEX active_attempt ON attempts(task_id) WHERE outcome = 'running'"
-        )
-        if not legacy:
-            return
-
-        expect_file = "expect_file" if "expect_file" in legacy else "NULL"
-        expect_line = "expect_line" if "expect_line" in legacy else "NULL"
-        verification = "verification" if "verification" in legacy else "NULL"
-        diff = "diff" if "diff" in legacy else "NULL"
-        connection.execute(
-            f"""
-            INSERT INTO tasks (task_id, workspace, prompt, expect_file, expect_line)
-            SELECT task_id, workspace, prompt, {expect_file}, {expect_line}
-            FROM legacy_tasks
-            """
-        )
-        connection.execute(
-            f"""
-            INSERT INTO attempts (
-                task_id, number, started_at, finished_at, outcome, exit_code,
-                final_answer, diagnostic, token_usage, verification, diff
-            )
-            SELECT task_id, 1, started_at, finished_at, outcome, exit_code,
-                   final_answer, diagnostic, token_usage, {verification}, {diff}
-            FROM legacy_tasks
-            """
-        )
-        connection.execute("DROP TABLE legacy_tasks")
+        for column in MODEL_COLUMNS:
+            if column not in columns:
+                connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} TEXT")
 
 
-def table_exists(connection: sqlite3.Connection, name: str) -> bool:
-    return connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
-    ).fetchone() is not None
+def attempt_columns(connection: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in connection.execute("PRAGMA table_info(attempts)")}
+
+
+def create_attempt_history(connection: sqlite3.Connection) -> None:
+    legacy = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+    if legacy:
+        connection.execute("ALTER TABLE tasks RENAME TO legacy_tasks")
+    connection.execute(TASK_SCHEMA)
+    connection.execute(ATTEMPT_SCHEMA)
+    connection.execute(
+        "CREATE UNIQUE INDEX active_attempt ON attempts(task_id) WHERE outcome = 'running'"
+    )
+    if not legacy:
+        return
+
+    expect_file = "expect_file" if "expect_file" in legacy else "NULL"
+    expect_line = "expect_line" if "expect_line" in legacy else "NULL"
+    verification = "verification" if "verification" in legacy else "NULL"
+    diff = "diff" if "diff" in legacy else "NULL"
+    connection.execute(
+        f"""
+        INSERT INTO tasks (task_id, workspace, prompt, expect_file, expect_line)
+        SELECT task_id, workspace, prompt, {expect_file}, {expect_line}
+        FROM legacy_tasks
+        """
+    )
+    connection.execute(
+        f"""
+        INSERT INTO attempts (
+            task_id, number, started_at, finished_at, outcome, exit_code,
+            final_answer, diagnostic, token_usage, verification, diff
+        )
+        SELECT task_id, 1, started_at, finished_at, outcome, exit_code,
+               final_answer, diagnostic, token_usage, {verification}, {diff}
+        FROM legacy_tasks
+        """
+    )
+    connection.execute("DROP TABLE legacy_tasks")
 
 
 @dataclass(frozen=True)

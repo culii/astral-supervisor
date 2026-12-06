@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from astral.__main__ import main
-from astral.runner import ProcessResult, read_usage
+from astral.runner import ProcessResult, read_events, run_codex
 from astral.storage import DATABASE
 from astral.tasks import PROMPT, get_task, smoke
 
@@ -108,14 +108,51 @@ class UsageTests(unittest.TestCase):
         events = io.BytesIO(
             b'non-JSON output\n'
             b'{"type":"item.completed","usage":{"input_tokens":999}}\n'
-            b'{"type":"turn.completed","usage":{"input_tokens":18,'
+            b'{"type":"turn.completed","model":"gpt-test","usage":{"input_tokens":18,'
             b'"cached_input_tokens":0,"output_tokens":4,"total_tokens":true,'
             b'"unrecognized":"raw output"}}\n'
         )
-        self.assertEqual(
-            read_usage(events),
-            {"input_tokens": 18, "cached_input_tokens": 0, "output_tokens": 4},
-        )
+        usage, model, rejected = read_events(events)
+        self.assertEqual(usage, {"input_tokens": 18, "cached_input_tokens": 0, "output_tokens": 4})
+        self.assertEqual(model, "gpt-test")
+        self.assertFalse(rejected)
+
+    def test_structured_model_rejection(self):
+        usage, model, rejected = read_events(io.BytesIO(
+            b'{"type":"turn.failed","error":{"message":"The model does not exist or you '
+            b'do not have access to it."}}\n'
+        ))
+        self.assertTrue(rejected)
+        self.assertIsNone(model)
+        self.assertIsNone(usage)
+
+    def test_runner_passes_model_as_separate_argument_and_detects_stderr_rejection(self):
+        workspace = Path.cwd()
+        last_message = workspace / "last message.txt"
+        with (
+            patch("astral.runner.resolve_codex", return_value="codex.exe"),
+            patch("astral.runner.subprocess.Popen") as popen,
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.returncode = 1
+
+            def launch(command, **streams):
+                streams["stderr"].write(
+                    b"Error: The 'gpt-test' model is not supported when using Codex with a ChatGPT account.\n"
+                )
+                return popen.return_value
+
+            popen.side_effect = launch
+            result = run_codex(workspace, "-prompt", last_message, 10, model="gpt-test")
+            self.assertEqual(
+                popen.call_args.args[0],
+                ["codex.exe", "exec", "--sandbox", "read-only", "--json",
+                 "--output-last-message", str(last_message), "--model", "gpt-test", "--", "-prompt"],
+            )
+            self.assertTrue(result.model_rejected)
+            self.assertIsNone(result.actual_model)
+            run_codex(workspace, "prompt", last_message, 10)
+            self.assertNotIn("--model", popen.call_args.args[0])
 
 
 if __name__ == "__main__":
