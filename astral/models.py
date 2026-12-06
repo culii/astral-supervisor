@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 
 
 MODEL_SETTINGS = Path(".astral") / "models.json"
@@ -55,7 +56,39 @@ def load_models(app_root: Path) -> tuple[str | None, str | None]:
     return everyday, stronger
 
 
-def new_edit_model(app_root: Path, override: str | None, *, complex_edit: bool) -> ModelSelection:
+MODEL_PREFERENCES = {
+    "focused": ("luna", "sol", "terra", "astra"),
+    "visual": ("terra", "luna", "sol", "astra"),
+    "standard": ("sol", "terra", "luna", "astra"),
+    "deep": ("astra", "sol", "terra", "luna"),
+}
+
+
+def pick_model(catalog, route):
+    for family in MODEL_PREFERENCES[route]:
+        found = []
+        for identifier in catalog:
+            match = re.fullmatch(rf"gpt-(\d+(?:\.\d+)*)-{family}", identifier)
+            if match:
+                found.append((tuple(map(int, match[1].split("."))), identifier))
+        if found:
+            return max(found)[1]
+    return catalog[0] if catalog else None
+
+
+def objective_route(stage, request, shared_count=0):
+    if stage == "Edit":
+        return "focused"
+    if re.search(r"\b(?:visual design|layout mockup|screenshot|image review)\b", request, re.I):
+        return "visual"
+    if stage in ("Inspect", "Review") and (
+        shared_count >= 3 or re.search(r"\b(?:cross-system|architecture migration|concurrency redesign)\b", request, re.I)
+    ):
+        return "deep"
+    return "focused" if stage == "Answer" and len(request) < 200 else "standard"
+
+
+def new_edit_model(app_root: Path, override: str | None, *, complex_edit: bool, catalog=()) -> ModelSelection:
     if override is not None:
         return ModelSelection(model_id(override), "Explicit run --model override.")
     everyday, stronger = load_models(app_root)
@@ -67,6 +100,10 @@ def new_edit_model(app_root: Path, override: str | None, *, complex_edit: bool) 
     )
     if everyday is not None:
         return ModelSelection(everyday, f"{reason} Using the configured everyday route.")
+    route = "standard" if complex_edit else "focused"
+    automatic = pick_model(catalog, route)
+    if automatic:
+        return ModelSelection(automatic, f"{reason} Using the {route} route from your Codex catalog.")
     return ModelSelection(None, f"{reason} everyday_model is unset; using the CLI default.")
 
 

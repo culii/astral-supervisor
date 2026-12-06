@@ -92,6 +92,15 @@ with its outcome, verification, and diff.
 
 ## Model selection
 
+When the local model IDs are unset, Astral reads the model list from your signed-in
+Codex CLI. Focused work starts with Luna when available, routine inspections use
+Sol, visual review can use Terra, and deep cross-system work can use Astra.
+The workflow and task list show the requested model. Attempt details show the
+actual model when Codex reports it.
+
+Command Centre gives answers up to 5 minutes, edits up to 10 minutes, and
+inspections and reviews up to 15 minutes per stage.
+
 Use `run --model ID` to select a model for one edit, or
 `retry TASK_ID --model ID` to change the model for a retry. A retry without an
 override reuses the previous request, including delegation to the Codex CLI

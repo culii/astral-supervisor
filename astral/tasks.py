@@ -15,6 +15,7 @@ from .edit import EditError, EditTarget, git, prepare_edit, verify_edit
 from .spawn_workspace import dev_world, send_to_dev
 from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
+from .codex_catalog import available_models
 from .storage import TaskHistory, connect, read_history
 
 
@@ -56,6 +57,8 @@ def run_edit(
 ) -> tuple[str, str]:
     if selection is None:
         selection = new_edit_model(app_root, model, complex_edit=complex_edit)
+        if selection.model_id is None and runner is EDIT_RUNNER:
+            selection = new_edit_model(app_root, model, complex_edit=complex_edit, catalog=available_models())
     return new_task(
         app_root, target.root, request, timeout, runner, target, selection, on_started=on_started
     )

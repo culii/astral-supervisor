@@ -9,8 +9,9 @@ import tempfile
 from uuid import uuid4
 
 from .edit import git, git_paths, prepare_edit, status, target_file, verify_edit
-from .models import load_models, ModelSelection
+from .models import load_models, ModelSelection, objective_route, pick_model
 from .runner import run_codex
+from .codex_catalog import available_models
 from .savi import record_handoff, savi_route
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
@@ -25,6 +26,7 @@ APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md
 FORMAT = ('Return JSON with findings (string), affected_files, remaining_work and proposed_checks '
           '(arrays of strings). Put your answer or summary in findings. For standard checks '
           'use "git diff", "exact replacement", or "python syntax". Describe other checks in plain English.')
+STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
@@ -94,13 +96,18 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     if local_spacing:
         stage = "Trail spacing"
         reason = "Calculate nearby jumps from the world’s movement settings."
+    catalog = available_models() if runner is run_codex and not local_spacing and not (everyday and stronger) else ()
     reference = None
     last_stage = first + 2 if resume else 3
     strong = False
+    consumers = set()
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
-            model = None if local_spacing else stronger if strong and stronger else everyday
-            selection = ModelSelection(model, f"{stage}: {reason}")
+            route = objective_route(stage, request, len(consumers))
+            configured = stronger if strong and stronger else everyday
+            model = None if local_spacing else configured or pick_model(catalog, route)
+            selection = ModelSelection(model, f"{stage}: {reason}" +
+                                       (f" Automatic {route} route." if model and not configured else ""))
             with db:
                 if number == 1:
                     db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
@@ -119,7 +126,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 notify(f"{stage} · Local calculation\n{reason}")
                 finish_spacing(db, app, workspace, task_id, number, notify, deploy_base)
                 return task_id
-            notify(f"{stage} · {selection.label}\n{reason}")
+            timeout = STAGE_TIMEOUTS[stage]
+            notify(f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
             checks = []
             diff = final = result = next_stage = None
             findings = ""
@@ -162,7 +170,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         ref_path = Path(temp) / "spawn-reference.txt"
                         ref_path.write_text(reference, encoding="utf-8")
                         prompt += f"\nRead the complete required Spawn reference from {ref_path}. It has already been retrieved by Astral."
-                    result = runner(workspace, prompt, output, 120, model=model,
+                    result = runner(workspace, prompt, output, timeout, model=model,
                                     sandbox="workspace-write" if stage == "Edit" else "read-only")
                     final = output.read_text(encoding="utf-8") if output.exists() else None
                 if result.tool_failure or result.exit_code or result.timed_out or result.model_rejected:
@@ -173,7 +181,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         except (ValueError, OSError):
                             checks.append("Could not collect the post-failure diff.")
                     if result.timed_out:
-                        message = "Codex reached the 120-second stage timeout."
+                        message = f"Codex reached the {timeout // 60}-minute {stage.lower()} timeout."
                         if result.tool_failure:
                             message += f" {result.tool_failure}"
                         raise ValueError(message)

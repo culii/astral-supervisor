@@ -6,12 +6,13 @@ from unittest.mock import patch
 
 from astral.edit import git
 from astral.objectives import objective
+from astral.models import objective_route, pick_model
 from astral.runner import ProcessResult
 from astral.tasks import get_task
 
 
 class ObjectiveTests(unittest.TestCase):
-    def exercise(self, request, *, shared=False, blocked=False):
+    def exercise(self, request, *, shared=False, blocked=False, timed_out=False):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp)
             repo = app / "project"
@@ -32,6 +33,9 @@ class ObjectiveTests(unittest.TestCase):
                 stage = prompt.split()[0]
                 calls.append((stage, model))
                 self.assertEqual(sandbox, "workspace-write" if stage == "Edit" else "read-only")
+                self.assertEqual(timeout, 600 if stage == "Edit" else 900)
+                if timed_out:
+                    return ProcessResult(1, timed_out=True, tool_failure="Approval was denied.")
                 if blocked:
                     return ProcessResult(1, tool_failure="Codex reported a sandbox startup failure.")
                 if stage == "Edit":
@@ -70,6 +74,19 @@ class ObjectiveTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(attempts[-1]["outcome"], "blocked")
         self.assertIn("sandbox", attempts[-1]["diagnostic"])
+
+    def test_inspection_timeout_is_reported_ahead_of_approval_warning(self):
+        calls, attempts = self.exercise("Investigate the best approach", timed_out=True)
+        self.assertEqual(calls, [("Inspect", "daily")])
+        self.assertTrue(attempts[-1]["diagnostic"].startswith("Codex reached the 15-minute inspect timeout."))
+
+    def test_catalog_routing_prefers_available_models_by_capability(self):
+        catalog = ("gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra")
+        self.assertEqual(pick_model(catalog, objective_route("Edit", "Fix a typo")), "gpt-6-luna")
+        self.assertEqual(pick_model(catalog, objective_route("Inspect", "Inspect the checkpoint flow")), "gpt-6.2-sol")
+        self.assertEqual(pick_model(catalog, objective_route("Inspect", "Review the screenshot")), "gpt-6.1-terra")
+        self.assertEqual(pick_model(catalog, objective_route("Review", "Review cross-system behavior")), "gpt-6.2-astra")
+        self.assertEqual(pick_model(("gpt-6.2-sol",), "focused"), "gpt-6.2-sol")
 
     def test_savi_brief_persists_without_a_model_call(self):
         with tempfile.TemporaryDirectory() as temp:

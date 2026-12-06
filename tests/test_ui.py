@@ -388,7 +388,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
         self.assertEqual(tuple(self.window.attempt_picker["values"]), ("Attempt 1 · tool_failure", "Attempt 2 · success"))
         second = get_task(self.app, task_id).attempts[1]
         updated = second["finished_at"][:19].replace("T", " ")
-        self.assertEqual(self.window.tasks.item(task_id, "values")[1:], (self.repo.name, "success", updated))
+        self.assertEqual(self.window.tasks.item(task_id, "values")[1:4], (self.repo.name, "success", updated))
         self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
         self.assertIn("Edited the README on retry.", self.window.answer.get("1.0", "end"))
         self.assertIn("Reusing the requested model from attempt 1.", self.window.summary.get("1.0", "end"))

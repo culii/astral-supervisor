@@ -37,6 +37,7 @@ class UsageTab(ttk.Frame):
         self.everyday = tk.StringVar(self)
         self.stronger = tk.StringVar(self)
         self.settings_error = tk.StringVar(self)
+        self.catalog = tk.StringVar(self, "Codex models have not been checked.")
         self.totals = tk.StringVar(self)
         self.detail = tk.StringVar(self)
 
@@ -51,6 +52,7 @@ class UsageTab(ttk.Frame):
         ttk.Label(routes, textvariable=self.stronger).pack(anchor="w")
         ttk.Label(routes, text="Model IDs are routing preferences.").pack(anchor="w", pady=(5, 0))
         ttk.Label(routes, textvariable=self.settings_error, wraplength=400).pack(anchor="w")
+        ttk.Label(routes, textvariable=self.catalog, wraplength=430, justify="left").pack(anchor="w", pady=(5, 0))
 
         summary = ttk.Frame(self, padding=14)
         summary.grid(row=0, column=1, sticky="nsew", padx=(7, 0), pady=(0, 10))

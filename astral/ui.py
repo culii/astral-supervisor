@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .edit import prepare_edit
+from .codex_catalog import available_models, cached_models
 from .models import ModelSelection, new_edit_model, retry_model
 from .storage import attempt_verification, list_tasks, requested_model_label
 from .tasks import EDIT_RUNNER, Runner, get_task, retry, retry_block_reason, run_edit
@@ -237,17 +238,19 @@ class AstralWindow:
         table.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 10))
         table.columnconfigure(0, weight=1)
         self.tasks = ttk.Treeview(
-            table, columns=("request", "project", "status", "updated"),
+            table, columns=("request", "project", "status", "updated", "model"),
             show="headings", height=6, selectmode="browse",
         )
         self.tasks.heading("request", text="Request")
         self.tasks.heading("project", text="Project")
         self.tasks.heading("status", text="Status")
         self.tasks.heading("updated", text="Updated (UTC)")
-        self.tasks.column("request", width=220, minwidth=64)
-        self.tasks.column("project", width=125, minwidth=72)
-        self.tasks.column("status", width=125, minwidth=98)
+        self.tasks.heading("model", text="Model (requested)")
+        self.tasks.column("request", width=140, minwidth=64)
+        self.tasks.column("project", width=80, minwidth=55)
+        self.tasks.column("status", width=100, minwidth=70)
         self.tasks.column("updated", width=147, minwidth=126, stretch=False)
+        self.tasks.column("model", width=145, minwidth=98)
         self.tasks.grid(row=0, column=0, sticky="ew")
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tasks.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -300,7 +303,8 @@ class AstralWindow:
         draft = self.current_draft()
         self.plan = None
         try:
-            selection = new_edit_model(self.app_root, draft.model or None, complex_edit=draft.complex_edit)
+            selection = new_edit_model(self.app_root, draft.model or None, complex_edit=draft.complex_edit,
+                                       catalog=cached_models())
         except ValueError as error:
             routing = f"Model selection: {error}"
         else:
@@ -441,13 +445,14 @@ class AstralWindow:
     def run_new_task(self, draft: Draft, selection: ModelSelection) -> str:
         target = prepare_edit(Path(draft.project), draft.expected_file, draft.line)
         task_id, _ = run_edit(
-            self.app_root, target, draft.request, 120, self.runner, selection=selection,
+            self.app_root, target, draft.request, 600, self.runner,
+            selection=selection if selection.model_id is not None else None,
             on_started=self.started,
         )
         return task_id
 
     def run_retry(self, task_id: str, override: str | None) -> str:
-        retry(self.app_root, task_id, runner=self.runner, model=override, on_started=self.started)
+        retry(self.app_root, task_id, timeout=600, runner=self.runner, model=override, on_started=self.started)
         return task_id
 
     def resume_spawn(self, task_id, request):
@@ -476,7 +481,11 @@ class AstralWindow:
         try:
             while True:
                 event, value = self.events.get_nowait()
-                if event == "stage":
+                if event == "catalog":
+                    self.usage_tab.catalog.set(value)
+                    if not self.active:
+                        self.update_plan()
+                elif event == "stage":
                     self.workflow.set(value)
                 elif event == "savi_brief":
                     self.savi_brief = value
@@ -525,7 +534,7 @@ class AstralWindow:
             updated = task["updated_at"][:19].replace("T", " ")
             self.tasks.insert(
                 "", "end", iid=task["task_id"],
-                values=(request, project.name or str(project), task["outcome"], updated),
+                values=(request, project.name or str(project), task["outcome"], updated, requested_model_label(task)),
             )
         if not rows:
             self.history = None
@@ -661,10 +670,20 @@ class AstralWindow:
         self.root.destroy()
 
 
+    def check_models(self):
+        def worker():
+            models = available_models(refresh=True)
+            label = "Available in Codex: " + ", ".join(models) if models else "Codex model catalog unavailable."
+            self.events.put(("catalog", label))
+
+        Thread(target=worker, daemon=True).start()
+
+
 def launch(app_root: Path) -> None:
     try:
         root = tk.Tk()
     except tk.TclError as error:
         raise OSError(f"Could not open the Tkinter window. {error}") from error
-    AstralWindow(root, app_root)
+    window = AstralWindow(root, app_root)
+    window.check_models()
     root.mainloop()
