@@ -200,7 +200,17 @@ class UsageTab(ttk.Frame):
         self.update_supervisor_choices(self.supervisor_catalog)
         self.supervisor_status.set(self.supervisor_label(selection))
         self.refresh()
+        self.event_generate("<<SupervisorSaved>>")
         return True
+
+    def reload_supervisor(self):
+        selection = load_supervisor(self.app_root)
+        self.saved_supervisor = selection
+        self.supervisor_provider.set(PROVIDERS[selection.provider].label)
+        self.supervisor_model.set(selection.model or "")
+        self.update_supervisor_choices(self.supervisor_catalog)
+        self.supervisor_status.set(self.supervisor_label(selection))
+        self.refresh()
 
     def update_discovery(self, provider, models):
         self.discovered[provider] = tuple(models)

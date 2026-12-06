@@ -9,10 +9,11 @@ import tempfile
 from uuid import uuid4
 
 from .edit import git, git_paths, prepare_edit, status, target_file, verify_edit
-from .models import load_models, ModelSelection, objective_route, pick_model
+from .models import ModelSelection, objective_route, pick_model
 from .runner import run_codex
 from .codex_catalog import available_models
-from .providers import PROVIDERS, load_supervisor
+from .providers import PROVIDERS
+from .settings import load_execution
 from .savi import record_handoff, savi_route
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
@@ -75,7 +76,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     workspace = Path(project or app).resolve()
     if project:
         workspace = Path(git(workspace, "rev-parse", "--show-toplevel").decode().strip()).resolve()
-    everyday, _ = load_models(app)
+    supervisor, (everyday, _) = load_execution(app)
     task_id = task_id or uuid4().hex
     stage = "Inspect"
     if answer:
@@ -98,7 +99,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     if local_spacing:
         stage = "Trail spacing"
         reason = "Calculate nearby jumps from the world’s movement settings."
-    supervisor = load_supervisor(app) if not local_spacing else None
+    supervisor = supervisor if not local_spacing else None
     catalog = available_models() if runner is run_codex and not local_spacing else ()
     reference = None
     last_stage = first + 2 if resume else 3

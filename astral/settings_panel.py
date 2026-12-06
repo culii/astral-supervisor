@@ -1,0 +1,83 @@
+"""Execution preferences and their saved routing behavior."""
+
+import tkinter as tk
+from tkinter import ttk
+
+from .codex_catalog import cached_models
+from .providers import PROVIDERS
+from .settings import execution_preview, load_execution, save_execution
+
+
+class SettingsPanel(ttk.Frame):
+    def __init__(self, parent, app, changed):
+        super().__init__(parent, style="App.TFrame")
+        self.app, self.changed = app, changed
+        self.provider = tk.StringVar(self)
+        self.supervisor_model = tk.StringVar(self)
+        self.everyday = tk.StringVar(self)
+        self.stronger = tk.StringVar(self)
+        self.effective = tk.StringVar(self)
+        self.message = tk.StringVar(self)
+        self.columnconfigure(0, weight=1, uniform="settings")
+        self.columnconfigure(1, weight=1, uniform="settings")
+        self.rowconfigure(0, weight=1)
+        form = ttk.Frame(self, padding=16)
+        form.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        form.columnconfigure(0, weight=1)
+        ttk.Label(form, text="Execution preferences", style="Heading.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 12))
+        for row, (label, variable, choices) in enumerate((
+            ("Supervisor provider", self.provider, tuple(PROVIDERS)),
+            ("Supervisor model · blank for provider default", self.supervisor_model, None),
+            ("Everyday Codex worker · optional", self.everyday, None),
+            ("Stronger Codex worker · optional", self.stronger, None),
+        )):
+            ttk.Label(form, text=label).grid(row=row * 2 + 1, column=0, sticky="w", pady=(6, 3))
+            picker = ttk.Combobox(form, textvariable=variable, values=choices or (),
+                                  state="readonly" if choices else "normal")
+            picker.grid(row=row * 2 + 2, column=0, sticky="ew")
+        saved = ttk.Frame(self, padding=16)
+        saved.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        ttk.Label(saved, text="Saved behavior", style="Heading.TLabel").pack(anchor="w")
+        explanation = ttk.Label(saved, textvariable=self.effective, justify="left")
+        explanation.pack(fill="x", pady=(10, 0))
+        saved.bind("<Configure>", lambda event: explanation.configure(wraplength=max(1, event.width - 32)))
+        actions = ttk.Frame(self, padding=12)
+        actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.save_button = ttk.Button(actions, text="Save changes", style="Submit.TButton", command=self.save)
+        self.save_button.pack(side="left")
+        ttk.Button(actions, text="Discard unsaved edits", command=self.discard).pack(side="left", padx=8)
+        feedback = ttk.Label(self, textvariable=self.message, justify="left")
+        feedback.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.bind("<Configure>", lambda event: feedback.configure(wraplength=max(1, event.width - 16)))
+        self.discard()
+
+    def refresh(self):
+        try:
+            supervisor, models = load_execution(self.app)
+        except (OSError, ValueError) as error:
+            self.effective.set(f"Could not read saved settings. {error}")
+            return None
+        self.effective.set(execution_preview(supervisor, models, cached_models()))
+        return supervisor, models
+
+    def discard(self):
+        saved = self.refresh()
+        if saved:
+            supervisor, models = saved
+            self.provider.set(supervisor.provider)
+            self.supervisor_model.set(supervisor.model or "")
+            self.everyday.set(models[0] or "")
+            self.stronger.set(models[1] or "")
+            self.message.set("Showing saved preferences.")
+
+    def save(self):
+        try:
+            save_execution(self.app, self.provider.get(), self.supervisor_model.get(),
+                           self.everyday.get(), self.stronger.get())
+        except (OSError, ValueError) as error:
+            self.message.set(f"Could not save settings. {error}")
+            self.refresh()
+            return
+        self.changed()
+        self.discard()
+        self.message.set("Saved. These choices apply to the next task or retry.")

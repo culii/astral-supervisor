@@ -44,8 +44,8 @@ def load_models(app_root: Path) -> tuple[str | None, str | None]:
     except (OSError, ValueError, RecursionError) as error:
         raise ModelSettingsError(f"Could not read {path} as a JSON object.") from error
     keys = ("everyday_model", "stronger_model")
-    if not isinstance(settings, dict) or (settings.keys() - keys):
-        raise ModelSettingsError(f"{path} supports only everyday_model and stronger_model.")
+    if not isinstance(settings, dict):
+        raise ModelSettingsError(f"{path} must contain a JSON object.")
     try:
         everyday, stronger = (
             model_id(settings[key]) if settings.get(key) is not None else None
@@ -91,7 +91,13 @@ def objective_route(stage, request, shared_count=0):
 def new_edit_model(app_root: Path, override: str | None, *, complex_edit: bool, catalog=()) -> ModelSelection:
     if override is not None:
         return ModelSelection(model_id(override), "Explicit run --model override.")
-    everyday, stronger = load_models(app_root)
+    return edit_model(load_models(app_root), override, complex_edit=complex_edit, catalog=catalog)
+
+
+def edit_model(models, override=None, *, complex_edit=False, catalog=()):
+    if override is not None:
+        return ModelSelection(model_id(override), "Explicit run --model override.")
+    everyday, stronger = models
     if complex_edit and stronger is not None:
         return ModelSelection(stronger, "Stronger route requested with --complex.")
     reason = (

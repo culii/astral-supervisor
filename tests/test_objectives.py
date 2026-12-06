@@ -15,7 +15,8 @@ from astral.tasks import get_task
 
 
 class ObjectiveTests(unittest.TestCase):
-    def exercise(self, request, *, shared=False, blocked=False, timed_out=False, supervisor=None):
+    def exercise(self, request, *, shared=False, blocked=False, timed_out=False, supervisor=None,
+                 change_preferences=False):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp)
             repo = app / "project"
@@ -35,6 +36,9 @@ class ObjectiveTests(unittest.TestCase):
             def worker(root, prompt, output, timeout, *, sandbox, model):
                 stage = prompt.split()[0]
                 calls.append((stage, model))
+                if change_preferences and len(calls) == 1:
+                    from astral.settings import save_execution
+                    save_execution(app, "codex", "future-supervisor", "future-worker", "")
                 self.assertEqual(sandbox, "workspace-write" if stage == "Edit" else "read-only")
                 self.assertEqual(timeout, 600 if stage == "Edit" else 900)
                 if timed_out:
@@ -75,6 +79,10 @@ class ObjectiveTests(unittest.TestCase):
         self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
         self.assertIn("narrowed", attempts[-1]["model_reason"])
         self.assertEqual(attempts[-1]["outcome"], "success")
+
+    def test_running_objective_keeps_its_preference_snapshot(self):
+        calls, _ = self.exercise('Investigate the UI and change "Old" to "New"', change_preferences=True)
+        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
 
     def test_sandbox_failure_stops(self):
         calls, attempts = self.exercise('Change "Old" to "New" in button.py', blocked=True)

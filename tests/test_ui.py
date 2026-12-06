@@ -235,6 +235,58 @@ class DesktopTests(unittest.TestCase):
             self.window.show_page(self.window.spawn_page)
             self.assertEqual(self.window.spawn_page.world.get(), "@example/second")
 
+    def test_settings_save_discard_sync_failure_and_reopen(self):
+        from astral.models import load_models, new_edit_model, retry_model
+        from astral.providers import load_supervisor
+
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.window.show_page(settings)
+        settings.provider.set("claude")
+        settings.supervisor_model.set("sonnet")
+        settings.everyday.set("daily")
+        settings.stronger.set("strong")
+        settings.save_button.invoke()
+        self.root.update()
+        self.assertEqual(self.window.usage_tab.header_model.get(), "Claude Code · sonnet")
+        self.assertEqual(self.window.usage_tab.supervisor_model.get(), "sonnet")
+        self.assertEqual(load_models(self.app), ("daily", "strong"))
+        self.assertEqual(new_edit_model(self.app, None, complex_edit=False).model_id, "daily")
+        self.assertEqual(new_edit_model(self.app, None, complex_edit=True).model_id, "strong")
+        self.assertEqual(retry_model(None, "prior-model", 1).model_id, "prior-model")
+        settings.supervisor_model.set("other")
+        settings.everyday.set("bad model")
+        settings.save()
+        self.assertIn("Could not save", settings.message.get())
+        self.assertEqual(load_supervisor(self.app).model, "sonnet")
+        self.assertEqual(load_models(self.app), ("daily", "strong"))
+        settings.discard()
+        self.assertEqual(settings.everyday.get(), "daily")
+        settings.everyday.set("new-daily")
+        with patch("astral.settings.save_preferences", side_effect=OSError("read only")):
+            settings.save()
+        self.assertIn("read only", settings.message.get())
+        self.assertIn("daily", settings.effective.get())
+        self.assertEqual(load_models(self.app), ("daily", "strong"))
+        panel = self.window.usage_tab
+        panel.header_model.set("Astra (Default)")
+        panel.header_picker.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.window.show_page(self.window.command)
+        self.window.show_page(settings)
+        self.assertEqual(settings.provider.get(), "codex")
+        self.assertEqual(settings.supervisor_model.get(), "")
+        settings.everyday.set("")
+        settings.stronger.set("")
+        settings.save()
+        self.assertIsNone(new_edit_model(self.app, None, complex_edit=False).model_id)
+        self.assertIn("Codex CLI default", settings.effective.get())
+        self.destroy()
+        self.open_window(self.fail)
+        self.assertEqual(load_models(self.app), (None, None))
+        self.assertEqual(self.window.settings_page.everyday.get(), "")
+        self.assertEqual(self.window.usage_tab.header_model.get(), "Astra (Default)")
+
     def test_command_centre_can_copy_the_saved_savi_brief(self):
         self.open_window(self.fail)
         self.window.objective_runner = self.fail

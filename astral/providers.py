@@ -6,13 +6,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 from typing import Callable
 
 from .edit import EditError, git, target_file
 from .models import ModelSettingsError, model_id, pick_model
 from .runner import ProcessResult, run_codex
 from .spawn import CREDENTIAL
+from .settings_io import save_preferences
 
 
 SETTINGS = Path(".astral") / "supervisor.json"
@@ -140,10 +140,5 @@ def load_supervisor(app):
 
 def save_supervisor(app, provider, model):
     selection = validate_supervisor(provider, model)
-    path = app / SETTINGS
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-        staged = Path(directory) / path.name
-        staged.write_text(json.dumps(asdict(selection), indent=2) + "\n", encoding="utf-8")
-        staged.replace(path)
+    save_preferences(app, {SETTINGS: asdict(selection)})
     return selection

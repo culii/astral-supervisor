@@ -23,6 +23,7 @@ from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
 from .image_clipboard import copy_image
+from .settings_panel import SettingsPanel
 
 
 BACKGROUND = "#0e1424"
@@ -233,11 +234,14 @@ class AstralWindow:
         self.spawn_page = SpawnPanel(content, app_root, self.open_saved_attempt, self.update_lock_ins,
                                      self.copy_to_clipboard, text_area, set_text,
                                      selected_world=self.spawn_context, select_world=self.select_spawn_world)
+        self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor)
+        self.usage_tab.bind("<<SupervisorSaved>>", lambda _: self.settings_page.discard())
         destinations = {
             self.command: ("Overview", "Command Centre"),
             self.usage_tab: ("Agents", "Agents & Usage"),
             self.spawn_page: ("Spawn & Savi", "Spawn & Savi"),
             self.history_page: ("Tasks", "Task History"),
+            self.settings_page: ("Settings", "Settings"),
         }
         self.page_titles = {view: title for view, (_, title) in destinations.items()}
         self.nav_buttons = {}
@@ -302,6 +306,8 @@ class AstralWindow:
             self.usage_tab.refresh()
         elif view == self.spawn_page:
             self.spawn_page.refresh()
+        elif view == self.settings_page:
+            self.settings_page.refresh()
         elif view == self.command:
             self.refresh_history(keep_selection=True)
 

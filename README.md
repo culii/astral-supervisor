@@ -76,6 +76,13 @@ models reported by saved runs. **Refresh discovery** uses Codex's model catalog.
 The **Routing preferences & totals** tab contains supervisor controls and usage
 totals. Provider availability describes local CLI evidence and discovery results.
 
+**Settings** edits the supervisor provider and model plus the everyday and stronger
+Codex worker preferences. **Save changes** validates the whole form.
+**Discard unsaved edits** restores saved values. The saved behavior panel uses
+the execution routing rules and cached model discovery. Changes apply to the
+next task or retry. A running objective keeps its settings for all remaining
+stages, and manual retry normally reuses the previous attempt's model.
+
 ```powershell
 python -m astral smoke
 python -m astral show 'TASK_ID'
