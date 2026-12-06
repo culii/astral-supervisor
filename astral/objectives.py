@@ -14,6 +14,7 @@ from .runner import run_codex
 from .codex_catalog import available_models
 from .providers import PROVIDERS
 from .settings import load_execution
+from .references import reference_context
 from .savi import record_handoff, savi_route
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
@@ -32,7 +33,7 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
-              connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None):
+              connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=()):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
@@ -40,9 +41,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         reason = savi_route(request, connection_context, use_saved_world=not project)
         if reason:
             return record_handoff(app, project, request, reason, connection_context, notify, images=images,
-                                  writer=savi_writer)
+                                  writer=savi_writer, references=references)
     first = 1
     clarification = None
+    documents = reference_context(references)
     if task_id:
         history = get_task(app, task_id)
         prior_outcome = "blocked" if resume else "needs_clarification"
@@ -51,6 +53,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         if resume and not can_resume_spawn(app, history):
             raise ValueError("This objective cannot be resumed as a Spawn inspection.")
         first = history.attempts[-1]["number"] + 1
+        if not documents:
+            documents = history.attempts[-1]["reference_context"] or ""
         project = history.task["workspace"]
         if resume:
             request = history.task["prompt"]
@@ -138,6 +142,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 start_attempt(db, task_id, number, selection)
                 db.execute("UPDATE attempts SET objective_stage=?, model_provider=? WHERE task_id=? AND number=?",
                            (stage, None if local_spacing else active_provider.label, task_id, number))
+                db.execute("UPDATE attempts SET reference_context=? WHERE task_id=? AND number=?",
+                           (documents or None, task_id, number))
             if on_started:
                 on_started(task_id)
             if local_spacing:
@@ -153,7 +159,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             verified = "not run"
             deploy_file = None
             try:
-                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}"
+                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}"
                 if connection_context:
                     prompt += f"\nVerified Spawn connection context: {connection_context}"
                 if connection_context or managed_world:

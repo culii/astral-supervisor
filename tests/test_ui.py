@@ -94,6 +94,38 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("success", self.window.workflow.get())
         self.assertIn("README updated", self.window.workflow.get())
 
+    def test_overview_reference_file_reaches_worker_and_saved_history(self):
+        from astral.tasks import get_task
+
+        export = self.app / "other-chat.md"
+        export.write_text("# Plan\nAppend Ready for review after the title.", encoding="utf-8")
+        self.open_window(self.fail)
+        with patch("astral.ui.filedialog.askopenfilenames", return_value=(str(export),)):
+            self.window.reference_button.invoke()
+        self.assertIn("other-chat.md", self.window.image_status.get())
+        self.open_usage()
+        self.window.show_page(self.window.command)
+        export.unlink()
+
+        def worker(root, prompt, output, timeout, **kwargs):
+            self.assertIn("Append Ready for review after the title.", prompt)
+            self.assertIn("quoted source material", prompt)
+            self.assertIn("other-chat.md", prompt)
+            self.target.write_text("# Example\nReady for review\n", encoding="utf-8")
+            output.write_text('{"findings":"README updated","affected_files":["README.md"],'
+                              '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
+            return ProcessResult(0)
+
+        self.window.objective_runner = worker
+        self.window.project.set(str(self.repo))
+        self.window.objective_input.insert("1.0", "Append Ready for review to README.md")
+        self.window.objective_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        task_id, = self.window.tasks.get_children()
+        self.assertEqual(get_task(self.app, task_id).attempts[0]["outcome"], "success")
+        self.assertIn("other-chat.md", get_task(self.app, task_id).attempts[0]["reference_context"])
+        self.assertEqual(self.window.references, ())
+
     def test_spawn_paste_bypasses_normal_objective(self):
         self.open_window(self.fail)
         self.window.objective_runner = self.fail

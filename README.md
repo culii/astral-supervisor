@@ -15,6 +15,12 @@ text and Git diff, checks Python syntax where applicable, and records each
 stage under the same task. Shared behavior and outstanding checks can require
 human review. A workflow runs at most three worker stages.
 
+Use **Add reference file…** in Overview to attach exports from other AI chats.
+Markdown, TXT, JSON, YAML, CSV/TSV, HTML, XML, RST, TOML, logs and DOCX are supported.
+Attach up to six documents with 24,000 characters in total. Their text is saved
+with the attempt and supplied as quoted context to the worker or Savi brief
+writer. **Clear** removes the attached files and images before submission.
+
 Paste a fresh Spawn world join prompt into **What shall we build?** and select
 **Submit** to link an eligible local provider. Install Bun and the
 [official Spawn client](https://www.spawn.co/llms.txt) first with

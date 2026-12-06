@@ -13,6 +13,7 @@ from .savi_image import generate_reference, write_flower_reference, write_voxel_
 from .spawn import CREDENTIAL, WORLD, saved_worlds
 from .storage import connect
 from .tasks import start_attempt, utc_now
+from .references import reference_context
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
@@ -224,7 +225,7 @@ def make_prompts(request, target, images, balance):
             "before publishing.",), advice
 
 
-def draft_handoff(writer, app, request, target, images, balance, model):
+def draft_handoff(writer, app, request, target, images, balance, model, documents=""):
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
@@ -253,6 +254,7 @@ def draft_handoff(writer, app, request, target, images, balance, model):
         "and style suited to the objective. Attached images, if any, are visual context. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
         + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None})
+        + documents
     )
     result = None
     try:
@@ -298,7 +300,7 @@ def render_references(app, task_id, plans):
     return paths
 
 
-def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None):
+def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None, references=()):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or "")) or saved_worlds())
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
@@ -309,16 +311,18 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     balance = lock_in_balance(app, creator) if creator else None
     model = load_models(app)[0] if writer else None
     selection = ModelSelection(model, reason)
+    documents = reference_context(references)
     with closing(connect(app, create=True)) as db, db:
         db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
                    (task_id, str(Path(project or app).resolve()), request))
         start_attempt(db, task_id, 1, selection)
         db.execute("UPDATE attempts SET objective_stage='Savi handoff', model_provider=? WHERE task_id=?",
                    ("Codex" if writer else None, task_id))
+        db.execute("UPDATE attempts SET reference_context=? WHERE task_id=?", (documents or None, task_id))
     drafted = result = None
     if writer:
         notify("Drafting the Savi brief and any visual references…")
-        drafted, result = draft_handoff(writer, app.resolve(), request, target, images, balance, model)
+        drafted, result = draft_handoff(writer, app.resolve(), request, target, images, balance, model, documents)
     reference_note = ""
     concepts = []
     image_prompts = drafted[1] if drafted else None
@@ -361,6 +365,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         prompts, advice = make_prompts(request.replace(PROMPT_SEPARATOR, "\n\n"), target, images, balance)
         if writer:
             advice = "Model drafting was unavailable or returned an invalid brief. Saved a basic local draft. " + advice
+        if documents:
+            prompts = (prompts[0] + documents, *prompts[1:])
     brief = PROMPT_SEPARATOR.join(prompts)
     diagnostic = " ".join(filter(None, (reason, advice, reference_note)))
     with closing(connect(app, create=True)) as db, db:

@@ -23,7 +23,7 @@ def active_world(app, world=None):
         row = db.execute("SELECT world FROM workspace_selection WHERE id=1").fetchone()
         return row[0] if row else None
 ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider",
-                   "savi_world", "savi_references")
+                   "savi_world", "savi_references", "reference_context")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -55,6 +55,7 @@ CREATE TABLE attempts (
     model_provider TEXT,
     savi_world TEXT,
     savi_references TEXT,
+    reference_context TEXT,
     PRIMARY KEY (task_id, number)
 )
 """

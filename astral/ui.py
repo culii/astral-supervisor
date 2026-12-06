@@ -24,6 +24,7 @@ from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
 from .image_clipboard import copy_image
 from .settings_panel import SettingsPanel
+from .references import TEXT_FORMATS, read_references
 
 
 BACKGROUND = "#0e1424"
@@ -124,6 +125,7 @@ class AstralWindow:
         )
         self.spawn_build = False
         self.images = ()
+        self.references = ()
         self.savi_images = ()
         self.events: SimpleQueue[tuple[str, str]] = SimpleQueue()
         self.active = False
@@ -191,8 +193,10 @@ class AstralWindow:
         extras = ttk.Frame(card)
         extras.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Button(extras, text="Attach images…", command=self.attach_images).pack(side="left")
-        ttk.Button(extras, text="Clear images", command=self.clear_images).pack(side="left", padx=6)
-        self.image_status = tk.StringVar(root, "No reference images")
+        self.reference_button = ttk.Button(extras, text="Add reference file…", command=self.attach_references)
+        self.reference_button.pack(side="left", padx=6)
+        ttk.Button(extras, text="Clear", command=self.clear_attachments).pack(side="left")
+        self.image_status = tk.StringVar(root, "No references attached")
         self.image_label = ttk.Label(card, textvariable=self.image_status)
         self.image_label.grid(row=7, column=0, columnspan=2, sticky="w")
         lock_ins = ttk.Frame(card)
@@ -460,13 +464,15 @@ class AstralWindow:
             return
         project = self.project.get()
         self.savi_images = self.images
+        references = self.references
+        self.references = ()
         self.clear_images()
         self.workflow.set("Choosing the initial route…")
         use_spawn = self.spawn_build or "spawn" in request.lower()
         context = self.spawn_context if use_spawn or not project else None
         if use_spawn and (WORLD.search(request) or context):
             project = None
-        self.start_worker("Starting objective…", self.run_objective, project, request, self.savi_images, context)
+        self.start_worker("Starting objective…", self.run_objective, project, request, self.savi_images, context, references)
 
     def attach_images(self):
         if self.active:
@@ -481,11 +487,42 @@ class AstralWindow:
             self.status.set("Select PNG, JPEG, or WebP image files.")
             return
         self.images = tuple(dict.fromkeys((*self.images, *images)))
-        self.image_status.set(", ".join(path.name for path in self.images))
+        self.update_attachment_status()
+
+    def attach_references(self):
+        if self.active:
+            return
+        paths = filedialog.askopenfilenames(
+            parent=self.root, title="Add reference files from an AI chat",
+            filetypes=[("Reference documents", " ".join("*" + extension for extension in (*TEXT_FORMATS, ".docx"))),
+                       ("All files", "*.*")],
+        )
+        if not paths:
+            return
+        try:
+            references = read_references(paths)
+            merged = {item.name: item for item in (*self.references, *references)}
+            if len(merged) > 6 or sum(len(item.text) for item in merged.values()) > 24_000:
+                raise ValueError("Attach up to six files with at most 24,000 characters in total.")
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        self.references = tuple(merged.values())
+        self.update_attachment_status()
+
+    def update_attachment_status(self):
+        names = [path.name for path in self.images] + [reference.name for reference in self.references]
+        self.image_status.set(", ".join(names) or "No references attached")
+
+    def clear_attachments(self):
+        if self.active:
+            return
+        self.references = ()
+        self.clear_images()
 
     def clear_images(self):
         self.images = ()
-        self.image_status.set("No reference images")
+        self.update_attachment_status()
 
     def show_lock_ins(self):
         balance = lock_in_balance(self.app_root)
@@ -581,11 +618,11 @@ class AstralWindow:
         self.spawn_build = True
         self.project.set("")
 
-    def run_objective(self, project, request, images=(), context=None):
+    def run_objective(self, project, request, images=(), context=None, references=()):
         task_id = objective(self.app_root, project, request, self.objective_runner,
                             notify=lambda message: self.events.put(("stage", message)),
                             task_id=self.pending_objective, connection_context=context, images=images,
-                            on_started=self.started, savi_writer=self.savi_writer)
+                            on_started=self.started, savi_writer=self.savi_writer, references=references)
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
@@ -917,6 +954,7 @@ class AstralWindow:
             f"Token usage: {attempt['token_usage'] or 'unknown'}\n\n"
             f"Started (UTC): {attempt['started_at']}\n"
             f"Finished (UTC): {attempt['finished_at'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}"
+            f"{attempt['reference_context'] or ''}"
         )
         set_text(self.summary, summary)
         answer = attempt["final_answer"]

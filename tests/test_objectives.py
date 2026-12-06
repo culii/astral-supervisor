@@ -241,6 +241,25 @@ class ObjectiveTests(unittest.TestCase):
             self.assertIn("raked gravel", attempt["final_answer"])
             self.assertEqual(json.loads(attempt["savi_references"]), [str(path)])
 
+    def test_savi_drafter_receives_reference_document(self):
+        from astral.references import Reference
+
+        def writer(root, prompt, output, timeout, **kwargs):
+            self.assertIn("Use two stone lanterns at the entrance", prompt)
+            output.write_text(json.dumps({
+                "prompts": ["Build the garden with two stone lanterns at the entrance."],
+                "image_prompts": [],
+            }), encoding="utf-8")
+            return ProcessResult(0)
+
+        with tempfile.TemporaryDirectory() as folder:
+            task_id = objective(Path(folder), None, "Ask Savi to build a garden using the attached plan",
+                                runner=self.fail, savi_writer=writer, connection_context="@example/park",
+                                references=(Reference("plan.md", "Use two stone lanterns at the entrance"),))
+            attempt = get_task(Path(folder), task_id).attempts[0]
+            self.assertIn("plan.md", attempt["reference_context"])
+            self.assertIn("two stone lanterns", attempt["final_answer"])
+
     def test_savi_preserves_creator_facing_when_draft_disagrees(self):
         request = "Prepare a brief for Savi and provide a reference image of a dog facing left in side profile."
 
