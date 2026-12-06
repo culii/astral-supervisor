@@ -215,7 +215,9 @@ class ObjectiveTests(unittest.TestCase):
             self.assertIn("ink wash style", prompt)
             output.write_text(json.dumps({
                 "prompts": ["Build a quiet Zen garden with raked gravel and an accessible viewing path."],
-                "image_prompts": ["Ink wash landscape of a Zen garden with moss, gravel and a viewing path."],
+                "image_prompts": [{"prompt": "Ink wash landscape with moss, gravel and a viewing path.",
+                                   "viewpoint": "Elevated wide view that shows the full path",
+                                   "orientation": "The path leads from the lower foreground into the garden"}],
                 "references": [],
             }), encoding="utf-8")
             return ProcessResult(0)
@@ -225,10 +227,54 @@ class ObjectiveTests(unittest.TestCase):
             task_id = objective(app, None, request, runner=self.fail, connection_context="@example/park", savi_writer=writer)
             path, image_prompt = generator.call_args.args
             self.assertEqual(path.name, "savi-reference-1.png")
-            self.assertTrue(image_prompt.startswith("Ink wash"))
+            self.assertIn("Ink wash", image_prompt)
+            self.assertIn("Elevated wide view", image_prompt)
             attempt = get_task(app, task_id).attempts[0]
             self.assertIn("raked gravel", attempt["final_answer"])
             self.assertEqual(json.loads(attempt["savi_references"]), [str(path)])
+
+    def test_savi_preserves_creator_facing_when_draft_disagrees(self):
+        request = "Prepare a brief for Savi and provide a reference image of a dog facing left in side profile."
+
+        def writer(root, prompt, output, timeout, **options):
+            output.write_text(json.dumps({
+                "prompts": ["Build the decorative dog."],
+                "image_prompts": [{"prompt": "A friendly dog facing right in soft afternoon light.",
+                                   "viewpoint": "Side profile", "orientation": "Dog facing right"}],
+                "references": [],
+            }), encoding="utf-8")
+            return ProcessResult(0)
+
+        with tempfile.TemporaryDirectory() as temp, patch("astral.savi.generate_reference", return_value=True) as generator:
+            objective(Path(temp), None, request, runner=self.fail,
+                      connection_context="@example/park", savi_writer=writer)
+            image_prompt = generator.call_args.args[1]
+            self.assertIn("dog facing left in side profile", image_prompt.split("Visual concept:")[0])
+            self.assertIn("as seen by the viewer", image_prompt)
+            self.assertIn("highest priority", image_prompt)
+            self.assertNotIn("dog facing right", image_prompt)
+            self.assertIn("Chosen subject orientation: Dog facing left", image_prompt)
+
+    def test_savi_chooses_useful_composition_for_vague_image_request(self):
+        def writer(root, prompt, output, timeout, **options):
+            self.assertIn("Choose a concrete camera angle", prompt)
+            output.write_text(json.dumps({
+                "prompts": ["Build a dog sculpture that players can recognize from the path."],
+                "image_prompts": [{
+                    "prompt": "A dog sculpture on a neutral background, facing left.",
+                    "viewpoint": "Eye-level three-quarter view with the whole animal visible",
+                    "orientation": "Dog facing right with its nose toward the right edge",
+                }],
+            }), encoding="utf-8")
+            return ProcessResult(0)
+
+        with tempfile.TemporaryDirectory() as temp, patch("astral.savi.generate_reference", return_value=True) as generator:
+            objective(Path(temp), None, "Ask Savi for a dog sculpture and include a reference image.",
+                      runner=self.fail, connection_context="@example/park", savi_writer=writer)
+            image_prompt = generator.call_args.args[1]
+            self.assertIn("Eye-level three-quarter view with the whole animal visible", image_prompt)
+            self.assertIn("nose toward the right edge", image_prompt)
+            self.assertNotIn("facing left", image_prompt)
 
     def test_savi_reports_an_unsupported_reference_request(self):
         with tempfile.TemporaryDirectory() as temp:

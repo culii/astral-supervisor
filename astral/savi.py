@@ -20,6 +20,14 @@ IMAGE_REQUEST = re.compile(
     r"\b(?:and\s+)?(?:generate|create|make|provide|include|add|draw)\s+(?:\w+\s+){0,4}"
     r"(?:refer[ea]nce image|concept image|visual refer[ea]nce)\b", re.I,
 )
+IMAGE_ORIENTATION = re.compile(
+    r"\b(?:fac(?:e|es|ing)|look(?:s|ing)?|point(?:s|ing)?|turn(?:s|ed|ing)?)\s+"
+    r"(?:(?:directly|slightly|toward(?:s)?|to|the|viewer['’]s|camera|screen|image)\s+)*"
+    r"(left|right|forward|backward|away|front)\b"
+    r"|\b(?:overhead|top[- ]down|bird['’]s[- ]eye|side[- ]on|side profile|"
+    r"front view|rear view|three[- ]quarter view)\b",
+    re.I,
+)
 
 
 def build_scope(request):
@@ -32,6 +40,40 @@ def build_scope(request):
         request = re.sub(r"[ ,]+(?:too|as well)\b(?:\s+for Savi to use)?", " ", request, flags=re.I)
         request = re.sub(r",\s*remember\s+", ". ", request, flags=re.I)
     return request.strip(" ,"), bool(image_request)
+
+
+def reference_prompt(draft, objective, viewpoint="", orientation=""):
+    """Apply the chosen composition, giving explicit creator requirements priority."""
+    clauses = [clause.strip() for clause in re.split(r"[.!?;\n]+", objective)
+               if IMAGE_ORIENTATION.search(clause)]
+    sides = {match[1].lower() for match in IMAGE_ORIENTATION.finditer(objective if clauses else orientation)
+             if match[1] and match[1].lower() in {"left", "right"}}
+    if len(sides) == 1 and not any(re.search(r"\b(?:not|never|avoid|without)\b|n['’]t\b", clause, re.I)
+                                   for clause in clauses):
+        side, = sides
+
+        def align(match):
+            if match[1] and match[1].lower() in {"left", "right"}:
+                return match[0][:match.start(1) - match.start()] + side
+            return match[0]
+
+        draft = IMAGE_ORIENTATION.sub(align, draft)
+        if clauses:
+            orientation = IMAGE_ORIENTATION.sub(align, orientation)
+    composition = []
+    if clauses:
+        composition.append(f"Creator's directional requirements (highest priority): {'; '.join(clauses)}")
+    if viewpoint:
+        composition.append(f"Chosen camera viewpoint: {viewpoint}")
+    if orientation:
+        composition.append(f"Chosen subject orientation: {orientation}")
+    if not composition:
+        return draft
+    composition.append("Follow these composition constraints over conflicting details in the visual description. "
+                       "For left or right facing, point the subject's front toward the corresponding edge "
+                       "of the image as seen by the viewer, unless a different frame is specified. "
+                       "Keep the intended composition without mirroring.")
+    return "\n".join(composition) + f"\n\nVisual concept: {draft}"
 
 
 def voxel_flower(request):
@@ -193,9 +235,17 @@ def draft_handoff(writer, app, request, target, images, balance, model):
         "Return valid JSON only with keys prompts (array of 1-3 nonempty strings directed to Savi), "
         "image_prompts, and references. "
         "For requested images, or visual assets where a concept would materially help, describe up to 3 "
-        "distinct compositions in image_prompts, an array of standalone image-generation prompt strings. "
+        "distinct compositions in image_prompts, an array of objects with string keys prompt, viewpoint "
+        "and orientation. The prompt describes the art and subject. Choose a concrete camera angle and "
+        "framing in viewpoint even when the creator gives no visual direction. Choose how the subject faces "
+        "or sits relative to the frame in orientation whenever that affects the reference, else use an empty string. "
+        "Choose views for how Savi will use the image: show silhouette and proportions for an asset, layout and "
+        "paths for an environment, or a player's sightline for placement. Use complementary views only when "
+        "each shows something useful. Make reasonable visual decisions without asking the creator. "
         "Follow the creator's requested medium, palette, mood, viewpoint and subject. For example, a Zen garden "
         "can be a natural landscape concept or an overhead design as requested. Do not assume voxel art. "
+        "Preserve explicit facing and camera directions in every variant. For left or right facing, "
+        "name which side of the frame the front of the subject points toward. "
         "Only when the user asks for voxel art, you may also provide offline voxel equivalents in references: "
         "an array of objects each with a short "
         "label and blocks. blocks is an array of 1-220 entries [x,y,z,\"RRGGBB\"] with integer x and y from "
@@ -273,11 +323,16 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     concepts = []
     image_prompts = drafted[1] if drafted else None
     if isinstance(image_prompts, list):
-        for index, image_prompt in enumerate(image_prompts[:3], start=1):
-            if not isinstance(image_prompt, str) or not image_prompt.strip() or len(image_prompt) > 4000:
+        for index, plan in enumerate(image_prompts[:3], start=1):
+            fields = plan if isinstance(plan, dict) else {"prompt": plan}
+            draft = fields.get("prompt")
+            if not isinstance(draft, str) or not draft.strip() or len(draft) > 4000:
                 continue
+            composition = [CREDENTIAL.sub("[redacted]", value.strip()) if isinstance(value, str) else ""
+                           for value in (fields.get("viewpoint"), fields.get("orientation"))]
             path = Path(app).resolve() / ".astral" / "references" / task_id / f"savi-reference-{index}.png"
-            if generate_reference(path, CREDENTIAL.sub("[redacted]", image_prompt)):
+            prompt = reference_prompt(CREDENTIAL.sub("[redacted]", draft), request, *composition)
+            if generate_reference(path, prompt):
                 concepts.append(str(path))
     if concepts:
         images += tuple(concepts)
