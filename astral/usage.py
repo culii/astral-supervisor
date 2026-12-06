@@ -43,6 +43,20 @@ def reported_tokens(raw: str | None) -> dict[str, int]:
     return {name: count for name, count in usage.items() if type(count) is int and count >= 0}
 
 
+def attempt_tokens(attempt):
+    totals = reported_tokens(attempt["token_usage"])
+    try:
+        images = json.loads(attempt["image_details"] or "[]")
+        if isinstance(images, list):
+            for image in images:
+                if isinstance(image, dict):
+                    for name, count in reported_tokens(json.dumps(image.get("usage"))).items():
+                        totals[name] = totals.get(name, 0) + count
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return totals
+
+
 class UsageTab(ttk.Frame):
     def __init__(self, parent, app_root: Path, open_attempt, refresh_catalog=None):
         super().__init__(parent, style="App.TFrame", padding=(0, 10, 0, 0))
@@ -304,7 +318,7 @@ class UsageTab(ttk.Frame):
         inputs, outputs = [], []
         missing = 0
         for attempt in attempts:
-            tokens = reported_tokens(attempt["token_usage"])
+            tokens = attempt_tokens(attempt)
             if INPUT_TOKENS in tokens:
                 inputs.append(tokens[INPUT_TOKENS])
             if OUTPUT_TOKENS in tokens:
@@ -350,6 +364,8 @@ class UsageTab(ttk.Frame):
             f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
             f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
             f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"
+            + ("\nIncludes reported image-generation usage; see attempt details for each call."
+               if attempt["image_details"] else "")
         )
         self.open_button.configure(state="normal")
 

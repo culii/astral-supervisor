@@ -1,7 +1,7 @@
 """Local routing and brief generation for a creator's Savi chat."""
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
@@ -9,7 +9,7 @@ import tempfile
 from uuid import uuid4
 
 from .models import ModelSelection, load_models
-from .savi_image import generate_reference, write_flower_reference, write_voxel_reference
+from .savi_image import ImageResult, generate_reference, write_flower_reference, write_voxel_reference
 from .spawn import CREDENTIAL, WORLD, saved_worlds
 from .storage import connect
 from .tasks import start_attempt, utc_now
@@ -225,16 +225,20 @@ def make_prompts(request, target, images, balance):
             "before publishing.",), advice
 
 
-def draft_handoff(writer, app, request, target, images, balance, model, documents=""):
+def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation=""):
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
         "constraints, and Player Mode acceptance checks. Preserve explicit details. Label assumptions and "
         "avoid claiming to have inspected or changed the world. Work in dev and leave publishing to the creator. "
         "Use one prompt for focused work and up to three sequential prompts for distinct passes. "
-        "Use plain language. Recommend ordinary prompts and never include a /lock-in command. "
+        "Use plain language. Assess whether a 20-minute Savi Lock In is worthwhile for this request, including "
+        "the supplied game design and previous context. Initial game foundations, important first builds, "
+        "or substantial connected systems are candidates. Small polish usually uses a regular prompt. "
+        "Return lock_in as an object with recommended (boolean) and reason (string). "
+        "Astral adds the /lock-in prefix when appropriate. Do not add it yourself. "
         "Return valid JSON only with keys prompts (array of 1-3 nonempty strings directed to Savi), "
-        "image_prompts, and references. "
+        "image_prompts, references, and lock_in. "
         "For requested images, or visual assets where a concept would materially help, describe up to 3 "
         "distinct compositions in image_prompts, an array of objects with string keys prompt, viewpoint "
         "and orientation. The prompt describes the art and subject. Choose a concrete camera angle and "
@@ -252,9 +256,12 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "label and blocks. blocks is an array of 1-220 entries [x,y,z,\"RRGGBB\"] with integer x and y from "
         "-4 to 4 and z from 0 to 10. Use [] when images are unnecessary. Choose a recognizable silhouette "
         "and style suited to the objective. Attached images, if any, are visual context. "
+        "For follow-ups that only change execution intensity or wording, keep prior assets and set "
+        "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
         + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None})
         + documents
+        + conversation
     )
     result = None
     try:
@@ -272,7 +279,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         ):
             return None, result
         return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
-                data.get("image_prompts"), data.get("references")), result
+                data.get("image_prompts"), data.get("references"), data.get("lock_in")), result
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         return None, result
 
@@ -300,31 +307,72 @@ def render_references(app, task_id, plans):
     return paths
 
 
-def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None, references=()):
+def lock_in_choice(request, context, balance, proposed=None):
+    mentioned = bool(re.search(r"\block[ -]?in\b", request, re.I))
+    decline = mentioned and bool(re.search(r"\b(?:no|not|without|avoid|don't|do not|skip)\b", request, re.I))
+    if decline:
+        return False, "Using regular prompts as requested."
+    explicit = mentioned
+    substantial = bool(re.search(r"\b(?:from scratch|first (?:prompt|build)|new game|foundation|overhaul|"
+                                 r"full redesign|initial (?:build|game)|cross-system)\b", request + context, re.I))
+    if isinstance(proposed, dict) and proposed.get("recommended") is True:
+        substantial = True
+    if explicit:
+        return True, "Lock In requested for the first prompt. Confirm availability in Spawn before starting it."
+    if substantial:
+        detail = proposed.get("reason") if isinstance(proposed, dict) else None
+        reason = CREDENTIAL.sub("[redacted]", detail[:500]) if isinstance(detail, str) else "The build establishes substantial game foundations."
+        if balance and balance.remaining > 0:
+            return True, f"Lock In recommended. {reason} @{balance.account} last reported {balance.remaining} remaining."
+        return False, f"Lock In recommended. {reason} " + (
+            f"@{balance.account} last reported 0 remaining. Prepared regular prompts."
+            if balance else "Remaining balance is unknown. Confirm availability in Spawn.")
+    return False, "A regular Savi prompt fits this focused change."
+
+
+def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
+                   references=(), task_id=None, documents="", conversation="", on_started=None):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or "")) or saved_worlds())
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
     images = tuple(str(Path(image).resolve()) for image in images if not CREDENTIAL.search(str(image)))
-    task_id = uuid4().hex
+    existing_id = task_id
+    task_id = task_id or uuid4().hex
     scope, image_requested = build_scope(request)
     creator = target[1:].split("/", 1)[0].lower() if WORLD.fullmatch(target) else None
     balance = lock_in_balance(app, creator) if creator else None
     model = load_models(app)[0] if writer else None
     selection = ModelSelection(model, reason)
-    documents = reference_context(references)
+    documents = documents or reference_context(references)
     with closing(connect(app, create=True)) as db, db:
-        db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
-                   (task_id, str(Path(project or app).resolve()), request))
-        start_attempt(db, task_id, 1, selection)
-        db.execute("UPDATE attempts SET objective_stage='Savi handoff', model_provider=? WHERE task_id=?",
-                   ("Codex" if writer else None, task_id))
-        db.execute("UPDATE attempts SET reference_context=? WHERE task_id=?", (documents or None, task_id))
+        db.execute("BEGIN IMMEDIATE")
+        if existing_id:
+            latest = db.execute("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,)).fetchone()
+            if latest is None or latest["objective_stage"] != "Savi handoff":
+                raise ValueError("The saved Savi brief could not be resumed.")
+            if latest["outcome"] == "running":
+                raise ValueError("Another attempt for this task is already running.")
+            number = latest["number"] + 1
+        else:
+            number = 1
+            db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
+                       (task_id, str(Path(project or app).resolve()), request))
+        start_attempt(db, task_id, number, selection)
+        db.execute("""UPDATE attempts SET objective_stage='Savi handoff', model_provider=?,
+                      reference_context=?, request_text=?, conversation_context=?, savi_world=?
+                      WHERE task_id=? AND number=?""",
+                   ("Codex" if writer else None, documents or None, request, conversation or None,
+                    target if WORLD.fullmatch(target) else None, task_id, number))
+    if on_started:
+        on_started(task_id)
     drafted = result = None
     if writer:
         notify("Drafting the Savi brief and any visual references…")
-        drafted, result = draft_handoff(writer, app.resolve(), request, target, images, balance, model, documents)
+        drafted, result = draft_handoff(writer, Path(app).resolve(), request, target, images, balance, model,
+                                        documents, conversation)
     reference_note = ""
     concepts = []
+    image_details = []
     image_prompts = drafted[1] if drafted else None
     if isinstance(image_prompts, list):
         for index, plan in enumerate(image_prompts[:3], start=1):
@@ -336,7 +384,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                            for value in (fields.get("viewpoint"), fields.get("orientation"))]
             path = Path(app).resolve() / ".astral" / "references" / task_id / f"savi-reference-{index}.png"
             prompt = reference_prompt(CREDENTIAL.sub("[redacted]", draft), request, *composition)
-            if generate_reference(path, prompt):
+            notify(f"Generating Savi reference {index} through signed-in Codex…")
+            generated = generate_reference(path, prompt)
+            if isinstance(generated, ImageResult):
+                image_details.append({"file": path.name, **asdict(generated)})
+            if generated:
                 concepts.append(str(path))
     if concepts:
         images += tuple(concepts)
@@ -354,8 +406,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             images += (str(path),)
             reference_note = "Generated voxel-flower.png as a concept reference."
     elif image_requested or image_prompts:
-        reference_note = ("No image was generated. Set ASTRAL_IMAGE_API_KEY to enable general image generation, "
-                          "or attach your own reference in Overview.")
+        reference_note = "No reference image was returned by signed-in Codex."
+    failures = [item["diagnostic"] for item in image_details if not item["success"]]
+    if failures:
+        reference_note += " " + " ".join(dict.fromkeys(failures))
     if drafted:
         prompts = [f"Target world: {target}\n\n{item}" for item in drafted[0]]
         if images:
@@ -367,17 +421,26 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             advice = "Model drafting was unavailable or returned an invalid brief. Saved a basic local draft. " + advice
         if documents:
             prompts = (prompts[0] + documents, *prompts[1:])
+        if conversation:
+            prompts = (prompts[0] + "\n\nSaved task context\n" + conversation, *prompts[1:])
+    use_lock_in, lock_reason = lock_in_choice(
+        request, documents + (conversation if existing_id else ""), balance, drafted[3] if drafted else None,
+    )
+    prompts = [prompts[0].removeprefix("/lock-in "), *prompts[1:]]
+    if use_lock_in:
+        prompts[0] = "/lock-in " + prompts[0]
     brief = PROMPT_SEPARATOR.join(prompts)
-    diagnostic = " ".join(filter(None, (reason, advice, reference_note)))
+    diagnostic = " ".join(filter(None, (reason, advice, lock_reason, reference_note)))
     with closing(connect(app, create=True)) as db, db:
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', finished_at=?,
                    outcome='handoff_recommended', final_answer=?, diagnostic=?, verification='not run',
-                   savi_world=?, savi_references=?, actual_model=?, token_usage=?, exit_code=?
-                   WHERE task_id=? AND number=1""",
+                   savi_world=?, savi_references=?, actual_model=?, token_usage=?, exit_code=?, image_details=?
+                   WHERE task_id=? AND number=?""",
                    (utc_now(), brief, diagnostic, target if WORLD.fullmatch(target) else None,
                     json.dumps(images), result.actual_model if result else None,
                     json.dumps(result.usage) if result and result.usage else None,
-                    result.exit_code if result else None, task_id))
+                    result.exit_code if result else None, json.dumps(image_details) if image_details else None,
+                    task_id, number))
     next_step = ("Copy the brief into your Savi chat in Spawn." if len(prompts) == 1
                  else f"Copy the {len(prompts)} Savi prompts in order, after reviewing each pass.")
     if images:

@@ -137,6 +137,10 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print(f"Model selection reason: {attempt['model_reason'] or 'unknown'}")
     print(f"Actual model: {attempt['actual_model'] or 'unknown'}")
     print(f"Token usage: {attempt['token_usage'] or 'unknown'}")
+    if attempt["request_text"]:
+        print(f"Attempt request: {attempt['request_text']}")
+    if attempt["image_details"]:
+        print(f"Image generation: {attempt['image_details']}")
     if is_edit or attempt["diff"] is not None:
         print("Diff:")
         diff = attempt["diff"]

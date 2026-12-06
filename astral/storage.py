@@ -23,7 +23,8 @@ def active_world(app, world=None):
         row = db.execute("SELECT world FROM workspace_selection WHERE id=1").fetchone()
         return row[0] if row else None
 ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider",
-                   "savi_world", "savi_references", "reference_context")
+                   "savi_world", "savi_references", "reference_context", "request_text",
+                   "conversation_context", "image_details")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -56,6 +57,9 @@ CREATE TABLE attempts (
     savi_world TEXT,
     savi_references TEXT,
     reference_context TEXT,
+    request_text TEXT,
+    conversation_context TEXT,
+    image_details TEXT,
     PRIMARY KEY (task_id, number)
 )
 """
@@ -178,7 +182,7 @@ def list_attempts(workspace: Path) -> list[sqlite3.Row]:
         return connection.execute(
             """
             SELECT task_id, number, started_at, outcome, requested_model,
-                   actual_model, model_reason, token_usage, objective_stage, model_provider
+                   actual_model, model_reason, token_usage, objective_stage, model_provider, image_details
             FROM attempts
             ORDER BY started_at DESC, number DESC, task_id
             """

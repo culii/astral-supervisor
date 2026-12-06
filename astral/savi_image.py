@@ -1,36 +1,73 @@
-"""Render an offline voxel flower reference for a Savi handoff."""
+"""Generate reference images through signed-in Codex and render offline voxel concepts."""
 
 import struct
-import base64
+from dataclasses import dataclass
 import json
 import os
-from urllib.request import Request, build_opener
+from pathlib import Path
+import tempfile
 import zlib
 
-from .spawn import NoRedirect
+from .codex_catalog import cached_models
+from .models import pick_model
+from .runner import run_codex
 
 
-def generate_reference(path, prompt):
-    key = os.environ.get("ASTRAL_IMAGE_API_KEY")
-    if not key:
-        return False
-    request = Request(
-        "https://api.openai.com/v1/images/generations",
-        data=json.dumps({"model": os.environ.get("ASTRAL_IMAGE_MODEL") or "gpt-image-2.5-flare",
-                         "prompt": prompt, "n": 1, "output_format": "png"}).encode(),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-    )
+@dataclass(frozen=True)
+class ImageResult:
+    success: bool
+    diagnostic: str
+    actual_model: str | None = None
+    usage: dict | None = None
+
+    def __bool__(self):
+        return self.success
+
+
+def generate_reference(path, prompt, *, runner=None):
+    runner = runner or run_codex
+    model = pick_model(cached_models(), "visual")
+    result = None
     try:
-        with build_opener(NoRedirect()).open(request, timeout=120) as response:
-            result = json.loads(response.read(24_000_000))
-        png = base64.b64decode(result["data"][0]["b64_json"], validate=True)
-        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
-            return False
+        path = Path(path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="image-job-", dir=path.parent) as directory:
+            workspace = Path(directory)
+            answer = workspace / "image-result.json"
+            instruction = (
+                "Generate one reference image using your built-in image_gen tool and signed-in Codex account. "
+                "Use the visual specification below. Keep its composition and style. "
+                "Return only JSON with image_path containing the absolute path of the PNG saved by the tool. "
+                "If image_gen is unavailable, return JSON with error and stop. "
+                "Do not call an API endpoint, ask for an API key, or substitute a code drawing.\n\n"
+                + prompt
+            )
+            result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model)
+            if result.timed_out:
+                return ImageResult(False, "Signed-in Codex image generation reached its 10-minute timeout.",
+                                   result.actual_model, result.usage)
+            if result.tool_failure or result.exit_code:
+                return ImageResult(False, result.tool_failure or "Signed-in Codex image generation failed.",
+                                   result.actual_model, result.usage)
+            data = json.loads(answer.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or not isinstance(data.get("image_path"), str):
+                return ImageResult(False, "The signed-in Codex session did not return a saved image.",
+                                   result.actual_model, result.usage)
+            source = Path(data["image_path"]).resolve()
+            if not source.is_relative_to(workspace):
+                generated = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve() / "generated_images"
+                if not source.is_relative_to(generated):
+                    return ImageResult(False, "Codex returned an image outside its generation storage.")
+            if source.stat().st_size > 24_000_000:
+                return ImageResult(False, "The generated image exceeds the supported size.")
+            png = source.read_bytes()
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ImageResult(False, "Codex returned an invalid PNG image.")
         path.write_bytes(png)
     except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return False
-    return True
+        return ImageResult(False, "Could not retrieve a PNG from signed-in Codex image generation.",
+                           result.actual_model if result else None, result.usage if result else None)
+    return ImageResult(True, "Reference image generated through signed-in Codex.", result.actual_model, result.usage)
 
 
 def write_flower_reference(path):

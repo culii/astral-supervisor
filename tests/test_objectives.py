@@ -309,7 +309,7 @@ class ObjectiveTests(unittest.TestCase):
             task_id = objective(app, None, "Write a brief for Savi to redesign the HUD and generate a reference image",
                                 runner=self.fail, connection_context="@example/park")
             attempt = get_task(app, task_id).attempts[0]
-            self.assertIn("No image was generated", attempt["diagnostic"])
+            self.assertIn("No reference image was returned", attempt["diagnostic"])
             self.assertEqual(json.loads(attempt["savi_references"]), [])
 
     def test_blocked_spawn_inspection_resumes_with_reference_and_bounded_layout(self):

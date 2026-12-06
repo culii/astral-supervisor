@@ -33,7 +33,8 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
-              connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=()):
+              connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=(),
+              conversation="", documents=""):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
@@ -41,10 +42,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         reason = savi_route(request, connection_context, use_saved_world=not project)
         if reason:
             return record_handoff(app, project, request, reason, connection_context, notify, images=images,
-                                  writer=savi_writer, references=references)
+                                  writer=savi_writer, references=references, conversation=conversation,
+                                  documents=documents, on_started=on_started)
     first = 1
     clarification = None
-    documents = reference_context(references)
+    documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
         prior_outcome = "blocked" if resume else "needs_clarification"
@@ -144,6 +146,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                            (stage, None if local_spacing else active_provider.label, task_id, number))
                 db.execute("UPDATE attempts SET reference_context=? WHERE task_id=? AND number=?",
                            (documents or None, task_id, number))
+                db.execute("UPDATE attempts SET request_text=?, conversation_context=? WHERE task_id=? AND number=?",
+                           (request, conversation or None, task_id, number))
+                world = WORLD.search(request.lower()) or WORLD.search(connection_context or "")
+                if world:
+                    db.execute("UPDATE attempts SET savi_world=? WHERE task_id=? AND number=?",
+                               (world[0], task_id, number))
             if on_started:
                 on_started(task_id)
             if local_spacing:
@@ -159,7 +167,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             verified = "not run"
             deploy_file = None
             try:
-                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}"
+                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}{conversation}"
                 if connection_context:
                     prompt += f"\nVerified Spawn connection context: {connection_context}"
                 if connection_context or managed_world:

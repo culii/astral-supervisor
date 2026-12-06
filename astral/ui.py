@@ -24,6 +24,7 @@ from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
 from .image_clipboard import copy_image
 from .settings_panel import SettingsPanel
+from .conversation import converse
 from .references import TEXT_FORMATS, read_references
 
 
@@ -613,13 +614,15 @@ class AstralWindow:
         except (OSError, sqlite3.Error) as error:
             self.status.set(f"Could not save the active world. {error}")
             return
+        if self.spawn_context != world:
+            self.pending_objective = None
         self.spawn_context = world
         self.spawn_status.set(f"Active Spawn world: {world}")
         self.spawn_build = True
         self.project.set("")
 
     def run_objective(self, project, request, images=(), context=None, references=()):
-        task_id = objective(self.app_root, project, request, self.objective_runner,
+        task_id = converse(self.app_root, project, request, self.objective_runner,
                             notify=lambda message: self.events.put(("stage", message)),
                             task_id=self.pending_objective, connection_context=context, images=images,
                             on_started=self.started, savi_writer=self.savi_writer, references=references)
@@ -944,6 +947,7 @@ class AstralWindow:
             f"Task ID: {task['task_id']}\nProject: {task['workspace']}\n"
             f"Request: {task['prompt']}\nRule: {rule}\n\n"
             f"Attempt {attempt['number']} · {attempt['outcome']}\n"
+            f"Follow-up request: {attempt['request_text'] or task['prompt']}\n"
             f"Verification: {attempt['verification'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}\n"
             f"Exit code: {exit_code if exit_code is not None else 'unavailable'}\n"
             f"Diagnostic: {attempt['diagnostic'] or 'unavailable'}\n\n"
@@ -955,6 +959,8 @@ class AstralWindow:
             f"Started (UTC): {attempt['started_at']}\n"
             f"Finished (UTC): {attempt['finished_at'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}"
             f"{attempt['reference_context'] or ''}"
+            f"{attempt['conversation_context'] or ''}"
+            f"\nImage generation: {attempt['image_details'] or 'unreported'}"
         )
         set_text(self.summary, summary)
         answer = attempt["final_answer"]

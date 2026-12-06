@@ -1,0 +1,74 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from astral.conversation import converse, prior_context
+from astral.references import Reference
+from astral.runner import ProcessResult
+from astral.savi import lock_in_choice, save_lock_in_balance
+from astral.tasks import get_task
+
+
+class ConversationTests(unittest.TestCase):
+    def test_small_task_uses_its_current_scope_for_lock_in(self):
+        from astral.savi import LockInBalance
+        balance = LockInBalance("example", 2, "2026-01-01")
+        self.assertEqual(lock_in_choice("Make a small cat prop", "", balance)[0], False)
+        self.assertTrue(lock_in_choice("Initial game foundation", "", balance)[0])
+        self.assertFalse(lock_in_choice("Overhaul terrain without lock-in", "", balance)[0])
+
+    def test_lock_in_follow_up_reuses_saved_design_and_brief_after_reopening(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            calls = []
+            save_lock_in_balance(app, "example", 2)
+
+            def writer(root, prompt, output, timeout, **kwargs):
+                calls.append(prompt)
+                self.assertIn("Mutant abilities combine with biomes", prompt)
+                if len(calls) == 2:
+                    self.assertIn("forgot", prompt)
+                    self.assertIn("Build the mutation laboratory", prompt)
+                output.write_text(json.dumps({
+                    "prompts": ["Build the mutation laboratory and a test arena. Verify the initial spawn loop."],
+                    "image_prompts": [],
+                    "lock_in": {"recommended": True, "reason": "Initial game foundations"},
+                }))
+                return ProcessResult(0)
+
+            first = converse(app, None, "Prepare a Savi brief to begin this new game", self.fail, lambda _: None,
+                             connection_context="@example/mutant", savi_writer=writer,
+                             references=(Reference("mutant.md", "Mutant abilities combine with biomes"),))
+            original = get_task(app, first)
+            self.assertTrue(original.attempts[0]["final_answer"].startswith("/lock-in "))
+            second = converse(Path(folder), None, "I forgot to say it needs to be a lock-in for Savi",
+                              self.fail, lambda _: None, connection_context="@example/mutant", savi_writer=writer)
+            self.assertEqual(second, first)
+            saved = get_task(Path(folder), first)
+            self.assertEqual(len(saved.attempts), 2)
+            self.assertEqual(saved.task["prompt"], original.task["prompt"])
+            self.assertEqual(saved.attempts[1]["reference_context"], saved.attempts[0]["reference_context"])
+            self.assertIn("I forgot", saved.attempts[1]["request_text"])
+            self.assertIn("Build the mutation laboratory", saved.attempts[1]["conversation_context"])
+            self.assertTrue(saved.attempts[1]["final_answer"].startswith("/lock-in "))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(prior_context(app, None, "continue", "@example/another"), ([], ""))
+            self.assertEqual(prior_context(app, None, "new task: make a cat", "@example/mutant"), ([], ""))
+
+    def test_follow_up_inherits_images_without_regenerating_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            image = app / "concept.png"
+            image.touch()
+            def writer(root, prompt, output, timeout, **kwargs):
+                output.write_text(json.dumps({"prompts": ["Build the garden"], "image_prompts": []}))
+                return ProcessResult(0)
+            first = converse(app, None, "Ask Savi to build a garden", self.fail, lambda _: None,
+                             connection_context="@example/garden", savi_writer=writer, images=(image,))
+            with patch("astral.savi.generate_reference", side_effect=AssertionError("Images regenerated")):
+                second = converse(app, None, "Make it a lockin", self.fail, lambda _: None,
+                                  connection_context="@example/garden", savi_writer=writer)
+            self.assertEqual(first, second)
+            self.assertEqual(list(map(Path, json.loads(get_task(app, first).attempts[1]["savi_references"]))), [image])
