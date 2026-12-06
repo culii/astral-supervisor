@@ -7,7 +7,8 @@ import tkinter as tk
 from tkinter import ttk
 
 from .models import ModelSettingsError, load_models
-from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor
+from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor, provider_availability
+from .codex_catalog import cached_models
 from .storage import list_attempts
 
 
@@ -15,6 +16,19 @@ UNKNOWN = "Unknown"
 CLI_DEFAULT = "Codex CLI default"
 INPUT_TOKENS = "input_tokens"
 OUTPUT_TOKENS = "output_tokens"
+
+
+def attempt_provider(attempt):
+    if attempt["model_provider"]:
+        return attempt["model_provider"], "Recorded"
+    if attempt["objective_stage"] in ("Trail spacing", "Spawn dev", "Savi handoff"):
+        return "Local", "Recorded stage"
+    reason = attempt["model_reason"] or ""
+    if "Supervisor: Claude Code." in reason:
+        return "Claude Code", "Inferred from saved route"
+    if reason or attempt["requested_model"] or attempt["actual_model"]:
+        return "Codex", "Inferred from legacy runner"
+    return UNKNOWN, "Unreported"
 
 
 def reported_tokens(raw: str | None) -> dict[str, int]:
@@ -30,7 +44,7 @@ def reported_tokens(raw: str | None) -> dict[str, int]:
 
 
 class UsageTab(ttk.Frame):
-    def __init__(self, parent, app_root: Path, open_attempt):
+    def __init__(self, parent, app_root: Path, open_attempt, refresh_catalog=None):
         super().__init__(parent, style="App.TFrame", padding=(0, 10, 0, 0))
         self.app_root = app_root
         self.open_attempt = open_attempt
@@ -41,25 +55,48 @@ class UsageTab(ttk.Frame):
         self.catalog = tk.StringVar(self, "Codex models have not been checked.")
         self.totals = tk.StringVar(self)
         self.detail = tk.StringVar(self)
+        self.discovered = {"codex": cached_models()} if cached_models() else {}
+        self.worker_preferences = (None, None)
 
         self.columnconfigure(0, weight=1, uniform="usage_summary")
         self.columnconfigure(1, weight=1, uniform="usage_summary")
         self.rowconfigure(1, weight=1)
-        routes = ttk.Frame(self, padding=14)
-        routes.grid(row=0, column=0, sticky="nsew", padx=(0, 7), pady=(0, 10))
+        top = ttk.Notebook(self)
+        top.grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, 10))
+        workforce = ttk.Frame(top, padding=12)
+        top.add(workforce, text="Provider workforce")
+        workforce.columnconfigure(0, weight=1)
+        workforce.rowconfigure(1, weight=1)
+        ttk.Label(workforce, text="Models and evidence", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(workforce, text="Refresh discovery", command=refresh_catalog,
+                   state="normal" if refresh_catalog else "disabled").grid(row=0, column=1, sticky="e")
+        self.workforce = ttk.Treeview(workforce, columns=("evidence", "value"), height=6)
+        self.workforce.heading("#0", text="Provider / model")
+        self.workforce.heading("evidence", text="Evidence")
+        self.workforce.heading("value", text="Role / detail")
+        self.workforce.column("#0", width=175, minwidth=120)
+        self.workforce.column("evidence", width=165, minwidth=120)
+        self.workforce.column("value", width=240, minwidth=160)
+        self.workforce.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(6, 0))
+        scroll = ttk.Scrollbar(workforce, orient="vertical", command=self.workforce.yview)
+        scroll.grid(row=1, column=2, sticky="ns")
+        self.workforce.configure(yscrollcommand=scroll.set)
+        preferences = ttk.Frame(top)
+        top.add(preferences, text="Routing preferences & totals")
+        preferences.columnconfigure(0, weight=1, uniform="preferences")
+        preferences.columnconfigure(1, weight=1, uniform="preferences")
+        routes = ttk.Frame(preferences, padding=12)
+        routes.grid(row=0, column=0, sticky="nsew")
         ttk.Label(routes, text="Configured models", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(routes, text="Worker provider: Codex").pack(anchor="w", pady=(6, 0))
         ttk.Label(routes, textvariable=self.everyday).pack(anchor="w")
         ttk.Label(routes, textvariable=self.stronger).pack(anchor="w")
         ttk.Label(routes, text="Model IDs are routing preferences.").pack(anchor="w", pady=(5, 0))
         ttk.Label(routes, textvariable=self.settings_error, wraplength=400).pack(anchor="w")
-        catalog_label = ttk.Label(routes, textvariable=self.catalog, justify="left")
-        catalog_label.pack(anchor="w", pady=(5, 0))
-        routes.bind("<Configure>", lambda event: catalog_label.configure(wraplength=max(1, event.width - 28)))
         self.build_supervisor(routes)
 
-        summary = ttk.Frame(self, padding=14)
-        summary.grid(row=0, column=1, sticky="nsew", padx=(7, 0), pady=(0, 10))
+        summary = ttk.Frame(preferences, padding=12)
+        summary.grid(row=0, column=1, sticky="nsew")
         ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
         ttk.Label(summary, text="Subscription quota / remaining allowance: Unknown", wraplength=230).pack(
@@ -73,11 +110,13 @@ class UsageTab(ttk.Frame):
         ttk.Label(panel, text="Recent usage", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(panel, text="Refresh", command=self.refresh).grid(row=0, column=1, sticky="e")
         self.build_table(panel)
-        ttk.Label(panel, textvariable=self.detail, justify="left", wraplength=670).grid(
+        detail = ttk.Label(panel, textvariable=self.detail, justify="left")
+        detail.grid(
             row=3, column=0, sticky="w", pady=(8, 0)
         )
         self.open_button = ttk.Button(panel, text="Open task & attempt", command=self.open_selected)
         self.open_button.grid(row=3, column=1, sticky="se", padx=(8, 0))
+        panel.bind("<Configure>", lambda event: detail.configure(wraplength=max(100, event.width - 200)))
         self.selection_changed()
 
     def build_supervisor(self, parent):
@@ -118,7 +157,9 @@ class UsageTab(ttk.Frame):
     def update_header_choices(self):
         choices = {"Astra (Default)": Supervisor()}
         choices.update((model, Supervisor("codex", model)) for model in self.supervisor_catalog)
-        choices["Claude Code (Default)"] = Supervisor("claude")
+        for key, provider in PROVIDERS.items():
+            if key != "codex":
+                choices[f"{provider.label} (Default)"] = Supervisor(key)
         selection = self.saved_supervisor
         if selection not in choices.values():
             label = selection.model if selection.provider == "codex" else f"Claude Code · {selection.model}"
@@ -136,7 +177,8 @@ class UsageTab(ttk.Frame):
         self.supervisor_catalog = catalog
         choices = catalog if self.supervisor_provider.get() == PROVIDERS["codex"].label else ()
         self.supervisor_picker.configure(values=choices)
-        self.update_header_choices()
+        if hasattr(self, "header_picker"):
+            self.update_header_choices()
 
     def supervisor_label(self, selection):
         provider = PROVIDERS[selection.provider]
@@ -157,7 +199,38 @@ class UsageTab(ttk.Frame):
         self.supervisor_model.set(selection.model or "")
         self.update_supervisor_choices(self.supervisor_catalog)
         self.supervisor_status.set(self.supervisor_label(selection))
+        self.refresh()
         return True
+
+    def update_discovery(self, provider, models):
+        self.discovered[provider] = tuple(models)
+        if provider == "codex":
+            self.update_supervisor_choices(models)
+        self.refresh()
+
+    def refresh_workforce(self, attempts):
+        self.workforce.delete(*self.workforce.get_children())
+        for key, provider in PROVIDERS.items():
+            discovered = self.discovered.get(key)
+            state = provider_availability(provider)
+            if discovered:
+                state = f"Discovery returned {len(discovered)} models"
+            elif discovered is not None:
+                state += " · Discovery unavailable"
+            group = self.workforce.insert("", "end", text=provider.label, open=True, values=(state, ""))
+            if self.saved_supervisor.provider == key:
+                self.workforce.insert(group, "end", text=self.saved_supervisor.model or "Provider default",
+                                      values=("Configured preference", "Supervisor · inspection and review"))
+            if key == "codex":
+                for role, model in zip(("Everyday worker", "Stronger worker"), self.worker_preferences):
+                    self.workforce.insert(group, "end", text=model or (CLI_DEFAULT if role == "Everyday worker" else "Not configured"),
+                                          values=("Configured preference", role))
+            for model in discovered or ():
+                self.workforce.insert(group, "end", text=model, values=("Discovered model", "Returned by model discovery"))
+            reported = sorted({attempt["actual_model"] for attempt in attempts
+                               if attempt["actual_model"] and attempt_provider(attempt)[0] == provider.label})
+            for model in reported:
+                self.workforce.insert(group, "end", text=model, values=("Reported by a run", "Historical evidence"))
 
     def build_table(self, panel):
         table = ttk.Frame(panel)
@@ -169,6 +242,7 @@ class UsageTab(ttk.Frame):
             ("task", "Task ID", 218),
             ("attempt", "Attempt", 64),
             ("status", "Status", 105),
+            ("provider", "Provider", 105),
             ("requested", "Requested model", 130),
             ("reported", "Reported model", 120),
             ("reason", "Selection reason", 160),
@@ -198,10 +272,12 @@ class UsageTab(ttk.Frame):
         try:
             everyday, stronger = load_models(self.app_root)
         except ModelSettingsError as error:
+            self.worker_preferences = (UNKNOWN, UNKNOWN)
             self.everyday.set(f"Everyday: {UNKNOWN}")
             self.stronger.set(f"Stronger: {UNKNOWN}")
             self.settings_error.set(str(error))
         else:
+            self.worker_preferences = (everyday, stronger)
             self.everyday.set(f"Everyday: {everyday or CLI_DEFAULT}")
             self.stronger.set(f"Stronger: {stronger or 'Not configured'}")
             self.settings_error.set("")
@@ -212,6 +288,7 @@ class UsageTab(ttk.Frame):
             return
 
         selected = self.table.selection()
+        self.refresh_workforce(attempts)
         self.table.delete(*self.table.get_children())
         self.rows.clear()
         inputs, outputs = [], []
@@ -235,7 +312,7 @@ class UsageTab(ttk.Frame):
                 requested = "Git deployment"
             self.table.insert("", "end", iid=row_id, values=(
                 attempt["started_at"][:19].replace("T", " "), attempt["task_id"],
-                attempt["number"], attempt["outcome"], requested, attempt["actual_model"] or UNKNOWN,
+                attempt["number"], attempt["outcome"], attempt_provider(attempt)[0], requested, attempt["actual_model"] or UNKNOWN,
                 attempt["model_reason"] or UNKNOWN, tokens.get(INPUT_TOKENS, UNKNOWN),
                 tokens.get(OUTPUT_TOKENS, UNKNOWN),
             ))
@@ -258,6 +335,8 @@ class UsageTab(ttk.Frame):
             return
         attempt, tokens = self.rows[selected[0]]
         self.detail.set(
+            f"Provider: {attempt_provider(attempt)[0]} · {attempt_provider(attempt)[1]}\n"
+            f"Requested: {self.table.set(selected[0], 'requested')} · Reported: {attempt['actual_model'] or UNKNOWN}\n"
             f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
             f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
             f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"

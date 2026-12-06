@@ -7,6 +7,21 @@ import sqlite3
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
+
+
+def active_world(app, world=None):
+    connection = connect(app, create=world is not None)
+    if connection is None:
+        return None
+    with closing(connection) as db, db:
+        if world is not None:
+            db.execute("CREATE TABLE IF NOT EXISTS workspace_selection (id INTEGER PRIMARY KEY CHECK(id=1), world TEXT)")
+            db.execute("INSERT OR REPLACE INTO workspace_selection VALUES (1, ?)", (world,))
+            return world
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_selection'").fetchone():
+            return None
+        row = db.execute("SELECT world FROM workspace_selection WHERE id=1").fetchone()
+        return row[0] if row else None
 ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider",
                    "savi_world", "savi_references")
 

@@ -198,6 +198,43 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Remaining: Unknown", page.balance.get())
         self.assertTrue(page.open_task.instate(["disabled"]))
 
+    def test_spawn_dropdown_selects_execution_world_and_restores_it(self):
+        worlds = {"@example/first", "@example/second"}
+        links = [(world, "Codex", "@@builder", "editor", None) for world in sorted(worlds)]
+        with patch("astral.ui.saved_worlds", return_value=worlds), patch(
+            "astral.spawn_panel.saved_links", return_value=links,
+        ), patch("astral.objectives.open_world", return_value=(self.repo, "@example/second")) as checkout:
+            self.open_window(self.fail)
+            page = self.window.spawn_page
+            self.window.project.set(str(self.app))
+            self.window.show_page(page)
+            page.world.set("@example/second")
+            page.world_picker.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            self.assertEqual(self.window.spawn_context, "@example/second")
+            self.assertEqual(self.window.project.get(), "")
+            self.assertIn("@example/second", self.window.spawn_status.get())
+            self.window.show_page(self.window.command)
+
+            def worker(root, prompt, output, timeout, **kwargs):
+                self.assertEqual(root, self.repo)
+                self.target.write_text("# Example\nReady for review\n", encoding="utf-8")
+                output.write_text('{"findings":"Updated","affected_files":["README.md"],'
+                                  '"remaining_work":[],"proposed_checks":[]}', encoding="utf-8")
+                return ProcessResult(0)
+
+            self.window.objective_runner = worker
+            self.window.objective_input.insert("1.0", "Append Ready for review to README.md")
+            self.window.objective_button.invoke()
+            self.pump_until(lambda: not self.window.active)
+            checkout.assert_called_once_with(self.app, "@example/second")
+            self.assertIn("success", self.window.workflow.get())
+            self.destroy()
+            self.open_window(self.fail)
+            self.assertEqual(self.window.spawn_context, "@example/second")
+            self.window.show_page(self.window.spawn_page)
+            self.assertEqual(self.window.spawn_page.world.get(), "@example/second")
+
     def test_command_centre_can_copy_the_saved_savi_brief(self):
         self.open_window(self.fail)
         self.window.objective_runner = self.fail
@@ -457,6 +494,46 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(
             usage.totals.get(), "Input tokens: 0\nOutput tokens: Unknown\nAttempts missing input or output: 1",
         )
+
+    def test_agents_provider_evidence_is_independent_of_preferences(self):
+        from astral.providers import PROVIDERS, Provider
+        from astral.storage import list_attempts
+
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES ('task', ?, 'Edit')", (str(self.repo),))
+            db.executemany("""
+                INSERT INTO attempts(task_id, number, started_at, outcome, model_provider,
+                                     requested_model, actual_model, model_reason, token_usage)
+                VALUES ('task', ?, '2026-01-01', ?, ?, ?, ?, ?, ?)
+            """, [
+                (1, "tool_failure", "Codex", None, None, "Delegated to the Codex CLI.", None),
+                (2, "success", "Codex", "override", "reported", "Explicit override.",
+                 '{"input_tokens":0,"output_tokens":8}'),
+            ])
+        with patch.dict(PROVIDERS, {"extra": Provider("Extra provider", self.fail, "extra-default")}), patch(
+            "astral.providers.shutil.which", side_effect=lambda name: "codex.exe" if name == "codex" else None,
+        ), patch("astral.usage.cached_models", return_value=()):
+            self.open_window(self.fail)
+            usage = self.open_usage()
+            usage.update_discovery("codex", ("discovered-model",))
+            groups = {usage.workforce.item(item, "text"): item for item in usage.workforce.get_children()}
+            self.assertEqual(set(groups), {"Codex", "Claude Code", "Extra provider"})
+            self.assertIn("Unavailable", usage.workforce.set(groups["Claude Code"], "evidence"))
+            self.assertEqual(usage.workforce.set(groups["Extra provider"], "evidence"), "Unchecked")
+            evidence = [(usage.workforce.item(item, "text"), usage.workforce.set(item, "evidence"))
+                        for item in usage.workforce.get_children(groups["Codex"])]
+            self.assertIn(("discovered-model", "Discovered model"), evidence)
+            self.assertIn(("reported", "Reported by a run"), evidence)
+            self.assertEqual(usage.table.set("task:1", "requested"), "Codex CLI default")
+            self.assertEqual(usage.table.set("task:2", "input"), "0")
+            before = [dict(row) for row in list_attempts(self.app)]
+            usage.supervisor_model.set("new-preference")
+            usage.save_supervisor()
+            self.assertEqual([dict(row) for row in list_attempts(self.app)], before)
+            usage.table.selection_set("task:1")
+            usage.open_selected()
+            self.assertEqual(self.window.tasks.selection(), ("task",))
+            self.assertEqual(self.window.attempts.selection(), ("1",))
 
     def test_load_existing_history_run_fake_edit_and_reopen(self):
         def seed_smoke(root, prompt, last_message, timeout):

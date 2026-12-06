@@ -16,12 +16,14 @@ UNASSIGNED = "World not recorded"
 
 
 class SpawnPanel(ttk.Frame):
-    def __init__(self, parent, app, open_attempt, update_balance, copy, text_area, set_text):
+    def __init__(self, parent, app, open_attempt, update_balance, copy, text_area, set_text,
+                 *, selected_world=None, select_world=lambda world: None):
         super().__init__(parent, style="App.TFrame")
         self.app = app
         self.copy = copy
         self.set_text = set_text
-        self.world = tk.StringVar(self)
+        self.world = tk.StringVar(self, selected_world or "")
+        self.select_world = select_world
         self.links, self.handoffs = [], {}
         self.paths = []
         self.prompts = ()
@@ -125,6 +127,8 @@ class SpawnPanel(ttk.Frame):
 
     def show_world(self, _event=None):
         world = self.world.get()
+        if _event is not None and world.startswith("@"):
+            self.select_world(world)
         for child in self.connection_list.winfo_children():
             child.destroy()
         links = [entry for entry in self.links if entry[0] == world]

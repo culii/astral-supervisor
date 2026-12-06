@@ -13,7 +13,7 @@ import webbrowser
 
 from .codex_catalog import available_models, cached_models
 from .models import retry_model
-from .storage import list_tasks, requested_model_label
+from .storage import active_world, list_tasks, requested_model_label
 from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task, retry, retry_block_reason
 from .usage import UsageTab
 from .objectives import can_resume_spawn, objective
@@ -117,7 +117,10 @@ class AstralWindow:
         self.pending_objective = None
         self.spawn_paste = None
         worlds = sorted(saved_worlds())
-        self.spawn_context = ", ".join(worlds) or None
+        selected_world = active_world(app_root)
+        self.spawn_context = selected_world if selected_world and WORLD.fullmatch(selected_world) else (
+            worlds[0] if len(worlds) == 1 else None
+        )
         self.spawn_build = False
         self.images = ()
         self.savi_images = ()
@@ -175,7 +178,8 @@ class AstralWindow:
         self.objective_input.bind("<<Paste>>", self.paste_objective)
         self.objective_input.configure(undo=False)
         objective_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=10)
-        self.spawn_status = tk.StringVar(root, f"Saved Spawn worlds: {', '.join(worlds)}" if worlds else "")
+        self.spawn_status = tk.StringVar(root, f"Active Spawn world: {self.spawn_context}" if self.spawn_context
+                                         else "Select a world in Spawn & Savi." if worlds else "")
         self.spawn_label = ttk.Label(card, textvariable=self.spawn_status)
         self.spawn_label.grid(row=5, column=0, columnspan=2, sticky="w")
         ttk.Label(card, text="Local project (optional for Spawn)").grid(row=2, column=0, sticky="w")
@@ -224,10 +228,11 @@ class AstralWindow:
         self.history_page.columnconfigure(0, weight=1)
         self.history_page.rowconfigure(0, weight=1)
         self.build_history(self.history_page)
-        self.usage_tab = UsageTab(content, app_root, self.open_saved_attempt)
+        self.usage_tab = UsageTab(content, app_root, self.open_saved_attempt, self.check_models)
         self.usage_tab.build_header_selector(orchestrator)
         self.spawn_page = SpawnPanel(content, app_root, self.open_saved_attempt, self.update_lock_ins,
-                                     self.copy_to_clipboard, text_area, set_text)
+                                     self.copy_to_clipboard, text_area, set_text,
+                                     selected_world=self.spawn_context, select_world=self.select_spawn_world)
         destinations = {
             self.command: ("Overview", "Command Centre"),
             self.usage_tab: ("Agents", "Agents & Usage"),
@@ -451,7 +456,11 @@ class AstralWindow:
         self.savi_images = self.images
         self.clear_images()
         self.workflow.set("Choosing the initial route…")
-        self.start_worker("Starting objective…", self.run_objective, project, request, self.savi_images)
+        use_spawn = self.spawn_build or "spawn" in request.lower()
+        context = self.spawn_context if use_spawn or not project else None
+        if use_spawn and (WORLD.search(request) or context):
+            project = None
+        self.start_worker("Starting objective…", self.run_objective, project, request, self.savi_images, context)
 
     def attach_images(self):
         if self.active:
@@ -553,12 +562,20 @@ class AstralWindow:
             message = "Could not access local Spawn enrollment storage. Check it before trying again."
         self.events.put(("spawn_finished", message))
 
-    def run_objective(self, project, request, images=()):
-        world = WORLD.search(request)
-        use_spawn = self.spawn_build or "spawn" in request.lower()
-        context = self.spawn_context if use_spawn or not project else None
-        if use_spawn and (world or context):
-            project = None
+    def select_spawn_world(self, world):
+        if not WORLD.fullmatch(world):
+            return
+        try:
+            active_world(self.app_root, world)
+        except (OSError, sqlite3.Error) as error:
+            self.status.set(f"Could not save the active world. {error}")
+            return
+        self.spawn_context = world
+        self.spawn_status.set(f"Active Spawn world: {world}")
+        self.spawn_build = True
+        self.project.set("")
+
+    def run_objective(self, project, request, images=(), context=None):
         task_id = objective(self.app_root, project, request, self.objective_runner,
                             notify=lambda message: self.events.put(("stage", message)),
                             task_id=self.pending_objective, connection_context=context, images=images,
@@ -603,7 +620,7 @@ class AstralWindow:
                 event, value = self.events.get_nowait()
                 if event == "catalog":
                     self.usage_tab.catalog.set(value)
-                    self.usage_tab.update_supervisor_choices(cached_models())
+                    self.usage_tab.update_discovery("codex", cached_models())
                 elif event == "stage":
                     self.workflow.set(value)
                 elif event == "savi_brief":
@@ -619,8 +636,9 @@ class AstralWindow:
                 elif event == "spawn_finished":
                     self.active = False
                     if " · verified · permission:" in value:
-                        self.spawn_context = value.split("\nNext objective:", 1)[0]
-                        self.spawn_status.set("Saved Spawn worlds: " + ", ".join(sorted(set(WORLD.findall(self.spawn_context)))))
+                        worlds = set(WORLD.findall(value.split("\nNext objective:", 1)[0]))
+                        if not self.spawn_context and len(worlds) == 1:
+                            self.select_spawn_world(next(iter(worlds)))
                     self.set_form_state("normal")
                     self.route.set("Spawn onboarding complete.")
                     self.workflow.set(value)

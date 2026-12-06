@@ -25,6 +25,13 @@ class Provider:
     run: Callable[..., ProcessResult]
     default: str
     accepts_images: bool = False
+    executable: str | None = None
+
+
+def provider_availability(provider):
+    if provider.executable is None:
+        return "Unchecked"
+    return "CLI found · Sign-in unchecked" if shutil.which(provider.executable) else "Unavailable · CLI not found"
 
 
 def claude_context(workspace, prompt):
@@ -93,8 +100,8 @@ def run_claude(workspace, prompt, output, timeout, *, sandbox, model):
 
 
 PROVIDERS = {
-    "codex": Provider("Codex", run_codex, DEFAULT_ASTRA, accepts_images=True),
-    "claude": Provider("Claude Code", run_claude, "sonnet"),
+    "codex": Provider("Codex", run_codex, DEFAULT_ASTRA, accepts_images=True, executable="codex"),
+    "claude": Provider("Claude Code", run_claude, "sonnet", executable="claude"),
 }
 
 

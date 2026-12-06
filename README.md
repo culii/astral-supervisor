@@ -23,9 +23,11 @@ Astral gives Codex first choice and keeps each provider’s credential in its
 own directory under the user’s local application data. The Command Centre
 shows the account and world standing returned by Spawn’s identity check.
 
-Command Centre restores saved Spawn worlds when Astral reopens. With the local
-project field empty, a code objective uses the sole linked world or the
-`@owner/world` address in the request. Astral checks editor access and opens
+Choose a world in **Spawn & Savi** to set the active world for new objectives.
+Overview shows the active world, and Astral restores it after reopening.
+An explicit `@owner/world` address in the request takes precedence. With the local
+project field empty, a code objective uses this selection or the sole linked
+world. Astral checks editor access and opens
 or creates the working copy under `.astral/worlds`. Astral automatically
 sends verified edits from linked Spawn working copies to Spawn dev for playtesting.
 Builders decide when to publish the tested build to live.
@@ -69,6 +71,10 @@ each saved attempt, including failures and retries. Select a row to see its
 cached input and reasoning counts, then use **Open task & attempt** to inspect
 the original result. The totals include reported values, and the missing-data
 count includes attempts without an input or output count.
+The provider workforce groups configured preferences, discovered models, and
+models reported by saved runs. **Refresh discovery** uses Codex's model catalog.
+The **Routing preferences & totals** tab contains supervisor controls and usage
+totals. Provider availability describes local CLI evidence and discovery results.
 
 ```powershell
 python -m astral smoke
