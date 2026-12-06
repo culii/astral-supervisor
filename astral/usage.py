@@ -144,6 +144,10 @@ class UsageTab(ttk.Frame):
             requested = attempt["requested_model"] or (CLI_DEFAULT if attempt["model_reason"] else UNKNOWN)
             if attempt["objective_stage"] == "Savi handoff":
                 requested = "Local brief"
+            if attempt["objective_stage"] == "Trail spacing":
+                requested = "Local calculation"
+            if attempt["objective_stage"] == "Spawn dev":
+                requested = "Git deployment"
             self.table.insert("", "end", iid=row_id, values=(
                 attempt["started_at"][:19].replace("T", " "), attempt["task_id"],
                 attempt["number"], attempt["outcome"], requested, attempt["actual_model"] or UNKNOWN,

@@ -176,4 +176,8 @@ def attempt_verification(attempt: sqlite3.Row, is_edit: bool) -> str:
 def requested_model_label(attempt: sqlite3.Row) -> str:
     if attempt["objective_stage"] == "Savi handoff":
         return "Local brief"
+    if attempt["objective_stage"] == "Trail spacing":
+        return "Local calculation"
+    if attempt["objective_stage"] == "Spawn dev":
+        return "Git deployment"
     return attempt["requested_model"] or ("CLI default" if attempt["model_reason"] else "unknown")

@@ -14,7 +14,7 @@ from .runner import run_codex
 from .savi import record_handoff, savi_route
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
-from .spawn_workspace import discover_worlds, open_world
+from .spawn_workspace import dev_world, discover_worlds, open_world, send_to_dev
 from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
 
@@ -84,15 +84,22 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     if clarification:
         request = f"{history.task['prompt']}\nClarification: {clarification}"
     managed_world = spawn_layout.is_spawn_workspace(app, workspace)
+    deploy_base = git(workspace, "rev-parse", "HEAD").decode().strip() if managed_world and dev_world(app, workspace) else None
     trail_request = managed_world and (workspace / "trail.yml").is_file() and bool(
         re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
     )
+    local_spacing = (stage == "Inspect" and trail_request and
+                     re.search(r"\b(?:gaps?|spacing|distance)\b", request, re.I) and
+                     all((workspace / name).is_file() for name in ("walk.js", "match.yml")))
+    if local_spacing:
+        stage = "Trail spacing"
+        reason = "Calculate nearby jumps from the world’s movement settings."
     reference = None
     last_stage = first + 2 if resume else 3
     strong = False
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
-            model = stronger if strong and stronger else everyday
+            model = None if local_spacing else stronger if strong and stronger else everyday
             selection = ModelSelection(model, f"{stage}: {reason}")
             with db:
                 if number == 1:
@@ -108,18 +115,23 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 start_attempt(db, task_id, number, selection)
                 db.execute("UPDATE attempts SET objective_stage=? WHERE task_id=? AND number=?",
                            (stage, task_id, number))
+            if local_spacing:
+                notify(f"{stage} · Local calculation\n{reason}")
+                finish_spacing(db, app, workspace, task_id, number, notify, deploy_base)
+                return task_id
             notify(f"{stage} · {selection.label}\n{reason}")
             checks = []
             diff = final = result = next_stage = None
             findings = ""
             outcome = "needs_review"
             verified = "not run"
+            deploy_file = None
             try:
                 prompt = f"{stage} stage. Objective: {request}\n{FORMAT}"
                 if connection_context:
                     prompt += f"\nVerified Spawn connection context: {connection_context}"
                 if connection_context or managed_world:
-                    prompt += "\nKeep edits in the local working copy for review. Do not commit, push, or change the live world."
+                    prompt += "\nLeave edits in the working copy for Astral to verify and deploy."
                 if stage == "Inspect" and trail_request:
                     prompt += "\n" + spawn_layout.PLAN_PROMPT
                 if stage == "Edit":
@@ -160,6 +172,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             diff = verify_edit(target).diff
                         except (ValueError, OSError):
                             checks.append("Could not collect the post-failure diff.")
+                    if result.timed_out:
+                        message = "Codex reached the 120-second stage timeout."
+                        if result.tool_failure:
+                            message += f" {result.tool_failure}"
+                        raise ValueError(message)
                     raise ValueError(result.tool_failure or f"Codex did not complete the stage (exit {result.exit_code}).")
                 if stage == "Edit":
                     checked = verify_edit(target)
@@ -179,7 +196,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if trail_request and data.get("layout_edits"):
                         diff = spawn_layout.apply_layout(workspace, data["layout_edits"])
                         verified = "local layout checks passed; playtest pending"
-                        checks.append("Applied the bounded horizontal trail edits locally. Protected pad approaches and landings stayed intact. Playtest at normal jump distance before publishing.")
+                        checks.append("Applied the bounded horizontal trail edits. Protected pad approaches and landings stayed intact.")
+                        deploy_file = "trail.yml"
                     elif pair and len(data["affected_files"]) == 1:
                         candidate = data["affected_files"][0]
                         if relative and candidate != relative:
@@ -218,6 +236,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             "Using the stronger route." if stronger else "Using the available route.")
                     else:
                         verified, outcome = "passed", "success"
+                        deploy_file = relative
                 else:
                     checked = verify_edit(target)
                     diff = checked.diff
@@ -237,6 +256,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         checks.append("Review shared behavior before accepting the change.")
                     else:
                         verified, outcome = "passed", "success"
+                    deploy_file = relative
             except (ValueError, OSError, SyntaxError, RuntimeError) as error:
                 checks.append(str(error))
                 next_stage = None
@@ -246,6 +266,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 checks.append("Stage limit reached. Review the outstanding work.")
             if next_stage:
                 outcome = "stage_complete"
+            elif deploy_base and deploy_file:
+                try:
+                    checks.append(send_to_dev(app, workspace, deploy_file, diff, deploy_base))
+                except (ValueError, OSError) as error:
+                    outcome = "dev_push_failed"
+                    checks.append(str(error))
             diagnostic = " ".join(checks) or selection.reason
             with db:
                 db.execute("""UPDATE attempts SET finished_at=?, outcome=?, exit_code=?, final_answer=?,
@@ -262,5 +288,33 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
 
 def can_resume_spawn(app, history):
     latest = history.attempts[-1]
-    return (latest["outcome"] == "blocked" and latest["objective_stage"] == "Inspect"
+    return (latest["outcome"] == "blocked" and latest["objective_stage"] in ("Inspect", "Trail spacing")
             and spawn_layout.is_spawn_workspace(app, Path(history.task["workspace"]).resolve()))
+
+
+def finish_spacing(db, app, workspace, task_id, number, notify, deploy_base):
+    diff = None
+    try:
+        guide = workspace / "AGENTS.md"
+        if guide.is_file() and spawn_layout.REFERENCE in guide.read_text(encoding="utf-8"):
+            spawn_layout.fetch_reference()
+        edits, margin = spawn_layout.vary_gaps(workspace)
+        diff = spawn_layout.apply_layout(workspace, edits)
+        outcome = "needs_review"
+        verification = "local layout checks passed; playtest pending"
+        message = (f"Staggered {len(edits)} grass blocks. The revised jumps fit the walking-jump model "
+                   f"with a further {margin:.2f} m minimum margin beyond the built-in reserve. "
+                   "A normal-speed playtest is pending.")
+    except (ValueError, OSError) as error:
+        outcome, verification, message = "blocked", "not run", str(error)
+    if deploy_base and diff:
+        try:
+            message += " " + send_to_dev(app, workspace, "trail.yml", diff, deploy_base)
+        except (ValueError, OSError) as error:
+            outcome = "dev_push_failed"
+            message += f" {error}"
+    with db:
+        db.execute("""UPDATE attempts SET outcome=?, finished_at=?, verification=?, diagnostic=?, diff=?
+                   WHERE task_id=? AND number=?""",
+                   (outcome, utc_now(), verification, message, diff, task_id, number))
+    notify(f"Trail spacing · {outcome}\n{message}")

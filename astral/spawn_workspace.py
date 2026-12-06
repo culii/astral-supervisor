@@ -6,11 +6,11 @@ import sqlite3
 import subprocess
 from contextlib import closing
 
-from .edit import EditError, git
+from .edit import DIFF_FLAGS, EditError, git, status
 from .spawn import CREDENTIAL, PROVIDERS, WORLD, OfficialClient, SpawnError, connection, spawn_directory
 
 
-# Git invokes this helper only for the clone. It answers the credential protocol
+# Git invokes this helper for the authenticated operation. It answers the credential protocol
 # from the assigned provider's token file and never stores credentials in Git.
 CREDENTIAL_HELPER = r"""!f() {
     [ "$1" = get ] || return 0
@@ -86,18 +86,86 @@ def open_world(app, world, *, client=None, directory=None):
 
 
 def clone_world(remote, checkout, token_file, username):
+    result = spawn_git(["clone", "--", remote, str(checkout)], token_file, username)
+    if result.returncode:
+        raise SpawnError("Git could not clone the linked Spawn world with the saved account.")
+
+
+def spawn_git(args, token_file, username):
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
         ASTRAL_SPAWN_TOKEN_FILE=str(token_file), ASTRAL_SPAWN_USERNAME=username,
     )
     try:
-        result = subprocess.run(
+        return subprocess.run(
             ["git", "-c", "credential.helper=", "-c", f"credential.helper={CREDENTIAL_HELPER}",
-             "-c", "http.followRedirects=false", "clone", "--", remote, str(checkout)],
+             "-c", "http.followRedirects=false", "-c", "core.hooksPath=" + os.devnull, *args],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
         )
     except (OSError, subprocess.TimeoutExpired):
-        raise SpawnError("Git could not open the linked Spawn world.") from None
-    if result.returncode:
-        raise SpawnError("Git could not clone the linked Spawn world with the saved account.")
+        raise SpawnError("Git could not contact the linked Spawn world.") from None
+
+
+def dev_world(app, checkout):
+    root = Path(app).resolve() / ".astral" / "worlds"
+    checkout = Path(checkout).resolve()
+    if not checkout.is_relative_to(root):
+        return None
+    world = "@" + checkout.relative_to(root).as_posix()
+    if not WORLD.fullmatch(world) or CREDENTIAL.search(world):
+        return None
+    remote = f"https://git.spawn.co/{world}.git"
+    origin = git(checkout, "config", "--local", "--get", "remote.origin.url", allowed=(0, 1))
+    return world if origin.decode().strip() == remote else None
+
+
+def send_to_dev(app, checkout, relative, patch, base):
+    """Push exactly the verified file to Spawn's dev branch using the linked account."""
+    world = dev_world(app, checkout)
+    if not world or not patch:
+        raise SpawnError("A verified edit in a linked Spawn working copy is required.")
+    remote = f"https://git.spawn.co/{world}.git"
+    if git(checkout, "remote", "get-url", "--push", "origin").decode().strip() != remote:
+        raise SpawnError("The working copy's push destination does not match Spawn.")
+    if (git(checkout, "rev-parse", "HEAD").decode().strip() != base or
+            status(checkout) != {relative} or git(checkout, "diff", "--cached", "--name-only")):
+        raise SpawnError("The working copy changed after verification. The dev push was skipped.")
+    if git(checkout, "diff", *DIFF_FLAGS, "--binary", base, "--").decode("utf-8", "replace") != patch:
+        raise SpawnError("The current diff differs from the verified edit. The dev push was skipped.")
+    for _, identity, token_file in verified_accounts(spawn_directory(), OfficialClient()):
+        if identity.worlds.get(world) in {"owner", "admin", "editor"}:
+            username = identity.handle[2:]
+            break
+    else:
+        raise SpawnError("Could not verify editor access for the dev push.")
+
+    def remote_head():
+        result = spawn_git(["-C", str(app), "ls-remote", "--exit-code", remote, "refs/heads/main"],
+                           token_file, username)
+        fields = result.stdout.split()
+        if result.returncode or len(fields) != 2 or fields[1] != b"refs/heads/main":
+            raise SpawnError("Could not verify Spawn dev's current revision.")
+        return fields[0].decode("ascii")
+
+    if remote_head() != base:
+        raise SpawnError("Spawn dev has new changes. Sync the working copy before sending this edit.")
+    git(checkout, "-c", f"user.name={username}", "-c", f"user.email={username}@users.noreply.invalid",
+        "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}",
+        "--literal-pathspecs", "commit", "--only", "-m", f"Update {relative} for Spawn dev", "--", relative)
+    commit = git(checkout, "rev-parse", "HEAD").decode().strip()
+    if (git(checkout, "rev-parse", "HEAD^").decode().strip() != base or
+            git(checkout, "diff", *DIFF_FLAGS, "--binary", base, commit, "--").decode("utf-8", "replace") != patch):
+        raise SpawnError("The local commit differs from the verified edit. The dev push was skipped.")
+    try:
+        spawn_git(["-C", str(checkout), "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                   "--", remote, f"{commit}:refs/heads/main"], token_file, username)
+    except SpawnError:
+        # The server might have accepted the push before the connection closed.
+        pass
+    try:
+        if remote_head() == commit:
+            return f"Spawn dev updated to {commit[:12]}. https://www.spawn.co/{world}@dev"
+    except SpawnError:
+        pass
+    raise SpawnError(f"Spawn dev push could not be confirmed. Local commit: {commit}.")

@@ -26,8 +26,9 @@ shows the account and world standing returned by Spawn’s identity check.
 Command Centre restores saved Spawn worlds when Astral reopens. With the local
 project field empty, a code objective uses the sole linked world or the
 `@owner/world` address in the request. Astral checks editor access and opens
-or creates the working copy under `.astral/worlds`. Review the resulting
-local edits before publishing them to Spawn.
+or creates the working copy under `.astral/worlds`. Astral automatically
+sends verified edits from linked Spawn working copies to Spawn dev for playtesting.
+Builders decide when to publish the tested build to live.
 
 For creative Spawn planning, creator-side generation, or an explicit Savi
 handoff request, Command Centre can recommend Savi and prepare a copyable brief.

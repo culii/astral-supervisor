@@ -145,3 +145,24 @@ class ObjectiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "protected block"):
                 plan_layout(world, [dict(block="hop5", field="at", before=[1, 5, 2, 0], after=[1, 5.25, 2, 0])])
             self.assertEqual(trail.read_bytes(), before)
+
+    def test_spawn_spacing_uses_local_movement_settings_without_runner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            world = app / ".astral/worlds/example/park"
+            world.mkdir(parents=True)
+            (world / "walk.js").write_text("const WALK = 4.3;\nconst FALL = 32;\n")
+            (world / "match.yml").write_text("match:\n    jumpHeight: { value: 1.25, min: 0.5 }\n")
+            (world / "trail.yml").write_text("".join(
+                f"hop{i}:\n  hop: {{ kind: 0, n: {i} }}\n  at: [1, {i * 3}, 2, 0]\n  size: [1.7, 1, 1.7]\n"
+                for i in range(8)
+            ))
+            git(world, "init")
+            git(world, "add", ".")
+            git(world, "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Initial")
+            task = objective(app, world, "Vary the parkour spacing", runner=self.fail)
+            result = get_task(app, task).attempts[-1]
+            self.assertEqual(result["objective_stage"], "Trail spacing")
+            self.assertIn("playtest pending", result["verification"])
+            self.assertIn("trail.yml", result["diff"])

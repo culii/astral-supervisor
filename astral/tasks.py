@@ -11,7 +11,8 @@ import tempfile
 from typing import Protocol
 from uuid import uuid4
 
-from .edit import EditError, EditTarget, prepare_edit, verify_edit
+from .edit import EditError, EditTarget, git, prepare_edit, verify_edit
+from .spawn_workspace import dev_world, send_to_dev
 from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
 from .storage import TaskHistory, connect, read_history
@@ -89,7 +90,8 @@ def new_task(
         if on_started is not None:
             on_started(task_id)
         outcome = execute_attempt(
-            connection, task_id, 1, workspace, request, timeout, runner, target, selection
+            connection, task_id, 1, workspace, request, timeout, runner, target, selection,
+            app_root=app_root,
         )
     return task_id, outcome
 
@@ -126,7 +128,8 @@ def retry(
         if on_started is not None:
             on_started(task_id)
         outcome = execute_attempt(
-            connection, task_id, number, project, task["prompt"], timeout, runner, target, selection
+            connection, task_id, number, project, task["prompt"], timeout, runner, target, selection,
+            app_root=app_root,
         )
     return number, outcome
 
@@ -164,8 +167,11 @@ def execute_attempt(
     runner: Runner,
     target: EditTarget | None,
     selection: ModelSelection,
+    *,
+    app_root: Path,
 ) -> str:
     prompt = request
+    base = None
     if target:
         print(
             f"Requested model: {selection.label}\nModel selection reason: {selection.reason}",
@@ -180,6 +186,9 @@ def execute_attempt(
     answer = None
     missing_diagnostic = "Codex did not write a final answer."
     try:
+        if target and dev_world(app_root, workspace):
+            base = git(workspace, "rev-parse", "HEAD").decode().strip()
+            prompt += "\nLeave the edit in the working copy for Astral to verify and deploy."
         with tempfile.TemporaryDirectory(prefix="astral-") as directory:
             last_message = Path(directory) / "last-message.txt"
             kwargs = {} if selection.model_id is None else {"model": selection.model_id}
@@ -256,6 +265,12 @@ def execute_attempt(
                 diagnostic = checked.diagnostic
             else:
                 diagnostic += f" {checked.diagnostic}"
+    if outcome == "success" and base and target:
+        try:
+            diagnostic += f" {send_to_dev(app_root, workspace, target.relative, diff, base)}"
+        except (ValueError, OSError) as error:
+            outcome = "dev_push_failed"
+            diagnostic += f" {error}"
 
     with connection:
         connection.execute(
