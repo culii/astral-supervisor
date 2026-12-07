@@ -128,7 +128,7 @@ class ObjectiveTests(unittest.TestCase):
             self.assertIsNone(attempt["requested_model"])
             self.assertIn("@example/park", attempt["final_answer"])
             self.assertIn("cooperative quest for two players", attempt["final_answer"])
-            self.assertIn("Copy the brief into your Savi chat", updates[-1])
+            self.assertIn("Savi brief is ready to copy", updates[-1])
 
     def test_savi_handoff_uses_explicit_world(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -105,8 +105,7 @@ class DesktopTests(unittest.TestCase):
         self.window.objective_input.insert("1.0", "Append Ready for review to README.md")
         self.window.objective_button.invoke()
         self.pump_until(lambda: not self.window.active)
-        self.assertIn("success", self.window.workflow.get())
-        self.assertIn("README updated", self.window.workflow.get())
+        self.assertIn("project documentation updated", self.window.workflow.get().lower())
 
     def test_review_feedback_controls_continue_same_task_and_reopen(self):
         from test_feedback import seed_review
@@ -497,7 +496,7 @@ class DesktopTests(unittest.TestCase):
             self.window.objective_button.invoke()
             self.pump_until(lambda: not self.window.active)
             checkout.assert_called_once_with(self.app, "@example/second")
-            self.assertIn("success", self.window.workflow.get())
+            self.assertIn("Updated.", self.window.workflow.get())
             self.destroy()
             self.open_window(self.fail)
             self.assertEqual(self.window.spawn_context, "@example/second")
@@ -590,7 +589,7 @@ class DesktopTests(unittest.TestCase):
         self.window.objective_input.insert("1.0", "Design a cooperative quest for @example/park")
         self.window.objective_button.invoke()
         self.pump_until(lambda: not self.window.active)
-        self.assertIn("Savi recommended", self.window.workflow.get())
+        self.assertIn("Savi brief is ready to copy", self.window.workflow.get())
         with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
             self.window.copy_brief.invoke()
         saved = get_task(self.app, self.window.tasks.selection()[0]).attempts[0]
@@ -650,7 +649,7 @@ class DesktopTests(unittest.TestCase):
         self.window.objective_button.invoke()
         self.pump_until(lambda: not self.window.active)
         self.assertIn("reported 1", self.window.lock_in_status.get())
-        self.assertIn("Attach the selected reference images", self.window.workflow.get())
+        self.assertIn("Attach its reference images", self.window.workflow.get())
         with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
             self.window.copy_brief.invoke()
             self.assertTrue(copy.call_args.args[0].startswith("/lock-in "))
@@ -942,7 +941,8 @@ class DesktopTests(unittest.TestCase):
         self.window.objective_runner = edit
         self.assertEqual(self.window.tasks.selection(), (old_id,))
         self.assertEqual(self.window.tasks.item(old_id, "values")[1:3], (self.app.name, "success"))
-        self.assertIn("ASTRAL_OK", self.window.answer.get("1.0", "end"))
+        self.assertIn("connection check passed", self.window.answer.get("1.0", "end"))
+        self.assertIn("ASTRAL_OK", self.window.worker_output.get("1.0", "end"))
         self.assertIn("Token usage: unknown", self.window.summary.get("1.0", "end"))
         self.fill_objective()
         self.window.objective_button.invoke()
@@ -971,7 +971,8 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Verification: passed", info)
         self.assertIn("Requested model: gpt-preview", info)
         self.assertIn('"output_tokens": 5', info)
-        self.assertIn("Edited the README.", self.window.answer.get("1.0", "end"))
+        self.assertIn("Edited the project documentation.", self.window.answer.get("1.0", "end"))
+        self.assertNotIn("README", self.window.answer.get("1.0", "end"))
         self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
 
     def test_invalid_workspace_and_unchanged_edit_are_visible(self):
@@ -1081,7 +1082,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
         updated = second["finished_at"][:19].replace("T", " ")
         self.assertEqual(self.window.tasks.item(task_id, "values")[1:4], (self.repo.name, "success", updated))
         self.assertIn("+Ready for review", self.window.diff.get("1.0", "end"))
-        self.assertIn("Edited the README on retry.", self.window.answer.get("1.0", "end"))
+        self.assertIn("Edited the project documentation on retry.", self.window.answer.get("1.0", "end"))
         self.assertIn("Reusing the requested model from attempt 1.", self.window.summary.get("1.0", "end"))
         self.window.attempts.selection_set("1")
         self.window.show_attempt()

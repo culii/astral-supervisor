@@ -83,6 +83,9 @@ brief, with the preparation findings and pending post-build checks retained.
 Routing decisions are saved per attempt and shown in Tasks, Agents and CLI
 `show`. Historical routes stay unchanged. A local project never inherits an
 unrelated last-linked world for a handoff.
+Overview and Task History show a short plain-language final result and the
+next action. Worker JSON and full diagnostics remain in **Worker output** and
+**Attempt details** for inspection; the saved SQLite result is unchanged.
 When an existing inspection reveals a mixed scope, it can refine the split in
 that same call. Explicit worker assignments remain authoritative. Pending checks
 that require Savi's finished build stay separate from completed preparation.

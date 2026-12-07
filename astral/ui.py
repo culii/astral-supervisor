@@ -29,6 +29,7 @@ from .settings_panel import SettingsPanel
 from .conversation import converse
 from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
+from .presentation import task_result
 
 
 BACKGROUND = "#0e1424"
@@ -410,10 +411,12 @@ class AstralWindow:
         tabs.grid(row=5, column=0, columnspan=2, sticky="nsew")
         summary_frame, self.summary = text_area(tabs, height=4)
         answer_frame, self.answer = text_area(tabs, height=4)
+        raw_frame, self.worker_output = text_area(tabs, height=4)
         diff_frame, self.diff = text_area(tabs, height=4, wrap="none")
         images_frame, self.history_images = text_area(tabs, height=4)
         tabs.add(summary_frame, text="Attempt details")
         tabs.add(answer_frame, text="Final answer")
+        tabs.add(raw_frame, text="Worker output")
         tabs.add(diff_frame, text="Git diff")
         tabs.add(images_frame, text="Images")
         self.feedback_tab = ttk.Frame(tabs, padding=10)
@@ -869,6 +872,7 @@ class AstralWindow:
             self.update_retry_controls()
             set_text(self.summary, "No saved tasks yet.")
             set_text(self.answer, "")
+            set_text(self.worker_output, "")
             set_text(self.diff, "")
             self.show_image_links(None)
             return
@@ -878,11 +882,11 @@ class AstralWindow:
         self.tasks.see(task_id)
         self.load_task(task_id)
         if announce and announced_task and self.tasks.exists(announced_task):
-            latest = next(task for task in rows if task["task_id"] == announced_task)
-            status = f"Task {announced_task} · {latest['outcome']}"
-            if latest["diagnostic"]:
-                status += f" — {latest['diagnostic']}"
-            self.status.set(status)
+            completed = get_task(self.app_root, announced_task)
+            latest = completed.attempts[-1]
+            message = task_result(latest)
+            self.status.set(f"Task · {latest['outcome']} — {message}")
+            self.workflow.set(message)
 
     def open_saved_attempt(self, task_id: str, number: int):
         self.show_page(self.history_page)
@@ -944,10 +948,9 @@ class AstralWindow:
         task = self.history.task
         attempts = self.history.attempts
         latest = attempts[-1]
-        title = shorten(task["prompt"], width=145, placeholder="…") or "(empty request)"
-        lines = [title, f"{latest['outcome']} · Attempt {latest['number']}"]
+        lines = [task_result(latest), f"{latest['outcome']} · Attempt {latest['number']}"]
         if latest["work_route"]:
-            lines.append("Work route: " + shorten(work_route_label(latest["work_route"]), width=120, placeholder="…"))
+            lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
         if continue_block_reason(self.history) is None:
@@ -986,8 +989,6 @@ class AstralWindow:
                 lines.append(f"Player Mode: Playtest pending (attempt {pending['number']})")
         elif latest["verification"]:
             lines.append(f"Verification: {latest['verification']}")
-        if latest["diagnostic"] and not DEV_CONFIRMATION.search(latest["diagnostic"]):
-            lines.append(shorten(latest["diagnostic"], width=160, placeholder="…"))
         self.latest_result.set("\n".join(lines))
         if self.dev_url:
             self.dev_button.pack(anchor="w", pady=(4, 0))
@@ -1060,7 +1061,8 @@ class AstralWindow:
         )
         set_text(self.summary, summary)
         answer = attempt["final_answer"]
-        set_text(self.answer, answer if answer is not None else "Final answer unavailable.")
+        set_text(self.answer, task_result(attempt))
+        set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")
         self.show_image_links(attempt["savi_references"], attempt["savi_attachments"])

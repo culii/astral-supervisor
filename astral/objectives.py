@@ -24,12 +24,14 @@ from .tasks import get_task, start_attempt, utc_now
 from .routing import WorkRoute, choose_work_route, project_work_route, direct_execution, verification_request
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
+from .presentation import task_result
 
 
 PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
 FILE = re.compile(r"[\w./-]+\.(?:md|txt|py|html|css|js|ts|tsx|jsx)\b", re.I)
 APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md|txt))\.?$", re.I)
-FORMAT = ('Return JSON with findings (string), affected_files, remaining_work and proposed_checks '
+FORMAT = ('Return JSON with user_summary (one plain sentence, under 180 characters, with no code or filenames), '
+          'findings (string), affected_files, remaining_work and proposed_checks '
           '(arrays of strings). Put your answer or summary in findings. For standard checks '
           'use "git diff", "exact replacement", or "python syntax". Describe other checks in plain English.')
 STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
@@ -525,7 +527,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             verified, diff, result.actual_model if result else None,
                             json.dumps(result.usage) if result and result.usage else None, task_id, number))
             if not next_stage:
-                notify(f"{stage} · {selection.label} · {outcome}\n{selection.reason}\n{diagnostic}\n{findings}".strip())
+                notify(task_result({"outcome": outcome, "objective_stage": stage, "final_answer": final,
+                                    "diagnostic": diagnostic, "diff": diff, "savi_references": None}))
                 if work_route.mode == "mixed" and outcome in ("success", "preparation_complete"):
                     preparation = (conversation + "\n\nAstral preparation for this mixed task:\n" +
                                    json.dumps({"scope": work_route.direct_scope, "findings": findings,
@@ -570,4 +573,5 @@ def finish_spacing(db, app, workspace, task_id, number, notify, deploy_base):
         db.execute("""UPDATE attempts SET outcome=?, finished_at=?, verification=?, diagnostic=?, diff=?
                    WHERE task_id=? AND number=?""",
                    (outcome, utc_now(), verification, message, diff, task_id, number))
-    notify(f"Trail spacing · {outcome}\n{message}")
+    notify(task_result({"outcome": outcome, "objective_stage": "Trail spacing", "final_answer": None,
+                        "diagnostic": message, "diff": diff, "savi_references": None}))

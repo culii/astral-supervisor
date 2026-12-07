@@ -622,11 +622,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                     result.exit_code if result else None, json.dumps(image_details) if image_details else None,
                     json.dumps(bindings), task_id, number))
     if outcome == "brief_failed":
-        notify(diagnostic)
+        from .presentation import task_result
+        notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,
+                            "diagnostic": diagnostic, "diff": None, "savi_references": json.dumps(images)}))
         return task_id
-    next_step = ("Copy the brief into your Savi chat in Spawn." if len(prompts) == 1
-                 else f"Copy the {len(prompts)} Savi prompts in order, after reviewing each pass.")
-    if images:
-        next_step += " Attach the selected reference images in Spawn."
-    notify(f"Savi recommended\n{diagnostic}\n\n{next_step}")
+    from .presentation import task_result
+    notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,
+                        "diagnostic": diagnostic, "diff": None, "savi_references": json.dumps(images)}))
     return task_id
