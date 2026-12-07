@@ -91,6 +91,44 @@ def clone_world(remote, checkout, token_file, username):
         raise SpawnError("Git could not clone the linked Spawn world with the saved account.")
 
 
+def refresh_world(app, checkout, *, client=None, directory=None):
+    """Refresh a clean checkout from authenticated dev without discarding local work."""
+    world = dev_world(app, checkout)
+    if not world:
+        raise SpawnError("The working copy does not match a linked Spawn world.")
+    if status(checkout):
+        raise SpawnError("Spawn refresh blocked: the working tree has local changes. Files were preserved for inspection.")
+    before = git(checkout, "rev-parse", "HEAD").decode().strip()
+    client = OfficialClient() if client is None else client
+    directory = spawn_directory() if directory is None else directory
+    for provider, identity, token_file in verified_accounts(directory, client):
+        if identity.worlds.get(world) in {"owner", "admin", "editor"}:
+            break
+    else:
+        raise SpawnError(f"Could not verify editor access to {world}. Check the saved account connection before retrying.")
+    remote = f"https://git.spawn.co/{world}.git"
+    result = spawn_git(["-C", str(checkout), "fetch", "--no-tags", "--no-recurse-submodules",
+                        "--", remote, "refs/heads/main:refs/remotes/origin/main"], token_file, identity.handle[2:])
+    if result.returncode:
+        raise SpawnError("Spawn refresh failed: could not fetch the current dev revision. No worker was started.")
+    try:
+        current = git(checkout, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+        if status(checkout) or git(checkout, "rev-parse", "HEAD").decode().strip() != before:
+            raise SpawnError("Spawn refresh blocked: the workspace changed during the check. Files were preserved.")
+        if current != before:
+            ancestor = git(checkout, "merge-base", before, current, allowed=(0, 1)).decode().strip()
+            if ancestor != before:
+                raise SpawnError("Spawn refresh blocked: local commits differ from dev. No reset or rebase was attempted; inspect the local history.")
+            git(checkout, "-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false",
+                "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-edit", current)
+        if git(checkout, "rev-parse", "HEAD").decode().strip() != current or status(checkout):
+            raise SpawnError("Spawn refresh could not confirm a clean checkout at the fetched dev revision.")
+    except EditError:
+        raise SpawnError("Spawn refresh could not safely fast-forward the working copy. Inspect the preserved workspace before retrying.") from None
+    return (f"Spawn dev verified for {world}: {current[:12]} ({provider} · {identity.handle}). "
+            + (f"Refreshed from {before[:12]}." if current != before else "Working copy was already current."))
+
+
 def spawn_git(args, token_file, username):
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(

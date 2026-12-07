@@ -18,7 +18,7 @@ from .references import reference_context
 from .savi import record_handoff, savi_route
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
-from .spawn_workspace import dev_world, discover_worlds, open_world, send_to_dev
+from .spawn_workspace import dev_world, discover_worlds, open_world, refresh_world, send_to_dev
 from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
 from .routing import direct_execution
@@ -89,6 +89,16 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     workspace = Path(project or app).resolve()
     if project:
         workspace = Path(git(workspace, "rev-parse", "--show-toplevel").decode().strip()).resolve()
+    managed_world = spawn_layout.is_spawn_workspace(app, workspace)
+    preflight_error = None
+    workspace_evidence = None
+    if managed_world and dev_world(app, workspace):
+        notify("Checking editor access and refreshing the selected Spawn dev working copy…")
+        try:
+            workspace_evidence = refresh_world(app, workspace)
+            notify(workspace_evidence)
+        except (ValueError, OSError) as error:
+            preflight_error = str(error)
     supervisor, (everyday, _) = load_execution(app)
     task_id = task_id or uuid4().hex
     stage = "Inspect"
@@ -103,7 +113,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         reason = "Direct execution requested; Savi handoff bypassed. " + reason
     if clarification:
         request = f"{history.task['prompt']}\nClarification: {clarification}"
-    managed_world = spawn_layout.is_spawn_workspace(app, workspace)
     deploy_base = git(workspace, "rev-parse", "HEAD").decode().strip() if managed_world and dev_world(app, workspace) else None
     trail_request = managed_world and (workspace / "trail.yml").is_file() and bool(
         re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
@@ -115,7 +124,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         stage = "Trail spacing"
         reason = "Calculate nearby jumps from the world’s movement settings."
     supervisor = supervisor if not local_spacing else None
-    catalog = available_models() if runner is run_codex and not local_spacing else ()
+    catalog = available_models() if runner is run_codex and not local_spacing and not preflight_error else ()
     reference = None
     last_stage = first + 2 if resume or reattempt else 3
     consumers = set()
@@ -163,13 +172,20 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                (world[0], task_id, number))
             if on_started:
                 on_started(task_id)
+            if preflight_error:
+                with db:
+                    db.execute("""UPDATE attempts SET finished_at=?, outcome='blocked', diagnostic=?,
+                                  verification='not run' WHERE task_id=? AND number=?""",
+                               (utc_now(), preflight_error, task_id, number))
+                notify(preflight_error)
+                return task_id
             if local_spacing:
                 notify(f"{stage} · Local calculation\n{reason}")
                 finish_spacing(db, app, workspace, task_id, number, notify, deploy_base)
                 return task_id
             timeout = STAGE_TIMEOUTS[stage]
             notify(f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
-            checks = []
+            checks = [workspace_evidence] if workspace_evidence else []
             diff = final = result = next_stage = None
             findings = ""
             outcome = "needs_review"
@@ -181,6 +197,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     prompt += f"\nVerified Spawn connection context: {connection_context}"
                 if connection_context or managed_world:
                     prompt += "\nLeave edits in the working copy for Astral to verify and deploy."
+                if workspace_evidence:
+                    prompt += ("\nSupervisor workspace check: " + workspace_evidence +
+                               "\nAstral handles Spawn authentication, remote checks, synchronization and dev deployment. "
+                               "Use this checked-out revision. Do not fetch, pull, push, contact Spawn, read credentials, "
+                               "or request approval for network access. Inspection is intentionally read-only. "
+                               "Report missing prerequisites in findings rather than requesting broader permissions.")
                 if stage == "Inspect" and trail_request:
                     prompt += "\n" + spawn_layout.PLAN_PROMPT
                 if stage == "Edit":
@@ -200,20 +222,21 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                f"Previous findings and outstanding checks: {json.dumps(data)}. Leave files untouched.")
                 with tempfile.TemporaryDirectory(prefix="astral-") as temp:
                     output = Path(temp) / "result"
-                    guide = workspace / "AGENTS.md"
-                    if managed_world and guide.is_file() and spawn_layout.REFERENCE in guide.read_text(encoding="utf-8"):
+                    if managed_world and spawn_layout.requires_reference(workspace):
                         if reference is None:
                             try:
                                 reference = spawn_layout.fetch_reference()
                             except ValueError:
                                 outcome = "blocked"
                                 raise
-                        if active_provider is PROVIDERS["codex"]:
-                            ref_path = Path(temp) / "spawn-reference.txt"
-                            ref_path.write_text(reference, encoding="utf-8")
-                            prompt += f"\nRead the complete required Spawn reference from {ref_path}. It has already been retrieved by Astral."
-                        else:
-                            prompt += "\nRequired Spawn reference\n" + reference
+                        prompt += ("\nComplete required Spawn reference, retrieved by Astral from "
+                                   + spawn_layout.REFERENCE + ". Read the entire supplied text below. "
+                                   "This supplies the spawn ref prerequisite from AGENTS.md. "
+                                   "Do not retrieve it again or request network approval.\n"
+                                   "--- BEGIN SPAWN REFERENCE ---\n" + reference +
+                                   "\n--- END SPAWN REFERENCE ---")
+                        if number == first:
+                            checks.append("Spawn reference retrieved by the supervisor and supplied in full to the worker.")
                     attachments = {"images": images} if images and number == first else {}
                     result = stage_runner(workspace, prompt, output, timeout, model=model,
                                     sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments)
@@ -347,8 +370,7 @@ def can_resume_spawn(app, history):
 def finish_spacing(db, app, workspace, task_id, number, notify, deploy_base):
     diff = None
     try:
-        guide = workspace / "AGENTS.md"
-        if guide.is_file() and spawn_layout.REFERENCE in guide.read_text(encoding="utf-8"):
+        if spawn_layout.requires_reference(workspace):
             spawn_layout.fetch_reference()
         edits, margin = spawn_layout.vary_gaps(workspace)
         diff = spawn_layout.apply_layout(workspace, edits)

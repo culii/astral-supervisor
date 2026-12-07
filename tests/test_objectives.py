@@ -366,7 +366,9 @@ class ObjectiveTests(unittest.TestCase):
 
             def inspect(root, prompt, output, timeout, *, sandbox, model):
                 self.assertEqual(sandbox, "read-only")
-                self.assertEqual((output.parent / "spawn-reference.txt").read_text(), "Reference text")
+                self.assertIn("--- BEGIN SPAWN REFERENCE ---\nReference text\n--- END SPAWN REFERENCE ---", prompt)
+                self.assertIn("Do not retrieve it again", prompt)
+                self.assertNotIn("spawn-reference.txt", prompt)
                 output.write_text(json.dumps(dict(findings="One ordinary block can move.",
                     affected_files=["trail.yml"], remaining_work=[], proposed_checks=["Player Mode"],
                     layout_edits=[dict(block="hop2", field="at", before=[1, 2, 2, 0], after=[1, 2.25, 2, 0])])))

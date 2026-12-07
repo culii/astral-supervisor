@@ -39,6 +39,14 @@ def fetch_reference():
     return page
 
 
+def requires_reference(workspace):
+    guide = workspace / "AGENTS.md"
+    if not guide.is_file():
+        return False
+    text = guide.read_text(encoding="utf-8")
+    return REFERENCE in text or bool(re.search(r"\bspawn\s+ref\b", text))
+
+
 def is_spawn_workspace(app, workspace):
     return workspace.is_relative_to(Path(app).resolve() / ".astral" / "worlds")
 

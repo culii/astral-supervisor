@@ -40,6 +40,19 @@ world. Astral checks editor access and opens
 or creates the working copy under `.astral/worlds`. Astral automatically
 sends verified edits from linked Spawn working copies to Spawn dev for playtesting.
 Builders decide when to publish the tested build to live.
+Before an objective or manual re-attempt uses a linked Spawn checkout, the
+supervisor verifies editor access and fetches dev with that provider's saved
+credential. A clean checkout is advanced only by a fast-forward. Dirty trees,
+divergent local commits, and files that would be overwritten block the run and
+remain available for inspection. The checked dev revision is saved in the
+attempt diagnostic. Dev advancing again during execution still blocks a stale
+push through the existing deployment check.
+
+The supervisor also retrieves the complete required Spawn reference and includes
+it in the worker prompt, including when AGENTS.md names only `spawn ref`.
+Workers use the prepared local files. Authentication, remote checks, refresh,
+and deployment stay with the supervisor. Inspection remains read-only and an
+explicit approval or sandbox failure still stops the attempt.
 
 Command Centre prefers Savi for Spawn game work because Savi is included with
 Spawn. Use **Attach images** to add visual references. Astral drafts one or more
