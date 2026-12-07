@@ -604,7 +604,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             json.dumps(result.usage) if result and result.usage else None, task_id, number))
             if not next_stage:
                 notify(task_result({"outcome": outcome, "objective_stage": stage, "final_answer": final,
-                                    "diagnostic": diagnostic, "diff": diff, "savi_references": None}))
+                                    "diagnostic": diagnostic, "diff": diff, "verification": verified,
+                                    "request_text": request, "savi_references": None}))
                 if work_route.mode == "mixed" and outcome in ("success", "preparation_complete"):
                     preparation = (conversation + "\n\nAstral preparation for this mixed task:\n" +
                                    json.dumps({"scope": work_route.direct_scope, "findings": findings,
@@ -650,4 +651,5 @@ def finish_spacing(db, app, workspace, task_id, number, notify, deploy_base):
                    WHERE task_id=? AND number=?""",
                    (outcome, utc_now(), verification, message, diff, task_id, number))
     notify(task_result({"outcome": outcome, "objective_stage": "Trail spacing", "final_answer": None,
-                        "diagnostic": message, "diff": diff, "savi_references": None}))
+                        "diagnostic": message, "diff": diff, "verification": verification,
+                        "savi_references": None}))

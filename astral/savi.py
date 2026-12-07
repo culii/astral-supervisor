@@ -624,9 +624,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if outcome == "brief_failed":
         from .presentation import task_result
         notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,
-                            "diagnostic": diagnostic, "diff": None, "savi_references": json.dumps(images)}))
+                            "diagnostic": diagnostic, "diff": None, "request_text": request,
+                            "savi_references": json.dumps(images)}))
         return task_id
     from .presentation import task_result
     notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,
-                        "diagnostic": diagnostic, "diff": None, "savi_references": json.dumps(images)}))
+                        "diagnostic": diagnostic, "diff": None, "request_text": request,
+                        "savi_references": json.dumps(images)}))
     return task_id

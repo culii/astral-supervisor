@@ -90,9 +90,10 @@ inspected again. A coordinated edit to two to four existing tracked source
 files can then run in one writable stage; Astral checks the Git diff, syntax,
 and unexpected files before a Spawn dev push. Dirty workspaces are preserved
 for inspection.
-Overview and Task History show a short plain-language final result and the
-next action. Worker JSON and full diagnostics remain in **Worker output** and
-**Attempt details** for inspection; the saved SQLite result is unchanged.
+Overview and Task History summarize the saved finding, what Astral verified,
+and the next action in plain language. The main result stands on its own;
+worker JSON and full diagnostics remain available in **Worker output** and
+**Attempt details**. The saved SQLite result is unchanged.
 When an existing inspection reveals a mixed scope, it can refine the split in
 that same call. Explicit worker assignments remain authoritative. Pending checks
 that require Savi's finished build stay separate from completed preparation.

@@ -1,4 +1,4 @@
-"""Short, plain-language task results for the everyday interface."""
+"""Readable task results built from saved evidence, without another model call."""
 
 import json
 import re
@@ -9,7 +9,14 @@ PATH = re.compile(r"\b[A-Za-z]:\\[^\s,;]+")
 CODE = re.compile(r"`[^`]*`|\{[^{}]*\}|\[[^][]*\]")
 
 
-def plain_sentence(value, limit=175):
+def _field(attempt, name, default=None):
+    try:
+        return attempt[name]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def plain_excerpt(value, limit=240, sentences=2):
     if not isinstance(value, str):
         return ""
     text = CODE.sub("", value)
@@ -18,18 +25,22 @@ def plain_sentence(value, limit=175):
     text = re.sub(r"\bREADME\b", "project documentation", text, flags=re.I)
     text = re.sub(r"\b(?:Dockerfile|Makefile|LICENSE)\b", "relevant file", text, flags=re.I)
     text = re.sub(r"[{}\[\]`]+", "", text)
+    text = re.sub(r"\bthe the\b", "the", text, flags=re.I)
+    text = re.sub(r"\b(?:const|let|var|def|function)\s+[A-Za-z_$][\w$]*\s*(?:\([^)]*\))?", "the relevant logic", text)
     text = re.sub(r"\s+", " ", text).strip(" -:;,.\n")
     if text:
         text = text[0].upper() + text[1:]
-    # An explanation may contain many sentences; use only the first useful one.
-    match = re.search(r"(?<=[.!?])\s+(?=[A-Z])", text)
-    if match:
-        text = text[:match.start()].strip()
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z])", text)
+    text = " ".join(parts[:sentences])
     if len(text) > limit:
         text = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
     if text and text[-1] not in ".!?…":
         text += "."
     return text
+
+
+def plain_sentence(value, limit=175):
+    return plain_excerpt(value, limit, 1)
 
 
 def _worker_fields(attempt):
@@ -40,61 +51,110 @@ def _worker_fields(attempt):
     return value if isinstance(value, dict) else {}
 
 
+def _next_check(fields):
+    checks = fields.get("proposed_checks", [])
+    if not isinstance(checks, list):
+        return ""
+    for item in checks:
+        if isinstance(item, str) and re.search(r"\b(?:Player Mode|playtest|play through|visual|in.game)\b", item, re.I):
+            return plain_excerpt(item, 170, 1)
+    return ""
+
+
+def _remaining_work(fields):
+    items = fields.get("remaining_work", [])
+    if not isinstance(items, list):
+        return ""
+    return next((plain_excerpt(item, 175, 1) for item in items
+                 if isinstance(item, str) and item.strip()), "")
+
+
 def task_result(attempt):
-    """Report only observed work and the next action, without raw model output."""
+    """Give the actual finding, completion evidence and next action."""
     outcome = attempt["outcome"]
     fields = _worker_fields(attempt)
+    raw = _field(attempt, "final_answer") or ""
+    plain_raw = raw if not raw.lstrip().startswith(("{", "[")) else ""
+    # Findings usually contain the evidence that the one-line worker summary omits.
+    detail = plain_excerpt(fields.get("findings") or fields.get("user_summary") or plain_raw)
+    diagnostic = _field(attempt, "diagnostic") or ""
+    verification = (_field(attempt, "verification") or "").lower()
+    changed = bool(_field(attempt, "diff"))
+    in_dev = "Spawn dev updated to " in diagnostic
+    next_check = _next_check(fields)
     if outcome == "running":
         return "Astral is working on this task."
     if outcome == "handoff_recommended":
-        if attempt["savi_references"] and attempt["savi_references"] != "[]":
-            return "Your Savi brief is ready to copy. Attach its reference images when you send it. Savi has not built it yet."
-        return "Your Savi brief is ready to copy. Savi has not built it yet."
+        goal = plain_excerpt(_field(attempt, "request_text"), 145, 1)
+        first = "Prepared a Savi brief" + (" for: " + goal if goal else " for your requested change.")
+        attachments = _field(attempt, "savi_references")
+        action = "Copy the brief into Savi."
+        if attachments and attachments != "[]":
+            action += " Attach its reference images."
+        return f"{first}\nStatus: Savi brief is ready to copy. Savi has not built or verified it.\nNext: {action}"
     if outcome == "brief_failed":
-        return "Astral could not prepare the Savi brief. Open the task details to see why."
+        cause = plain_sentence(diagnostic, 170)
+        return "The Savi brief could not be prepared." + (f" {cause}" if cause else "") + "\nNext: Retry after resolving the reported problem."
     if outcome == "blocked":
-        detail = (attempt["diagnostic"] or "").lower()
-        if "allowance" in detail or "quota" in detail:
-            return "Astral paused because your model allowance is unavailable. Try again after it resets."
-        if "sandbox" in detail or "approval" in detail or "runtime provisioning" in detail:
-            return "Astral could not access the workspace. Open the task details for the blocker."
-        if "timeout" in detail:
-            return "Astral ran out of time. Your workspace was kept for inspection."
-        return "Astral could not finish this task. Open the task details to see why."
+        finding = f"Found: {detail}\n" if detail else ""
+        cause = diagnostic.lower()
+        if "allowance" in cause or "quota" in cause:
+            return finding + "Astral stopped because the signed-in model allowance is unavailable.\nNext: Retry after the allowance resets."
+        if "sandbox" in cause or "approval" in cause or "runtime provisioning" in cause:
+            return finding + "Astral could not use the workspace because execution or approval was blocked. No completed change was confirmed.\nNext: Resolve the execution blocker, then retry."
+        if "timeout" in cause:
+            return finding + "Astral ran out of time before confirming a result. The workspace was preserved.\nNext: Retry when the worker can finish."
+        if "working tree must be clean" in cause:
+            return finding + "Astral found existing workspace changes and left them untouched.\nNext: Inspect those changes before continuing."
+        return finding + "Astral stopped before confirming the requested change. The workspace was preserved.\nNext: Resolve the saved blocker, then retry."
     if outcome == "needs_clarification":
         question = plain_sentence(fields.get("clarification_question"), 180)
-        return question or "Astral needs one detail before it can continue. Open Your feedback to reply."
+        finding = f"Found: {detail}\n" if detail and detail != question else ""
+        return finding + (f"Question: {question}\n" if question else "Astral needs one detail to continue.\n") + "Next: Reply in Your feedback."
     if outcome == "dev_push_failed":
-        return "The local change was checked, but Astral could not confirm it in the dev world. Review the task before retrying."
+        finding = f"Changed: {detail}\n" if detail else ""
+        checked = "Local checks passed" if verification and "pass" in verification else "Local check results are saved"
+        return finding + checked + ", but the change could not be confirmed in the dev world.\nNext: Retry the dev deployment after checking the connection."
     if outcome == "preparation_complete":
-        return "Astral finished its preparation. Savi's build and final checks are still pending."
+        finding = f"Prepared: {detail}\n" if detail else ""
+        return finding + "Astral completed its preparation. Savi's build and final checks are still pending."
     if outcome == "stage_complete":
-        return "Astral finished this step and is continuing the task."
-
-    raw = attempt["final_answer"] or ""
-    plain_raw = raw if not raw.lstrip().startswith(("{", "[")) else ""
-    detail = plain_sentence(fields.get("user_summary") or fields.get("findings") or plain_raw, 175)
+        return (f"Found: {detail}\n" if detail else "") + "Astral finished this step and is continuing the task."
     if outcome == "answered":
-        return detail or "Astral answered the question."
+        return detail or "Astral answered the question, but no readable explanation was saved."
     if outcome == "success":
         if raw.strip() == "ASTRAL_OK":
             return "The Codex connection check passed."
-        if detail:
-            return detail
-        return "Astral made the change and completed its local checks."
+        result = f"Changed: {detail}\n" if detail else "The requested change was made.\n"
+        if verification and ("pass" in verification or "verified" in verification):
+            result += "Checked: Local verification passed."
+        elif changed:
+            result += "Checked: The saved change was verified by Astral."
+        if in_dev:
+            result += " The change reached the Spawn dev world."
+        return result.strip()
     if outcome == "needs_review":
-        if attempt["diff"]:
-            if "Spawn dev updated to " in (attempt["diagnostic"] or ""):
-                return "The change is in the dev world. Please playtest it before publishing."
-            return "Astral made the change, but it still needs your review."
-        return ((detail + " Review the task before continuing.") if detail else
-                "Astral has not confirmed the requested change. Open the task details to decide what to do next.")
+        if changed:
+            result = f"Changed: {detail}\n" if detail else "Astral made a local change.\n"
+            local = ("Local checks passed" if "pass" in verification else
+                     "Local verification was recorded" if verification and verification != "not run" else
+                     "Local verification has not been confirmed")
+            result += f"Checked: {local}. "
+            result += ("The change reached Spawn dev." if in_dev else "Final behavior remains unconfirmed.")
+            return result + "\nNext: " + (next_check or "Review the changed behavior before accepting it.")
+        result = f"Found: {detail}\n" if detail else "Astral did not confirm a change.\n"
+        action = _remaining_work(fields)
+        if action:
+            result += "Still needed: " + action + "\n"
+        return result + "Next: Continue this task when ready; no completed edit was recorded."
     if outcome == "incomplete":
-        return "The requested change was not found. You can retry this task."
+        finding = f"Found: {detail}\n" if detail else ""
+        return finding + "The worker finished, but Astral did not find the requested change.\nNext: Retry this task."
     if outcome == "timeout":
-        return "Astral ran out of time. You can inspect the saved attempt and retry."
+        finding = f"Found: {detail}\n" if detail else ""
+        return finding + "Astral ran out of time before confirming the change. The workspace was preserved.\nNext: Retry this task."
     if outcome == "launch_failure":
-        return "Astral could not start the worker. Open the task details to see why."
+        return "Astral could not start the worker, so no change was confirmed.\nNext: Check the worker installation and retry."
     if detail:
         return detail
-    return "Astral saved the result. Open the task details for more information."
+    return "Astral saved the result, but no readable summary was available."
