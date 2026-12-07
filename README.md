@@ -20,6 +20,9 @@ Markdown, TXT, JSON, YAML, CSV/TSV, HTML, XML, RST, TOML, logs and DOCX are supp
 Attach up to six documents with 24,000 characters in total. Their text is saved
 with the attempt and supplied as quoted context to the worker or Savi brief
 writer. **Clear** removes the attached files and images before submission.
+Savi briefs include the relevant requirements directly. Source-document names
+and Astral's stored context stay in task history, while image filenames identify
+the visual references to attach in Savi chat.
 
 Paste a fresh Spawn world join prompt into **What shall we build?** and select
 **Submit** to link an eligible local provider. Install Bun and the

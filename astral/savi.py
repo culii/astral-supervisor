@@ -1,7 +1,7 @@
 """Local routing and brief generation for a creator's Savi chat."""
 
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -17,6 +17,13 @@ from .references import reference_context
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
+SOURCE_FILE = re.compile(
+    r"(?<![\w])(?:[\w./\\:-]+\.(?:md|markdown|txt|docx?|pdf|json|ya?ml|csv|tsv|rst|toml))\b", re.I,
+)
+SOURCE_DEPENDENCY = re.compile(
+    r"\b(?:attached|uploaded|supplied)\s+(?:reference\s+)?(?:file|document)s?\b"
+    r"|\b(?:read|see|consult|refer to)\s+(?:the\s+)?(?:design|reference)\s+(?:file|document|notes)\b", re.I,
+)
 IMAGE_REQUEST = re.compile(
     r"\b(?:and\s+)?(?:generate|create|make|provide|include|add|draw)\s+(?:\w+\s+){0,4}"
     r"(?:refer[ea]nce image|concept image|visual refer[ea]nce)\b", re.I,
@@ -80,6 +87,15 @@ def reference_prompt(draft, objective, viewpoint="", orientation=""):
 def voxel_flower(request):
     return (re.search(r"\b(?:make|build|add|create|place|design)\b[^.!?]{0,90}\b(?:flower|blossom)\b", request, re.I)
             and re.search(r"\bvoxel\b", request, re.I))
+
+
+def design_notes(documents):
+    try:
+        items = json.loads(documents.rpartition("\n")[2])
+        return "\n\n".join(SOURCE_FILE.sub("the design requirements", item["content"])
+                           for item in items if isinstance(item, dict) and isinstance(item.get("content"), str))
+    except (ValueError, TypeError):
+        return ""
 
 
 @dataclass(frozen=True)
@@ -232,6 +248,12 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
         "constraints, and Player Mode acceptance checks. Preserve explicit details. Label assumptions and "
+        "Make every prompt self-contained for Savi. Reference documents, filenames, local paths and previous "
+        "Astral task records are internal source material for you. Extract their relevant requirements into "
+        "the brief itself. Never ask Savi to read, follow, look up or update those documents, and omit their "
+        "filenames, including design.md. State relevant gameplay numbers directly when they are known. "
+        "If a value is unknown, mark it provisional or ask Savi to check the dev build. "
+        "Image filenames may identify images the creator will attach. "
         "avoid claiming to have inspected or changed the world. Work in dev and leave publishing to the creator. "
         "Use one prompt for focused work and up to three sequential prompts for distinct passes. "
         "Use plain language. Assess whether a 20-minute Savi Lock In is worthwhile for this request, including "
@@ -266,22 +288,36 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         + conversation
     )
     result = None
+    usage = {}
     try:
         with tempfile.TemporaryDirectory(prefix="astral-savi-") as directory:
             answer = Path(directory) / "brief.json"
-            result = writer(app, prompt, answer, 300, sandbox="read-only", model=model,
-                            images=tuple(Path(path) for path in images if Path(path).is_file()))
-            if result.exit_code or result.timed_out or result.tool_failure:
-                return None, result
-            data = json.loads(answer.read_text(encoding="utf-8-sig"))
-        prompts = data["prompts"]
-        if not isinstance(prompts, list) or not 1 <= len(prompts) <= 3 or any(
-            not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
-            or item.lstrip().lower().startswith("/lock-in") for item in prompts
-        ):
-            return None, result
-        return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
-                data.get("image_prompts"), data.get("references"), data.get("lock_in")), result
+            original_prompt = prompt
+            for revision in range(2):
+                answer.unlink(missing_ok=True)
+                result = writer(app, prompt, answer, 300, sandbox="read-only", model=model,
+                                images=tuple(Path(path) for path in images if Path(path).is_file()))
+                for name, count in (result.usage or {}).items():
+                    usage[name] = usage.get(name, 0) + count
+                result = replace(result, usage=usage or None)
+                if result.exit_code or result.timed_out or result.tool_failure:
+                    return None, result
+                data = json.loads(answer.read_text(encoding="utf-8-sig"))
+                prompts = data["prompts"]
+                if not isinstance(prompts, list) or not 1 <= len(prompts) <= 3 or any(
+                    not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
+                    or item.lstrip().lower().startswith("/lock-in") for item in prompts
+                ):
+                    return None, result
+                if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
+                    if revision == 0:
+                        prompt = (original_prompt + "\n\nYour draft still relies on source documents. Rewrite it "
+                                  "with their actual relevant requirements inline. Return the complete JSON again.\n"
+                                  + json.dumps(prompts))
+                        continue
+                    return None, result
+                return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
+                        data.get("image_prompts"), data.get("references"), data.get("lock_in")), result
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         return None, result
 
@@ -423,13 +459,15 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             prompts[0] += "\n\nAttach in Savi chat: " + ", ".join(Path(path).name for path in images)
         advice = "Review the prepared prompts before pasting them into Savi."
     else:
-        prompts, advice = make_prompts(request.replace(PROMPT_SEPARATOR, "\n\n"), target, images, balance)
+        local_request = SOURCE_DEPENDENCY.sub("the design requirements below", SOURCE_FILE.sub(
+            "the design requirements", request.replace(PROMPT_SEPARATOR, "\n\n")))
+        prompts, advice = make_prompts(local_request, target, images, balance)
         if writer:
             advice = "Model drafting was unavailable or returned an invalid brief. Saved a basic local draft. " + advice
-        if documents:
-            prompts = (prompts[0] + documents, *prompts[1:])
-        if conversation:
-            prompts = (prompts[0] + "\n\nSaved task context\n" + conversation, *prompts[1:])
+        notes = design_notes(documents)
+        if notes:
+            prompts = (prompts[0] + "\n\nDesign requirements\n" +
+                       SOURCE_DEPENDENCY.sub("the design requirements", notes), *prompts[1:])
     use_lock_in, lock_reason = lock_in_choice(
         request, documents + (conversation if existing_id else ""), balance, drafted[3] if drafted else None,
     )
