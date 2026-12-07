@@ -20,6 +20,7 @@ from .usage import UsageTab
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
 from .replay import replay_block_reason, replay_task
+from .savi_assets import image_assignment
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
@@ -965,9 +966,9 @@ class AstralWindow:
         set_text(self.answer, answer if answer is not None else "Final answer unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")
-        self.show_image_links(attempt["savi_references"])
+        self.show_image_links(attempt["savi_references"], attempt["savi_attachments"])
 
-    def show_image_links(self, raw):
+    def show_image_links(self, raw, attachments=None):
         widget = self.history_images
         for tag in widget.tag_names():
             if tag.startswith("reference_"):
@@ -986,7 +987,7 @@ class AstralWindow:
         for index, path in enumerate(paths):
             tag = f"reference_{index}"
             missing = " · Missing" if not path.is_file() else ""
-            widget.insert("end", f"{path.name}{missing}\n{path}\n\n", tag)
+            widget.insert("end", f"{path.name}{missing}\n{image_assignment(attachments, path)}\n{path}\n\n", tag)
             widget.tag_configure(tag, foreground=ACCENT, underline=True)
             widget.tag_bind(tag, "<Button-1>", lambda _, selected=path: self.open_history_image(selected))
             widget.tag_bind(tag, "<Enter>", lambda _: widget.configure(cursor="hand2"))

@@ -111,12 +111,23 @@ class DesktopTests(unittest.TestCase):
                     VALUES ('art',?,'2026-01-01','handoff_recommended','Savi handoff',
                             'Target world: @example/art\nBuild it','@example/art',?)
                 """, (number, json.dumps(references)))
+            db.execute("UPDATE attempts SET savi_attachments=?, final_answer=? WHERE task_id='art' AND number=2", (
+                json.dumps([{"path": str(paths[1]), "prompt_numbers": [2], "purpose": "Use the blue palette."}]),
+                "Target world: @example/art\nBuild it.\n\n--- Next Savi prompt ---\n\nUse the blue palette.",
+            ))
         page = self.window.spawn_page
         self.window.show_page(page)
         self.assertEqual(page.preview_photo.get(20, 20), (238, 34, 34))
         page.references.selection_set("1")
         page.show_preview()
         self.assertEqual(page.preview_photo.get(20, 20), (34, 68, 238))
+        self.assertEqual(page.references.set("1", "prompts"), "Prompt 2")
+        page.references.selection_set("0")
+        page.show_preview()
+        page.prompt_picker.current(1)
+        page.prompt_picker.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.assertEqual(page.references.selection(), ("1",))
         page.refresh()
         self.assertEqual(page.references.selection(), ("1",))
         self.assertEqual(page.preview_photo.get(20, 20), (34, 68, 238))
@@ -137,6 +148,7 @@ class DesktopTests(unittest.TestCase):
         enlarged.destroy()
         self.window.open_saved_attempt("art", 2)
         self.assertIn(str(paths[1]), self.window.history_images.get("1.0", "end"))
+        self.assertIn("Prompt 2", self.window.history_images.get("1.0", "end"))
         self.destroy()
         paths[1].unlink()
         self.open_window(self.fail)

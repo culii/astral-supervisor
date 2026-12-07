@@ -57,6 +57,13 @@ world. Select a prompt to copy it again. Select a reference to preview it,
 double-click it to enlarge it, or use **Copy image** to paste it into Savi chat.
 Task History's **Images** tab links to the reference images saved for each
 attempt. Revised handoffs retain earlier attempts' generated files separately.
+New handoffs assign each generated image to the prompts that need it and include
+its filename and purpose in those prompts. The image list's **Attach to** column
+shows the prompt numbers. Supplied images used only as background are marked
+**Context only**. Older images without saved assignments show **Unreported**.
+Distinct build stages can use up to eight ordered prompts. An invalid drafting
+response gets one correction attempt, then a specific saved failure if it still
+cannot be used.
 The Lock-in card uses the creator report for the selected world's owner.
 The desktop app uses a read-only Codex call to draft a task-specific brief and
 describe up to three visual references when useful. Reference images use the

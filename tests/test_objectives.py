@@ -196,9 +196,11 @@ class ObjectiveTests(unittest.TestCase):
                 "prompts": ["Build a narrow stone bridge with a passing bay at the midpoint.",
                             "In Player Mode, verify that two players can pass without falling."],
                 "references": [
-                    {"blocks": [[0, 0, 0, "88aa99"], [1, 0, 0, "88aa99"], [0, 0, 1, "99ccee"]]},
-                    {"blocks": [[0, 0, 0, "aa6666"], [0, 0, 1, "55ccee"]]},
-                    {"blocks": [[99, 0, 0, "000000"]]},
+                    {"blocks": [[0, 0, 0, "88aa99"], [1, 0, 0, "88aa99"], [0, 0, 1, "99ccee"]],
+                     "prompt_numbers": [1], "purpose": "shape the stone bridge."},
+                    {"blocks": [[0, 0, 0, "aa6666"], [0, 0, 1, "55ccee"]],
+                     "prompt_numbers": [2], "purpose": "check player clearance."},
+                    {"blocks": [[99, 0, 0, "000000"]], "prompt_numbers": [1], "purpose": "compare bridge details."},
                 ],
             }), encoding="utf-8")
             return ProcessResult(0, actual_model="gpt-test", usage={"output_tokens": 212})
@@ -225,7 +227,8 @@ class ObjectiveTests(unittest.TestCase):
                 "prompts": ["Build a quiet Zen garden with raked gravel and an accessible viewing path."],
                 "image_prompts": [{"prompt": "Ink wash landscape with moss, gravel and a viewing path.",
                                    "viewpoint": "Elevated wide view that shows the full path",
-                                   "orientation": "The path leads from the lower foreground into the garden"}],
+                                   "orientation": "The path leads from the lower foreground into the garden",
+                                   "prompt_numbers": [1], "purpose": "lay out the gravel and viewing path."}],
                 "references": [],
             }), encoding="utf-8")
             return ProcessResult(0)
@@ -286,7 +289,8 @@ class ObjectiveTests(unittest.TestCase):
             output.write_text(json.dumps({
                 "prompts": ["Build the decorative dog."],
                 "image_prompts": [{"prompt": "A friendly dog facing right in soft afternoon light.",
-                                   "viewpoint": "Side profile", "orientation": "Dog facing right"}],
+                                   "viewpoint": "Side profile", "orientation": "Dog facing right",
+                                   "prompt_numbers": [1], "purpose": "shape the dog silhouette."}],
                 "references": [],
             }), encoding="utf-8")
             return ProcessResult(0)
@@ -310,6 +314,7 @@ class ObjectiveTests(unittest.TestCase):
                     "prompt": "A dog sculpture on a neutral background, facing left.",
                     "viewpoint": "Eye-level three-quarter view with the whole animal visible",
                     "orientation": "Dog facing right with its nose toward the right edge",
+                    "prompt_numbers": [1], "purpose": "shape the full-body dog sculpture.",
                 }],
             }), encoding="utf-8")
             return ProcessResult(0)

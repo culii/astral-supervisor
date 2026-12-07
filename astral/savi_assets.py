@@ -1,0 +1,71 @@
+"""Validate and display reference-image assignments for Savi prompts."""
+
+import json
+from pathlib import Path
+
+from .spawn import CREDENTIAL
+
+
+def validate_assignments(data, prompt_count, input_count):
+    for field in ("image_prompts", "references", "input_images"):
+        plans = data.get(field) or []
+        if not isinstance(plans, list) or len(plans) > (input_count if field == "input_images" else 3):
+            raise ValueError(f"{field} must be a bounded list of image assignments.")
+        for plan in plans:
+            if not isinstance(plan, dict):
+                raise ValueError(f"Each {field} entry must include prompt_numbers and purpose.")
+            numbers = plan.get("prompt_numbers")
+            if (not isinstance(numbers, list) or not numbers or
+                    any(type(number) is not int or not 1 <= number <= prompt_count for number in numbers)):
+                raise ValueError("Every image needs valid 1-based prompt_numbers for the prompts that use it.")
+            purpose = plan.get("purpose")
+            if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > 600:
+                raise ValueError("Every image needs a short purpose explaining its use in the assigned prompt.")
+            if field == "image_prompts":
+                prompt = plan.get("prompt")
+                if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+                    raise ValueError("Every generated image needs a visual prompt.")
+            if field == "input_images":
+                index = plan.get("image_index")
+                if type(index) is not int or not 1 <= index <= input_count:
+                    raise ValueError("input_images must identify an available input by its 1-based image_index.")
+
+
+def assignment(path, plan):
+    return {"path": str(path), "prompt_numbers": sorted(set(plan["prompt_numbers"])),
+            "purpose": CREDENTIAL.sub("[redacted]", plan["purpose"].strip())}
+
+
+def annotate_prompts(prompts, bindings):
+    prompts = list(prompts)
+    for binding in bindings:
+        filename = Path(binding["path"]).name
+        for number in binding["prompt_numbers"]:
+            prompts[number - 1] += (
+                f"\n\nAttach {filename} with prompt {number}. "
+                f"{binding['purpose']}"
+            )
+    return prompts
+
+
+def image_prompt_numbers(raw, path):
+    if raw is None:
+        return None
+    try:
+        bindings = json.loads(raw)
+        if not isinstance(bindings, list):
+            return None
+        matches = [binding for binding in bindings if isinstance(binding, dict)
+                   and isinstance(binding.get("path"), str) and Path(binding["path"]) == Path(path)]
+        numbers = sorted({number for binding in matches for number in binding.get("prompt_numbers", [])
+                          if type(number) is int and number > 0})
+        return numbers
+    except (ValueError, TypeError):
+        return None
+
+
+def image_assignment(raw, path):
+    numbers = image_prompt_numbers(raw, path)
+    if numbers is None:
+        return "Assignment unreported"
+    return "Prompt " + ", ".join(map(str, numbers)) if numbers else "Context only"

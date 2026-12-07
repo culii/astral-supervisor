@@ -104,7 +104,8 @@ class ConversationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)
             def writer(root, prompt, output, timeout, **kwargs):
-                output.write_text(json.dumps({"prompts": ["Build the scene"], "image_prompts": ["A garden scene"]}))
+                output.write_text(json.dumps({"prompts": ["Build the scene"], "image_prompts": [
+                    {"prompt": "A garden scene", "prompt_numbers": [1], "purpose": "place the garden path."}]}))
                 return ProcessResult(0)
             def generate(path, prompt):
                 write_flower_reference(path)

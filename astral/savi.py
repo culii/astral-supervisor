@@ -14,6 +14,7 @@ from .spawn import CREDENTIAL, WORLD, saved_worlds
 from .storage import connect
 from .tasks import start_attempt, utc_now
 from .references import reference_context
+from .savi_assets import annotate_prompts, assignment, validate_assignments
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
@@ -261,7 +262,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "If a value is unknown, mark it provisional or ask Savi to check the dev build. "
         "Image filenames may identify images the creator will attach. "
         "avoid claiming to have inspected or changed the world. Work in dev and leave publishing to the creator. "
-        "Use one prompt for focused work and up to three sequential prompts for distinct passes. "
+        "Use one prompt for focused work and up to eight short sequential prompts for distinct passes. "
+        "Preserve the creator's requested ordering and split independently testable stages into their own prompts. "
         "Use plain language. Assess whether a 20-minute Savi Lock In is worthwhile for this request, including "
         "the supplied game design and previous context. Initial game foundations, important first builds, "
         "or substantial connected systems are candidates. Small polish usually uses a regular prompt. "
@@ -270,11 +272,16 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "checks per prompt. Aim for at most 1600 characters per ordinary prompt. Treat mentions of past "
         "Lock-ins and complaints about previous prompts as history, not instructions to start one. "
         "Astral adds the /lock-in prefix when appropriate. Do not add it yourself. "
-        "Return valid JSON only with keys prompts (array of 1-3 nonempty strings directed to Savi), "
-        "image_prompts, references, and lock_in. "
+        "Return strictly valid JSON with no trailing commas and keys prompts (array of 1-8 nonempty strings "
+        "directed to Savi), image_prompts, references, input_images, and lock_in. "
         "For requested images, or visual assets where a concept would materially help, describe up to 3 "
         "distinct compositions in image_prompts, an array of objects with string keys prompt, viewpoint "
-        "and orientation. The prompt describes the art and subject. Choose a concrete camera angle and "
+        "and orientation. Every image also needs prompt_numbers (a nonempty array of 1-based prompt numbers) "
+        "and purpose (how Savi should use that image in those prompts). Generate an image only when it directly "
+        "helps the assigned build step. For example a Stage 2 body reference belongs to the body-design prompt. "
+        "Astral inserts the actual filenames and attachment instructions into the assigned prompts. "
+        "Do not invent filenames or tell the creator to attach every image to the first prompt. "
+        "The prompt describes the art and subject. Choose a concrete camera angle and "
         "framing in viewpoint even when the creator gives no visual direction. Choose how the subject faces "
         "or sits relative to the frame in orientation whenever that affects the reference, else use an empty string. "
         "Choose views for how Savi will use the image: show silhouette and proportions for an asset, layout and "
@@ -289,10 +296,16 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "label and blocks. blocks is an array of 1-220 entries [x,y,z,\"RRGGBB\"] with integer x and y from "
         "-4 to 4 and z from 0 to 10. Use [] when images are unnecessary. Choose a recognizable silhouette "
         "and style suited to the objective. Attached images, if any, are visual context. "
+        "input_images maps existing images to prompts using image_index, prompt_numbers and purpose. "
+        "Use the input-image manifest to choose image_index. Leave an input image unassigned if it is only "
+        "background context for Astral. Offline references also need prompt_numbers and purpose. "
         "For follow-ups that only change execution intensity or wording, keep prior assets and set "
         "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
-        + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None})
+        + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None,
+                      "input_image_manifest": [{"image_index": index, "filename": Path(path).name}
+                                               for index, path in enumerate(
+                                                   (path for path in images if Path(path).is_file()), start=1)]})
         + documents
         + conversation
     )
@@ -311,22 +324,39 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                 result = replace(result, usage=usage or None)
                 if result.exit_code or result.timed_out or result.tool_failure:
                     return None, result
-                data = json.loads(answer.read_text(encoding="utf-8-sig"))
-                prompts = data["prompts"]
-                if not isinstance(prompts, list) or not 1 <= len(prompts) <= 3 or any(
-                    not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
-                    or item.lstrip().lower().startswith("/lock-in") for item in prompts
-                ):
-                    return None, result
-                if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
+                validation_error = None
+                response_text = answer.read_text(encoding="utf-8-sig")
+                try:
+                    data = json.loads(response_text)
+                    if not isinstance(data, dict):
+                        raise ValueError("The brief must be a JSON object.")
+                    prompts = data.get("prompts")
+                    if not isinstance(prompts, list) or not 1 <= len(prompts) <= 8 or any(
+                        not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
+                        or item.lstrip().lower().startswith("/lock-in") for item in prompts
+                    ):
+                        raise ValueError("prompts must contain 1-8 nonempty strings of at most 6000 characters.")
+                    if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
+                        raise ValueError("The brief still relies on source documents. Include their requirements inline.")
+                    validate_assignments(data, len(prompts), sum(Path(path).is_file() for path in images))
+                    for field in ("image_prompts", "references", "input_images"):
+                        if any(SOURCE_FILE.search(plan["purpose"]) or SOURCE_DEPENDENCY.search(plan["purpose"])
+                               for plan in data.get(field) or []):
+                            raise ValueError("Image purposes must describe their use directly without source-document references.")
+                except json.JSONDecodeError as error:
+                    validation_error = f"Invalid JSON at line {error.lineno}, column {error.colno}. {error.msg}"
+                except ValueError as error:
+                    validation_error = str(error)
+                if validation_error:
                     if revision == 0:
-                        prompt = (original_prompt + "\n\nYour draft still relies on source documents. Rewrite it "
-                                  "with their actual relevant requirements inline. Return the complete JSON again.\n"
-                                  + json.dumps(prompts))
+                        prompt = (original_prompt + "\n\nCorrect this validation problem: " + validation_error
+                                  + "\nReturn the complete valid JSON response again, preserving the requested work. "
+                                  "The previous response was:\n" + response_text[:60000])
                         continue
-                    return None, result
+                    return None, replace(result, tool_failure="Savi response validation failed. " + validation_error)
                 return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
-                        data.get("image_prompts"), data.get("references"), data.get("lock_in")), result
+                        data.get("image_prompts"), data.get("references"), data.get("lock_in"),
+                        data.get("input_images")), result
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         return None, result
 
@@ -449,6 +479,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     reference_note = ""
     concepts = []
     image_details = []
+    bindings = []
+    if drafted:
+        available_images = [path for path in images if Path(path).is_file()]
+        for plan in drafted[4] or []:
+            bindings.append(assignment(available_images[plan["image_index"] - 1], plan))
     image_prompts = drafted[1] if drafted else None
     if isinstance(image_prompts, list):
         for index, plan in enumerate(image_prompts[:3], start=1):
@@ -463,16 +498,22 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             notify(f"Generating Savi reference {index} through signed-in Codex…")
             generated = generate_reference(path, prompt)
             if isinstance(generated, ImageResult):
-                image_details.append({"file": path.name, **asdict(generated)})
+                image_details.append({"file": path.name, "prompt_numbers": fields["prompt_numbers"],
+                                      "purpose": fields["purpose"], **asdict(generated)})
             if generated:
                 concepts.append(str(path))
+                bindings.append(assignment(path, fields))
     if concepts:
         images += tuple(concepts)
         reference_note = f"Saved {len(concepts)} generated reference image(s)."
     elif drafted and re.search(r"\bvoxel\b", scope, re.I) and (voxels := render_references(app, artifact_id, drafted[2])):
         images += tuple(voxels)
+        for index, plan in enumerate(drafted[2], start=1):
+            path = Path(app).resolve() / ".astral" / "references" / artifact_id / f"savi-concept-{index}.png"
+            if str(path) in voxels:
+                bindings.append(assignment(path, plan))
         reference_note = f"Saved {len(voxels)} local voxel concept image(s)."
-    elif image_requested and voxel_flower(scope) and (drafted or writer is None):
+    elif image_requested and voxel_flower(scope) and writer is None:
         path = Path(app).resolve() / ".astral" / "references" / artifact_id / "voxel-flower.png"
         try:
             write_flower_reference(path)
@@ -480,6 +521,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             reference_note = "Could not save the generated voxel reference image."
         else:
             images += (str(path),)
+            bindings.append(assignment(path, {"prompt_numbers": [1], "purpose": "guide the voxel flower's silhouette and palette."}))
             reference_note = "Generated voxel-flower.png as a concept reference."
     elif image_requested or image_prompts:
         reference_note = "No reference image was returned by signed-in Codex."
@@ -488,8 +530,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         reference_note += " " + " ".join(dict.fromkeys(failures))
     if drafted:
         prompts = [f"Target world: {target}\n\n{item}" for item in drafted[0]]
-        if images:
-            prompts[0] += "\n\nAttach in Savi chat: " + ", ".join(Path(path).name for path in images)
+        prompts = annotate_prompts(prompts, bindings)
         advice = "Review the prepared prompts before pasting them into Savi."
     else:
         local_request = SOURCE_DEPENDENCY.sub("the design requirements below", SOURCE_FILE.sub(
@@ -501,6 +542,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         if notes:
             prompts = (prompts[0] + "\n\nDesign requirements\n" +
                        SOURCE_DEPENDENCY.sub("the design requirements", notes), *prompts[1:])
+        if writer is None:
+            for path in images:
+                if not any(binding["path"] == str(path) for binding in bindings):
+                    bindings.append(assignment(path, {"prompt_numbers": [1],
+                                                      "purpose": "Guide the requested visual changes."}))
     use_lock_in, lock_reason = lock_in_choice(
         request, documents + (conversation if existing_id else ""), balance, drafted[3] if drafted else None,
     )
@@ -528,13 +574,14 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     with closing(connect(app, create=True)) as db, db:
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', finished_at=?,
                    outcome=?, final_answer=?, diagnostic=?, verification='not run',
-                   savi_world=?, savi_references=?, actual_model=?, token_usage=?, exit_code=?, image_details=?
+                   savi_world=?, savi_references=?, actual_model=?, token_usage=?, exit_code=?, image_details=?,
+                   savi_attachments=?
                    WHERE task_id=? AND number=?""",
                    (utc_now(), outcome, brief, diagnostic, target if WORLD.fullmatch(target) else None,
                     json.dumps(images), result.actual_model if result else None,
                     json.dumps(result.usage) if result and result.usage else None,
                     result.exit_code if result else None, json.dumps(image_details) if image_details else None,
-                    task_id, number))
+                    json.dumps(bindings), task_id, number))
     if outcome == "brief_failed":
         notify(diagnostic)
         return task_id

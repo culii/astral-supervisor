@@ -10,6 +10,7 @@ from tkinter import ttk
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, saved_handoffs
 from .image_clipboard import copy_image, open_image_preview, preview_image
 from .spawn import CREDENTIAL, saved_links
+from .savi_assets import image_assignment, image_prompt_numbers
 
 
 UNASSIGNED = "World not recorded"
@@ -91,12 +92,14 @@ class SpawnPanel(ttk.Frame):
         self.preview_path = None
         files = ttk.Frame(file_list)
         files.pack(side="left", fill="x", expand=True)
-        self.references = ttk.Treeview(files, columns=("file", "status"), show="headings",
+        self.references = ttk.Treeview(files, columns=("file", "status", "prompts"), show="headings",
                                        selectmode="browse", height=2)
         self.references.heading("file", text="File")
         self.references.heading("status", text="Availability")
-        self.references.column("file", width=105)
+        self.references.column("file", width=90, minwidth=60)
         self.references.column("status", width=74, stretch=False)
+        self.references.heading("prompts", text="Attach to")
+        self.references.column("prompts", width=80, minwidth=60, stretch=False)
         scroll = ttk.Scrollbar(files, orient="vertical", command=self.references.yview)
         scroll.pack(side="right", fill="y")
         self.references.configure(yscrollcommand=scroll.set)
@@ -145,6 +148,7 @@ class SpawnPanel(ttk.Frame):
                          f"Source: Creator report\nUpdated: {balance.checked_at[:19].replace('T', ' ')} UTC"
                          if balance else "Remaining: Unknown\nSource: No creator report\nUpdated: Unknown")
         handoff = self.handoff = self.handoffs.get(None if world == UNASSIGNED else world)
+        self.attachments = handoff["savi_attachments"] if handoff else None
         ready = handoff is not None and handoff["outcome"] == "handoff_recommended"
         self.brief_status.set("Ready to copy" if ready else
                              "Brief generation failed · Open originating attempt" if handoff else
@@ -171,6 +175,12 @@ class SpawnPanel(ttk.Frame):
         index = self.prompt_picker.current()
         self.set_text(self.prompt, available_prompt(self.app, self.prompts[index]) if index >= 0 else "")
         self.copy_prompt.configure(state="normal" if index >= 0 else "disabled")
+        if _event is not None:
+            for image_index, path in enumerate(self.paths):
+                if index + 1 in (image_prompt_numbers(self.attachments, path) or []):
+                    self.references.selection_set(str(image_index))
+                    self.references.see(str(image_index))
+                    break
 
     def copy_selected_prompt(self):
         index = self.prompt_picker.current()
@@ -182,7 +192,8 @@ class SpawnPanel(ttk.Frame):
         self.references.delete(*self.references.get_children())
         for index, path in enumerate(self.paths):
             self.references.insert("", "end", iid=str(index),
-                                   values=(path.name, "Available" if path.is_file() else "Missing"))
+                                   values=(path.name, "Available" if path.is_file() else "Missing",
+                                           image_assignment(self.attachments, path).replace("Assignment unreported", "Unreported")))
         if not self.paths:
             self.references.insert("", "end", iid="empty", values=("No saved paths", ""))
         first = next((str(index) for index, path in enumerate(self.paths)
@@ -232,7 +243,7 @@ class SpawnPanel(ttk.Frame):
     def copy_selected_image(self):
         path = self.selected_path()
         if path and path.is_file() and copy_image(path):
-            self.copy(None, f"Copied {path.name} as an image.")
+            self.copy(None, f"Copied {path.name}. {image_assignment(self.attachments, path)}.")
         else:
             self.copy(None, "Could not copy the selected image.")
             self.show_preview()
