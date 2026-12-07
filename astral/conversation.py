@@ -81,7 +81,8 @@ def prior_context(app, project, request, world):
 def converse(app, project, request, runner, notify, *, connection_context=None, references=(),
              images=(), savi_writer=None, task_id=None, on_started=None):
     from .objectives import objective
-    from .savi import record_handoff, savi_route
+    from .savi import record_handoff
+    from .routing import WorkRoute, project_work_route
 
     explicit = WORLD.search(request.lower())
     selected = WORLD.search(connection_context or "")
@@ -100,17 +101,28 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     if background:
         notify(f"Using saved context for {world or 'this project'}.")
     previous = histories[0] if histories else None
+    route = project_work_route(app, project, request, world)
+    inherit_handoff = route.reason.startswith("No scoped")
     if (follow_up and not task_id and previous.attempts[-1]["objective_stage"] == "Savi handoff"
-            and savi_route(request, world, use_saved_world=not project)):
+            and (route.mode == "savi" or inherit_handoff)):
         prior_images = previous.attempts[-1]["savi_references"]
         try:
             images = tuple(images) or tuple(json.loads(prior_images or "[]"))
         except (TypeError, ValueError):
             pass
+        handoff_route = WorkRoute("savi", "Revising the selected Savi handoff using saved context.", savi_scope=request)
+        try:
+            saved = json.loads(previous.attempts[-1]["work_route"] or "null")
+            if isinstance(saved, dict) and saved.get("mode") == "mixed":
+                handoff_route = WorkRoute("mixed", saved["reason"], saved["direct_scope"],
+                                          saved["savi_scope"] + "\nCreator feedback: " + request)
+        except (ValueError, KeyError, TypeError):
+            pass
         return record_handoff(
-            app, project, request, "Revising the previous Savi handoff using its saved context.", world, notify,
+            app, project, handoff_route.savi_scope, "Revising the previous Savi handoff using its saved context.", world, notify,
             images=images, writer=savi_writer, task_id=previous.task["task_id"],
             documents=documents, conversation=background, on_started=on_started,
+            work_route=handoff_route,
         )
     return objective(app, project, request, runner, notify, task_id,
                      connection_context=connection_context, references=references, images=images,

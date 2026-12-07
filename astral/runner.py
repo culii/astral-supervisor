@@ -66,6 +66,10 @@ MODEL_REJECTION = re.compile(
 
 TOOL_FAILURES = (
     (
+        re.compile(r"\bapp runtime provisioning service is unavailable\b", re.IGNORECASE),
+        "Codex reported that its Windows execution runtime provisioning service is unavailable.",
+    ),
+    (
         re.compile(
             r"\b(?:sandbox_startup_failed|sandbox_setup_failed|sandbox_unavailable)\b"
             r"|\b(?:could not|failed to) (?:start|initialize|launch|provision|set up) "

@@ -10,7 +10,7 @@ from .models import ModelSettingsError, load_models
 from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor, provider_availability
 from .codex_catalog import cached_models
 from .storage import list_attempts
-from .routing import route_report
+from .routing import route_report, work_route_label
 
 
 UNKNOWN = "Unknown"
@@ -399,6 +399,7 @@ class UsageTab(ttk.Frame):
             f"Provider: {attempt_provider(attempt)[0]} · {attempt_provider(attempt)[1]}\n"
             f"Requested: {self.table.set(selected[0], 'requested')} · Reported: {attempt['actual_model'] or UNKNOWN}\n"
             f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
+            f"Work route: {work_route_label(attempt['work_route'])}\n"
             f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
             f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"
             + ("\nIncludes reported image-generation usage; see attempt details for each call."

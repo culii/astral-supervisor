@@ -168,6 +168,16 @@ class UsageTests(unittest.TestCase):
         )
         self.assertEqual(read_events(data)[3], "Codex reported that the approval request failed or was denied.")
 
+    def test_runtime_startup_failure_is_preserved_before_later_approval_failure(self):
+        events = io.BytesIO(
+            b'{"type":"item.completed","item":{"type":"command_execution","exit_code":-1,'
+            b'"status":"failed","aggregated_output":"Failed to create unified exec process: '
+            b'app runtime provisioning service is unavailable; refusing helper fallback"}}\n'
+            b'{"type":"error","message":"approval request failed"}\n'
+            b'{"type":"turn.completed","usage":{"output_tokens":0}}\n')
+        self.assertEqual(read_events(events)[3],
+                         "Codex reported that its Windows execution runtime provisioning service is unavailable.")
+
     def test_runner_passes_model_as_separate_argument_and_detects_stderr_rejection(self):
         workspace = Path.cwd()
         last_message = workspace / "last message.txt"

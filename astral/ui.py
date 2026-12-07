@@ -27,6 +27,7 @@ from .spawn_panel import SpawnPanel
 from .image_clipboard import copy_image, open_image_preview
 from .settings_panel import SettingsPanel
 from .conversation import converse
+from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
 
 
@@ -475,9 +476,13 @@ class AstralWindow:
         def started(saved_id):
             self.events.put(("feedback_saved", saved_id))
             self.started(saved_id)
-        return continue_task(self.app_root, task_id, feedback, expected_attempt=number,
-                             runner=self.objective_runner, on_started=started,
-                             notify=lambda message: self.events.put(("stage", message)))
+        result = continue_task(self.app_root, task_id, feedback, expected_attempt=number,
+                               runner=self.objective_runner, on_started=started, savi_writer=self.savi_writer,
+                               notify=lambda message: self.events.put(("stage", message)))
+        latest = get_task(self.app_root, task_id).attempts[-1]
+        if latest["outcome"] == "handoff_recommended":
+            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"])))
+        return result
 
     def browse(self):
         folder = filedialog.askdirectory(parent=self.root, title="Select a Git repository", mustexist=True)
@@ -936,6 +941,10 @@ class AstralWindow:
         latest = attempts[-1]
         title = shorten(task["prompt"], width=145, placeholder="…") or "(empty request)"
         lines = [title, f"{latest['outcome']} · Attempt {latest['number']}"]
+        if latest["work_route"]:
+            lines.append("Work route: " + shorten(work_route_label(latest["work_route"]), width=120, placeholder="…"))
+        if latest["objective_stage"] == "Savi handoff":
+            lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
         if continue_block_reason(self.history) is None:
             lines.append("Awaiting your input · Open the Your feedback tab below, then Continue task.")
         deployment = None
@@ -1032,6 +1041,7 @@ class AstralWindow:
             f"Verification: {attempt['verification'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}\n"
             f"Exit code: {exit_code if exit_code is not None else 'unavailable'}\n"
             f"Diagnostic: {attempt['diagnostic'] or 'unavailable'}\n\n"
+            f"Work route: {work_route_label(attempt['work_route'])}\n"
             f"Provider: {attempt['model_provider'] or 'unknown'}\n"
             f"Requested model: {requested_model_label(attempt)}\n"
             f"Model selection reason: {attempt['model_reason'] or 'unknown'}\n"

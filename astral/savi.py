@@ -163,32 +163,11 @@ def saved_handoffs(app):
         return latest
 
 
-def savi_route(request, connection_context, *, use_saved_world=False):
-    from .routing import direct_execution
-
-    if direct_execution(request):
-        return None
-    text = re.sub(r'''"[^"]*"|'[^']*'|`[^`]*`''', "", request.lower())
-    if re.search(r"\b(?:without|avoid|do not|don't|never)\b.{0,40}\bsavi\b", text):
-        return None
-    if re.search(r"\b(?:ask|give|send|hand|delegate|route)\b.{0,50}\bsavi\b"
-                 r"|\bsavi\s+(?:briefs?|prompts?)\b"
-                 r"|\b(?:briefs?|prompts?)(?:\s+\w+){0,3}\s+for\s+savi\b", text):
-        return "You asked for a Savi handoff."
-    if re.search(r"\b(?:use codex|with codex|via codex|use astral to edit)\b", text):
-        return None
-    if re.match(r"^\s*(?:(?:can|could|would) you\s+|please\s+)?"
-                r"(?:what|why|how|explain|describe|summarize|join|play|publish|deploy|push)\b", text):
-        return None
-    if re.search(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|yaml|yml|json|md|css|html)\b", text):
-        return None
-    in_spawn = connection_context or re.search(r"\bspawn\b", text) or WORLD.search(text)
-    game_work = re.search(r"\b(?:game(?: mode|play)?|world|parkour|jumps?|checkpoint|terrain|quest|lighting|level|"
-                          r"islands?|players?|multiplayer|leaderboard|inventory|hud|boss|npc|respawn|"
-                          r"music|sprites?|covers?|textures?|art|assets?|voice|score|rounds?)\w*\b", text)
-    if in_spawn or (game_work and use_saved_world and saved_worlds()):
-        return "Savi can work in the Spawn build room and is included with Spawn."
-    return None
+def savi_route(request, connection_context, *, use_saved_world=False, project=None, app=None):
+    from .routing import choose_work_route, project_work_route
+    route = (project_work_route(app, project, request, connection_context) if app is not None
+             else choose_work_route(request, connection_context))
+    return route.reason if route.mode == "savi" else None
 
 
 def make_prompts(request, target, images, balance):
@@ -254,7 +233,7 @@ def make_prompts(request, target, images, balance):
             "before publishing.",), advice
 
 
-def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation=""):
+def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard=""):
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
@@ -310,6 +289,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                       "input_image_manifest": [{"image_index": index, "filename": Path(path).name}
                                                for index, path in enumerate(
                                                    (path for path in images if Path(path).is_file()), start=1)]})
+        + ("\nScope boundary: Astral already handled or owns the following work. Do not ask Savi to redo it: "
+           + scope_guard + ". Implement only the objective above. Carry pending post-build checks as acceptance criteria, not completed results."
+           if scope_guard else "")
         + documents
         + conversation
     )
@@ -433,9 +415,11 @@ def available_prompt(app, prompt):
 
 
 def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
-                   references=(), task_id=None, documents="", conversation="", on_started=None, selection=None):
+                   references=(), task_id=None, documents="", conversation="", on_started=None, selection=None,
+                   work_route=None, preparation_attempt=None, continuation_attempt=None, user_feedback=None):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
-    worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or "")) or saved_worlds())
+    worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or ""))
+              or (saved_worlds() if project is None else set()))
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
     images = tuple(str(Path(image).resolve()) for image in images if not CREDENTIAL.search(str(image)))
     existing_id = task_id
@@ -457,7 +441,13 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         if existing_id:
             latest = db.execute("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,)).fetchone()
             recoverable = latest is not None and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked" and not latest["diff"]
-            if latest is None or (latest["objective_stage"] != "Savi handoff" and not recoverable):
+            prepared = (latest is not None and preparation_attempt == latest["number"]
+                        and latest["outcome"] in ("preparation_complete", "success") and work_route is not None
+                        and work_route.mode == "mixed")
+            redirected = (latest is not None and continuation_attempt == latest["number"]
+                          and latest["outcome"] in ("needs_review", "needs_clarification")
+                          and bool(user_feedback) and work_route is not None and work_route.mode == "savi")
+            if latest is None or (latest["objective_stage"] != "Savi handoff" and not recoverable and not prepared and not redirected):
                 raise ValueError("The saved Savi brief could not be resumed.")
             if latest["outcome"] == "running":
                 raise ValueError("Another attempt for this task is already running.")
@@ -467,6 +457,12 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
                        (task_id, str(Path(project or app).resolve()), request))
         start_attempt(db, task_id, number, selection)
+        if work_route is not None:
+            db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",
+                       (work_route.saved(), task_id, number))
+        if user_feedback:
+            db.execute("UPDATE attempts SET user_feedback=? WHERE task_id=? AND number=?",
+                       (user_feedback, task_id, number))
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', model_provider=?,
                       reference_context=?, request_text=?, conversation_context=?, savi_world=?
                       WHERE task_id=? AND number=?""",
@@ -479,7 +475,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if writer:
         notify("Drafting the Savi brief and any visual references…")
         drafted, result = draft_handoff(writer, Path(app).resolve(), request, target, images, balance, model,
-                                        documents, conversation)
+                                        documents, conversation,
+                                        work_route.direct_scope if work_route and work_route.mode == "mixed" else "")
     reference_note = ""
     concepts = []
     image_details = []
@@ -558,7 +555,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if use_lock_in:
         prompts[0] = "/lock-in " + prompts[0]
     brief = PROMPT_SEPARATOR.join(prompts)
-    diagnostic = " ".join(filter(None, (reason, advice, lock_reason, reference_note)))
+    diagnostic = " ".join(filter(None, (reason, advice, lock_reason, reference_note,
+                         "Ready to copy. Delivery is unconfirmed; Savi's result has not been verified.")))
     outcome = "handoff_recommended"
     if writer and not drafted:
         outcome = "brief_failed"

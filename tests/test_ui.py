@@ -144,6 +144,30 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Your feedback: " + feedback, self.window.summary.get("1.0", "end"))
         self.assertIn("Improve the README", self.window.summary.get("1.0", "end"))
 
+    def test_mixed_route_is_visible_and_savi_work_is_pending(self):
+        self.open_window(self.fail)
+        def worker(root, prompt, output, timeout, **kwargs):
+            self.assertIn('scope is ONLY Astral', prompt)
+            output.write_text(json.dumps(dict(findings='Existing project inspected.', affected_files=['README.md'],
+                remaining_work=[], proposed_checks=[], preparation_ready=True,
+                post_build_checks=['Check integration after Savi builds the level.'])))
+            return ProcessResult(0)
+        self.window.objective_runner = worker
+        self.window.project.set(str(self.repo))
+        self.window.objective_input.insert('1.0', 'Inspect the project then Savi build a forest level')
+        self.window.objective_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        task = self.window.history.task['task_id']
+        self.window.open_saved_attempt(task, 2)
+        self.assertEqual(self.window.history.attempts[-1]['outcome'], 'handoff_recommended')
+        self.assertIn('Mixed', self.window.latest_result.get())
+        self.assertIn('Not verified', self.window.latest_result.get())
+        self.assertIn('Work route: Mixed', self.window.summary.get('1.0', 'end'))
+        usage = self.open_usage()
+        usage.table.selection_set(f'{task}:2')
+        usage.selection_changed()
+        self.assertIn('Work route: Mixed', usage.detail.get())
+
     def test_reference_pixels_selection_and_history_links(self):
         self.open_window(self.fail)
         paths = [self.app / "red.png", self.app / "blue.png"]

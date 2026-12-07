@@ -54,11 +54,27 @@ Workers use the prepared local files. Authentication, remote checks, refresh,
 and deployment stay with the supervisor. Inspection remains read-only and an
 explicit approval or sandbox failure still stops the attempt.
 
-Command Centre prefers Savi for Spawn game work because Savi is included with
-Spawn. Use **Attach images** to add visual references. Astral drafts one or more
-copyable prompts locally, then you can paste the prompts and attach the selected
-files in Savi chat. Explicit Codex requests and targeted local file edits use
-the code workflow.
+Command Centre chooses direct work, a Savi handoff, or a mixed workflow by scope
+across projects. Bounded code changes, debugging, integration and verification
+prefer Astral. Substantial game content, art, level design and engine construction
+prefer Savi. Explicit worker choices override these preferences. Savi preference
+is a tie-breaker, with no quota or attempt counter. Existing bounded verifiers
+can keep a task direct when that is more effective.
+
+Mixed tasks keep one task ID. Astral prepares and checks its portion first;
+failed preparation stops the handoff. Only Savi's construction scope becomes a
+brief, with the preparation findings and pending post-build checks retained.
+Routing decisions are saved per attempt and shown in Tasks, Agents and CLI
+`show`. Historical routes stay unchanged. A local project never inherits an
+unrelated last-linked world for a handoff.
+When an existing inspection reveals a mixed scope, it can refine the split in
+that same call. Explicit worker assignments remain authoritative. Pending checks
+that require Savi's finished build stay separate from completed preparation.
+
+Use **Attach images** to add visual references. Astral drafts copyable prompts,
+then you paste them and attach the selected files in Savi chat. **Ready to copy**
+means a handoff was prepared. It does not mean the work was delivered, built or
+verified. Post-build checks remain outstanding until the actual result is checked.
 
 Use **Update Lock-ins** to record the remaining count shown for your Spawn
 account. Astral uses the last reported count to recommend a regular prompt or
@@ -111,6 +127,18 @@ the new attempt and appears in its details and CLI `show` output. Feedback
 does not by itself mark checks passed or confirm deployment. Existing execution
 and verification limits still apply. **Re-attempt task** separately repeats the
 saved request without adding review feedback.
+
+Direct objectives can now move from read-only inspection to a writable edit
+without asking the creator to supply literal source text. Inspection proposes
+an exact patch to one existing tracked source/text file; Astral validates its
+scope and current contents, then runs the Codex Edit stage with workspace-write
+permissions. The resulting file must match the planned result and Git changes
+must stay within that file. Python, JSON, and JavaScript get fixed syntax checks
+(JavaScript requires Node.js). Unexpected changes, missing edits, failed checks,
+and execution blockers preserve the workspace and prevent deployment. Real
+clarification questions and explicit inspect-only requests still wait for your
+feedback. Player Mode checks remain separate from local verification and a
+confirmed dev push.
 
 The history shows each task’s project, latest status, and last update in UTC.
 Select a failed or incomplete edit and use **Re-attempt task** to run the saved request

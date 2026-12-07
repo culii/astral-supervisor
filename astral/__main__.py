@@ -133,6 +133,9 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print(f"Verification: {attempt_verification(attempt, is_edit)}")
     if attempt["diagnostic"]:
         print(f"Diagnostic: {attempt['diagnostic']}")
+    if attempt["work_route"]:
+        from .routing import work_route_label
+        print(f"Work route: {work_route_label(attempt['work_route'])}")
     print(f"Requested model: {requested_model_label(attempt)}")
     print(f"Model selection reason: {attempt['model_reason'] or 'unknown'}")
     print(f"Actual model: {attempt['actual_model'] or 'unknown'}")

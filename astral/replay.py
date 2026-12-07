@@ -11,6 +11,7 @@ from .savi import record_handoff, savi_route
 from .storage import connect, read_history
 from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_block_reason, start_attempt
 from .spawn import CREDENTIAL
+from .routing import WorkRoute
 
 
 def continue_block_reason(history):
@@ -28,7 +29,7 @@ def continue_block_reason(history):
 
 
 def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
-                  notify=lambda message: None, on_started=None):
+                  notify=lambda message: None, on_started=None, savi_writer=None):
     """Resume the selected saved objective with explicit feedback, never new-task routing."""
     history = get_task(app, task_id)
     blocked = continue_block_reason(history)
@@ -56,7 +57,7 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     return objective(app, history.task["workspace"], history.task["prompt"], runner, notify,
                      task_id, latest["savi_world"], images=images, on_started=on_started,
                      documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
-                     review_feedback=feedback, expected_attempt=expected_attempt)
+                     review_feedback=feedback, expected_attempt=expected_attempt, savi_writer=savi_writer)
 
 
 def replay_block_reason(history):
@@ -91,14 +92,22 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
                        and not latest["diff"]
                        and savi_route(task["prompt"], context) == "You asked for a Savi handoff.")
     if latest["objective_stage"] == "Savi handoff" or recover_handoff:
+        saved_route = None
+        try:
+            if latest["work_route"]:
+                saved_route = WorkRoute(**json.loads(latest["work_route"]))
+        except (ValueError, TypeError):
+            pass
         try:
             images = tuple(json.loads(latest["savi_references"] or "[]"))
         except (ValueError, TypeError):
             images = ()
         return record_handoff(
-            app, None, task["prompt"], "Manual re-attempt of the original Savi request.", context, notify,
+            app, task["workspace"], saved_route.savi_scope if saved_route and saved_route.savi_scope else task["prompt"],
+            "Manual re-attempt of the original Savi request.", context, notify,
             images=images, writer=savi_writer, task_id=task_id, documents=latest["reference_context"] or "",
             conversation=latest["conversation_context"] or "", on_started=on_started, selection=selection,
+            work_route=saved_route,
         )
     if task["prompt"] == PROMPT:
         with closing(connect(app)) as db:
