@@ -10,6 +10,53 @@ from .runner import run_codex
 from .savi import record_handoff, savi_route
 from .storage import connect, read_history
 from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_block_reason, start_attempt
+from .spawn import CREDENTIAL
+
+
+def continue_block_reason(history):
+    if history is None:
+        return "Select a task awaiting your input."
+    if any(attempt["outcome"] == "running" for attempt in history.attempts):
+        return "Another attempt for this task is already running."
+    latest = history.attempts[-1]
+    if (history.task["expect_file"] is not None
+            or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing")):
+        return "This saved workflow supports re-attempting, but cannot continue with review feedback."
+    if latest["outcome"] not in ("needs_review", "needs_clarification"):
+        return "This task is not awaiting review or clarification."
+    return None
+
+
+def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
+                  notify=lambda message: None, on_started=None):
+    """Resume the selected saved objective with explicit feedback, never new-task routing."""
+    history = get_task(app, task_id)
+    blocked = continue_block_reason(history)
+    if blocked:
+        raise ValueError(blocked)
+    latest = history.attempts[-1]
+    if latest["number"] != expected_attempt:
+        raise ValueError("This task has a newer attempt. Refresh it before continuing.")
+    if not isinstance(feedback, str) or not feedback.strip():
+        raise ValueError("Enter your feedback before continuing this task.")
+    if len(feedback) > 12000:
+        raise ValueError("Keep review feedback within 12,000 characters.")
+    feedback = CREDENTIAL.sub("[redacted]", feedback.strip())
+    evidence = [{"attempt": row["number"], "stage": row["objective_stage"], "outcome": row["outcome"],
+                 "result": (row["final_answer"] or row["diagnostic"] or "")[:10000],
+                 "verification": row["verification"], "diff": (row["diff"] or "")[:10000]}
+                for row in history.attempts[-3:]]
+    context = ((latest["conversation_context"] or "")[:8000] +
+               "\n\nSaved results of this same task for review continuation:\n" + json.dumps(evidence))
+    try:
+        paths = json.loads(latest["savi_references"] or "[]")
+        images = tuple(Path(path) for path in paths if isinstance(path, str) and Path(path).is_file())
+    except (ValueError, TypeError):
+        images = ()
+    return objective(app, history.task["workspace"], history.task["prompt"], runner, notify,
+                     task_id, latest["savi_world"], images=images, on_started=on_started,
+                     documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
+                     review_feedback=feedback, expected_attempt=expected_attempt)
 
 
 def replay_block_reason(history):

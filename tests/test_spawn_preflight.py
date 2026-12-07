@@ -72,6 +72,20 @@ class SpawnPreflightTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "keep my unfinished game\n")
         self.assertEqual(untracked.read_text(), "keep this too")
 
+    def test_review_feedback_is_saved_even_when_dirty_world_blocks_continuation(self):
+        from test_feedback import seed_review
+        from astral.replay import continue_task
+        seed_review(self.app, self.repo)
+        target = self.repo / "game.js"
+        target.write_text("keep unfinished changes\n")
+        continue_task(self.app, "review", "Keep the new HUD label.", expected_attempt=1, runner=self.fail)
+        saved = get_task(self.app, "review")
+        self.assertEqual(saved.attempts[-1]["outcome"], "blocked")
+        self.assertEqual(saved.attempts[-1]["user_feedback"], "Keep the new HUD label.")
+        self.assertIn("local changes", saved.attempts[-1]["diagnostic"])
+        self.assertEqual(target.read_text(), "keep unfinished changes\n")
+        self.transport.assert_not_called()
+
     def test_divergent_local_commit_is_not_reset(self):
         (self.repo / "local.txt").write_text("keep my commit")
         self.commit(self.repo, "Local work")

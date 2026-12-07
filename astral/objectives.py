@@ -35,7 +35,7 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
               connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=(),
-              conversation="", documents="", reattempt=False):
+              conversation="", documents="", reattempt=False, review_feedback=None, expected_attempt=None):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
@@ -50,10 +50,17 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
+        if review_feedback is not None:
+            from .replay import continue_block_reason
+            blocked = continue_block_reason(history)
+            if blocked:
+                raise ValueError(blocked)
+            if history.attempts[-1]["number"] != expected_attempt:
+                raise ValueError("This task has a newer attempt. Refresh it before continuing.")
         if reattempt and history and history.attempts[-1]["outcome"] == "running":
             raise ValueError("Another attempt for this task is already running.")
         prior_outcome = "blocked" if resume else "needs_clarification"
-        if reattempt and history:
+        if (reattempt or review_feedback is not None) and history:
             prior_outcome = history.attempts[-1]["outcome"]
         if not history or history.attempts[-1]["outcome"] != prior_outcome:
             raise ValueError("This objective is no longer waiting for clarification.")
@@ -63,7 +70,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         if not documents:
             documents = history.attempts[-1]["reference_context"] or ""
         project = history.task["workspace"]
-        if resume or reattempt:
+        if review_feedback is not None:
+            request = ((history.attempts[-1]["request_text"] or history.task["prompt"]) +
+                       f"\nUser feedback on attempt {expected_attempt}:\n{review_feedback}")
+        elif resume or reattempt:
             request = history.task["prompt"]
         else:
             clarification = request
@@ -73,7 +83,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     files = FILE.findall(request)
     relative = files[0] if len(files) == 1 else None
     needs_workspace = not answer or relative or re.search(r"\b(this|our|repo|project|codebase)\b", request, re.I)
-    if reattempt and not needs_workspace and Path(project or app).resolve() == Path(app).resolve():
+    if (reattempt or review_feedback is not None) and not needs_workspace and Path(project or app).resolve() == Path(app).resolve():
         project = None
     if not project and needs_workspace:
         worlds = (set(WORLD.findall(request.lower())) or
@@ -126,7 +136,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     supervisor = supervisor if not local_spacing else None
     catalog = available_models() if runner is run_codex and not local_spacing and not preflight_error else ()
     reference = None
-    last_stage = first + 2 if resume or reattempt else 3
+    last_stage = first + 2 if resume or reattempt or review_feedback is not None else 3
     consumers = set()
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
@@ -152,13 +162,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if number == 1:
                     db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
                                (task_id, str(workspace), request))
-                elif (clarification or resume or reattempt) and number == first:
+                elif (clarification or resume or reattempt or review_feedback is not None) and number == first:
                     db.execute("BEGIN IMMEDIATE")
                     latest = db.execute("SELECT number, outcome FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
                                         (task_id,)).fetchone()
                     if latest["number"] != first - 1 or latest["outcome"] != prior_outcome:
                         raise ValueError("This objective has already been resumed.")
-                    db.execute("UPDATE tasks SET prompt=? WHERE task_id=?", (request, task_id))
+                    if review_feedback is None:
+                        db.execute("UPDATE tasks SET prompt=? WHERE task_id=?", (request, task_id))
                 start_attempt(db, task_id, number, selection)
                 db.execute("UPDATE attempts SET objective_stage=?, model_provider=? WHERE task_id=? AND number=?",
                            (stage, None if local_spacing else active_provider.label, task_id, number))
@@ -166,6 +177,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                            (documents or None, task_id, number))
                 db.execute("UPDATE attempts SET request_text=?, conversation_context=? WHERE task_id=? AND number=?",
                            (request, conversation or None, task_id, number))
+                if review_feedback is not None and number == first:
+                    db.execute("UPDATE attempts SET user_feedback=? WHERE task_id=? AND number=?",
+                               (review_feedback, task_id, number))
+                if images:
+                    db.execute("UPDATE attempts SET savi_references=? WHERE task_id=? AND number=?",
+                               (json.dumps(list(map(str, images))), task_id, number))
                 world = WORLD.search(request.lower()) or WORLD.search(connection_context or "")
                 if world:
                     db.execute("UPDATE attempts SET savi_world=? WHERE task_id=? AND number=?",

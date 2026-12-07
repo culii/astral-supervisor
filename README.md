@@ -102,6 +102,16 @@ Start new work in **Overview → Command Centre**. In **Tasks**, select a saved
 task to inspect each attempt’s verification, answer, and diff. The UI uses the
 same Astral history as the command line.
 
+When a task is awaiting review or clarification, choose **Give feedback…** in
+Tasks (or open **Your feedback**), enter your answer or requested adjustment,
+and click **Continue task**. This continues the latest result under the same
+task ID using its saved request, findings, and reference context. Earlier
+attempts and the original objective are preserved. Your feedback is saved on
+the new attempt and appears in its details and CLI `show` output. Feedback
+does not by itself mark checks passed or confirm deployment. Existing execution
+and verification limits still apply. **Re-attempt task** separately repeats the
+saved request without adding review feedback.
+
 The history shows each task’s project, latest status, and last update in UTC.
 Select a failed or incomplete edit and use **Re-attempt task** to run the saved request
 and verification rule again. Leave the model override blank to reuse the

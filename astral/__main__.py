@@ -139,6 +139,8 @@ def print_attempt(attempt: sqlite3.Row, is_edit: bool) -> None:
     print(f"Token usage: {attempt['token_usage'] or 'unknown'}")
     if attempt["request_text"]:
         print(f"Attempt request: {attempt['request_text']}")
+    if attempt["user_feedback"]:
+        print(f"Your feedback: {attempt['user_feedback']}")
     if attempt["image_details"]:
         print(f"Image generation: {attempt['image_details']}")
     if is_edit or attempt["diff"] is not None:

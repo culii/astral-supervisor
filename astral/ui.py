@@ -19,7 +19,7 @@ from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
 from .usage import UsageTab
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
-from .replay import replay_block_reason, replay_task
+from .replay import continue_block_reason, continue_task, replay_block_reason, replay_task
 from .savi_assets import image_assignment
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
@@ -137,6 +137,9 @@ class AstralWindow:
         self.project = tk.StringVar(root)
         self.retry_override = tk.StringVar(root)
         self.retry_info = tk.StringVar(root)
+        self.feedback_drafts = {}
+        self.feedback_task = None
+        self.feedback_info = tk.StringVar(root)
 
         root.title("Astral")
         root.geometry("1220x850")
@@ -409,6 +412,72 @@ class AstralWindow:
         tabs.add(answer_frame, text="Final answer")
         tabs.add(diff_frame, text="Git diff")
         tabs.add(images_frame, text="Images")
+        self.feedback_tab = ttk.Frame(tabs, padding=10)
+        self.feedback_tab.columnconfigure(0, weight=1)
+        self.feedback_tab.rowconfigure(2, weight=1)
+        tabs.add(self.feedback_tab, text="Your feedback")
+        feedback_note = ttk.Label(self.feedback_tab, textvariable=self.feedback_info, justify="left")
+        feedback_note.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.feedback_tab.bind("<Configure>", lambda event: feedback_note.configure(wraplength=max(1, event.width - 20)))
+        ttk.Label(self.feedback_tab, text="Your feedback").grid(row=1, column=0, sticky="w")
+        feedback_frame, self.feedback_input = text_area(self.feedback_tab, height=3)
+        feedback_frame.grid(row=2, column=0, sticky="nsew", pady=(5, 7))
+        self.continue_button = ttk.Button(self.feedback_tab, text="Continue task", style="Submit.TButton",
+                                          command=self.submit_feedback)
+        self.continue_button.grid(row=3, column=0, sticky="ew")
+        self.feedback_button = ttk.Button(self.retry_bar, text="Give feedback…",
+                                          command=lambda: self.result_tabs.select(self.feedback_tab))
+        self.feedback_button.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+
+    def update_feedback_controls(self):
+        task_id = self.history.task["task_id"] if self.history else None
+        if task_id != self.feedback_task:
+            if self.feedback_task:
+                self.feedback_drafts[self.feedback_task] = self.feedback_input.get("1.0", "end-1c")
+            self.feedback_input.configure(state="normal")
+            self.feedback_input.delete("1.0", "end")
+            self.feedback_input.insert("1.0", self.feedback_drafts.get(task_id, ""))
+            self.feedback_task = task_id
+        blocked = continue_block_reason(self.history)
+        if blocked:
+            self.feedback_info.set(blocked)
+        else:
+            number = self.history.attempts[-1]["number"]
+            self.feedback_info.set(f"Reply to the latest saved result (attempt {number}). Your feedback continues this "
+                                   "task under the same ID and preserves its earlier attempts. Opening this page makes no model call.")
+        state = "normal" if not self.active and not blocked else "disabled"
+        self.feedback_input.configure(state=state)
+        self.continue_button.configure(state=state)
+        self.feedback_button.configure(state="disabled" if self.active else "normal")
+        if blocked:
+            self.feedback_button.grid_remove()
+        else:
+            self.feedback_button.grid()
+
+    def submit_feedback(self):
+        if self.history is None or self.active:
+            return
+        blocked = continue_block_reason(self.history)
+        if blocked:
+            self.status.set(blocked)
+            return
+        feedback = self.feedback_input.get("1.0", "end-1c").strip()
+        if not feedback:
+            self.status.set("Enter your feedback before continuing this task.")
+            return
+        if len(feedback) > 12000:
+            self.status.set("Keep review feedback within 12,000 characters.")
+            return
+        self.start_worker("Continuing the selected task with your feedback…", self.run_feedback,
+                          self.history.task["task_id"], self.history.attempts[-1]["number"], feedback)
+
+    def run_feedback(self, task_id, number, feedback):
+        def started(saved_id):
+            self.events.put(("feedback_saved", saved_id))
+            self.started(saved_id)
+        return continue_task(self.app_root, task_id, feedback, expected_attempt=number,
+                             runner=self.objective_runner, on_started=started,
+                             notify=lambda message: self.events.put(("stage", message)))
 
     def browse(self):
         folder = filedialog.askdirectory(parent=self.root, title="Select a Git repository", mustexist=True)
@@ -673,6 +742,14 @@ class AstralWindow:
                     self.settings_page.refresh_choices()
                 elif event == "stage":
                     self.workflow.set(value)
+                elif event == "feedback_saved":
+                    if self.pending_objective == value:
+                        self.pending_objective = None
+                    self.feedback_drafts.pop(value, None)
+                    if self.feedback_task == value:
+                        self.feedback_input.configure(state="normal")
+                        self.feedback_input.delete("1.0", "end")
+                        self.feedback_input.configure(state="disabled" if self.active else "normal")
                 elif event == "savi_brief":
                     self.savi_brief, references = value
                     self.savi_images = tuple(json.loads(references or "[]"))
@@ -859,6 +936,8 @@ class AstralWindow:
         latest = attempts[-1]
         title = shorten(task["prompt"], width=145, placeholder="…") or "(empty request)"
         lines = [title, f"{latest['outcome']} · Attempt {latest['number']}"]
+        if continue_block_reason(self.history) is None:
+            lines.append("Awaiting your input · Open the Your feedback tab below, then Continue task.")
         deployment = None
         for attempt in reversed(attempts):
             if (attempt["finished_at"] and attempt["diff"]
@@ -904,6 +983,7 @@ class AstralWindow:
             webbrowser.open(self.dev_url)
 
     def update_retry_controls(self):
+        self.update_feedback_controls()
         self.retry_button.configure(state="disabled")
         if self.history is None:
             self.retry_bar.grid_remove()
@@ -948,6 +1028,7 @@ class AstralWindow:
             f"Request: {task['prompt']}\nRule: {rule}\n\n"
             f"Attempt {attempt['number']} · {attempt['outcome']}\n"
             f"Follow-up request: {attempt['request_text'] or task['prompt']}\n"
+            f"Your feedback: {attempt['user_feedback'] or 'None recorded'}\n"
             f"Verification: {attempt['verification'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}\n"
             f"Exit code: {exit_code if exit_code is not None else 'unavailable'}\n"
             f"Diagnostic: {attempt['diagnostic'] or 'unavailable'}\n\n"
