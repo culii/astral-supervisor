@@ -5,12 +5,15 @@ from pathlib import Path
 import sqlite3
 import tkinter as tk
 from tkinter import ttk
+from threading import Thread
+from queue import Empty, Queue
 
 from .models import ModelSettingsError, load_models
 from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor, provider_availability
 from .codex_catalog import cached_models
 from .storage import list_attempts
 from .routing import route_report, work_route_label
+from .quota import current_quota, quota_text
 
 
 UNKNOWN = "Unknown"
@@ -69,6 +72,12 @@ class UsageTab(ttk.Frame):
         self.settings_error = tk.StringVar(self)
         self.catalog = tk.StringVar(self, "Codex models have not been checked.")
         self.totals = tk.StringVar(self)
+        self.quota = tk.StringVar(self, quota_text(None))
+        self._quota_updates = Queue()
+        self._quota_loading = False
+        self._quota_after = None
+        self._quota_timer = None
+        self._quota_visible = False
         self.detail = tk.StringVar(self)
         self.discovered = {"codex": cached_models()} if cached_models() else {}
         self.worker_preferences = (None, None)
@@ -128,9 +137,8 @@ class UsageTab(ttk.Frame):
         summary.grid(row=0, column=1, sticky="nsew")
         ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
-        ttk.Label(summary, text="Subscription quota / remaining allowance: Unknown", wraplength=230).pack(
-            anchor="w", pady=(5, 0)
-        )
+        ttk.Label(summary, text="Subscription quota / remaining allowance", style="Heading.TLabel").pack(anchor="w", pady=(5, 0))
+        ttk.Label(summary, textvariable=self.quota, justify="left", wraplength=350).pack(anchor="w")
 
         panel = ttk.Frame(self, padding=14)
         panel.grid(row=1, column=0, columnspan=2, sticky="nsew")
@@ -386,6 +394,48 @@ class UsageTab(ttk.Frame):
         elif self.rows:
             self.table.selection_set(next(iter(self.rows)))
         self.selection_changed()
+
+    def refresh_quota(self):
+        """Refresh the authoritative account windows off the Tk thread."""
+        if self._quota_timer is not None:
+            self.after_cancel(self._quota_timer)
+            self._quota_timer = None
+        if self._quota_loading:
+            return
+        self._quota_loading = True
+        Thread(target=lambda: self._quota_updates.put(current_quota(refresh=True)), daemon=True).start()
+        self._quota_after = self.after(100, self._poll_quota)
+
+    def _poll_quota(self):
+        self._quota_after = None
+        try:
+            snapshot = self._quota_updates.get_nowait()
+        except Empty:
+            if self.winfo_exists():
+                self._quota_after = self.after(100, self._poll_quota)
+            return
+        self._quota_loading = False
+        if self.winfo_exists():
+            self.quota.set(quota_text(snapshot))
+            if self._quota_visible:
+                self._quota_timer = self.after(60000, self.refresh_quota)
+
+    def start_quota_polling(self):
+        self._quota_visible = True
+        self.refresh_quota()
+
+    def stop_quota_polling(self):
+        self._quota_visible = False
+        if self._quota_timer is not None:
+            self.after_cancel(self._quota_timer)
+            self._quota_timer = None
+
+    def destroy(self):
+        self.stop_quota_polling()
+        if self._quota_after is not None:
+            self.after_cancel(self._quota_after)
+            self._quota_after = None
+        super().destroy()
 
     def selection_changed(self, _event=None):
         selected = self.table.selection()

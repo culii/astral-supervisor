@@ -61,6 +61,22 @@ prefer Savi. Explicit worker choices override these preferences. Savi preference
 is a tie-breaker, with no quota or attempt counter. Existing bounded verifiers
 can keep a task direct when that is more effective.
 
+Focused objectives use the everyday worker for inspection when the supervisor
+has no explicit model override. They skip an extra model review when only
+manual or Player Mode checks remain; those checks stay visible and the outcome
+is `needs_review`. Shared code dependencies still receive a review stage.
+Focused Savi assignments receive one short brief. Follow-up worker assignments
+cover the new request, with prior work retained as context rather than assigned
+again. Savi is asked to build and report checks, not to delegate work onward.
+
+Agents shows the signed-in Codex account's reported five-hour and weekly
+remaining percentages and reset times. It refreshes when opened, every minute
+while visible, and after a task. When Codex does not expose a window, Astral
+shows Unknown. Reported low allowance biases automatic model selection toward
+the focused route. An explicit supervisor choice remains in effect; a backend
+report that ordinary usage is unavailable stops a new model stage. These
+subscription percentages are separate from per-attempt token usage.
+
 Mixed tasks keep one task ID. Astral prepares and checks its portion first;
 failed preparation stops the handoff. Only Savi's construction scope becomes a
 brief, with the preparation findings and pending post-build checks retained.

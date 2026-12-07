@@ -85,7 +85,7 @@ def objective_route(stage, request, shared_count=0):
         shared_count >= 3 or re.search(r"\b(?:cross-system|architecture migration|concurrency redesign)\b", request, re.I)
     ):
         return "deep"
-    return "focused" if stage == "Answer" and len(request) < 200 else "standard"
+    return "focused" if stage in ("Answer", "Inspect") and len(request) < 550 else "standard"
 
 
 def new_edit_model(app_root: Path, override: str | None, *, complex_edit: bool, catalog=()) -> ModelSelection:

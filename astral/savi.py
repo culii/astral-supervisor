@@ -233,7 +233,14 @@ def make_prompts(request, target, images, balance):
             "before publishing.",), advice
 
 
+def focused_brief(request):
+    return len(request) < 550 and not re.search(
+        r"\b(?:from scratch|overhaul|redesign|entire|full game|multiple worlds|architecture|several systems|then|first|second|third|four(?:-| )stage|four steps)\b",
+        request, re.I)
+
+
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard=""):
+    focused = focused_brief(request)
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
@@ -245,8 +252,11 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "If a value is unknown, mark it provisional or ask Savi to check the dev build. "
         "Image filenames may identify images the creator will attach. "
         "avoid claiming to have inspected or changed the world. Work in dev and leave publishing to the creator. "
-        "Use one prompt for focused work and up to eight short sequential prompts for distinct passes. "
-        "Preserve the creator's requested ordering and split independently testable stages into their own prompts. "
+        "Use exactly one short prompt for focused work. Use multiple prompts only when the request has "
+        "distinct, substantial build phases that cannot be handled in one pass. Do not split similar changes "
+        "into separate prompts. Savi is the builder, not an orchestrator: do not tell Savi to hand work off, "
+        "delegate it, create another brief, or ask Astral to implement any part of the assigned build. "
+        "Ask Savi to report its own result and basic checks; Astral will verify later when asked. "
         "Use plain language. Assess whether a 20-minute Savi Lock In is worthwhile for this request, including "
         "the supplied game design and previous context. Initial game foundations, important first builds, "
         "or substantial connected systems are candidates. Small polish usually uses a regular prompt. "
@@ -286,6 +296,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
         + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None,
+                      "brief_size": "one focused prompt" if focused else "as few prompts as distinct build phases require",
                       "input_image_manifest": [{"image_index": index, "filename": Path(path).name}
                                                for index, path in enumerate(
                                                    (path for path in images if Path(path).is_file()), start=1)]})
@@ -340,6 +351,14 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                                   "The previous response was:\n" + response_text[:60000])
                         continue
                     return None, replace(result, tool_failure="Savi response validation failed. " + validation_error)
+                if focused and len(prompts) > 1:
+                    # A model may over-split a small assignment. Keep every instruction,
+                    # but give Savi one build pass and one set of attached references.
+                    prompts = ["Complete these related changes in one dev pass:\n\n" +
+                               "\n\n".join(prompts)]
+                    for field in ("image_prompts", "references", "input_images"):
+                        for plan in data.get(field) or []:
+                            plan["prompt_numbers"] = [1]
                 return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
                         data.get("image_prompts"), data.get("references"), data.get("lock_in"),
                         data.get("input_images")), result
@@ -432,7 +451,17 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         balance = lock_in_balance(app, creator)
     if selection is None:
         model = load_models(app)[0] if writer else None
-        selection = ModelSelection(model, reason)
+        from .runner import run_codex
+        if writer is run_codex and not model:
+            from .codex_catalog import available_models
+            from .models import pick_model
+            from .quota import current_quota
+            quota = current_quota()
+            limited = bool(quota and (quota.five_hour.remaining is not None and quota.five_hour.remaining <= 40
+                                     or quota.weekly.remaining is not None and quota.weekly.remaining <= 40))
+            model = pick_model(available_models(), "focused" if focused_brief(request) or limited else "standard")
+        selection = ModelSelection(model, reason + (" Focused Savi brief drafting." if writer and focused_brief(request)
+                                                    else " Savi brief drafting." if writer else ""))
     else:
         model = selection.model_id
     documents = documents or reference_context(references)
@@ -472,11 +501,19 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         on_started(task_id)
     artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"
     drafted = result = None
-    if writer:
+    quota_blocked = False
+    from .runner import run_codex, ProcessResult
+    if writer is run_codex:
+        from .quota import current_quota
+        snapshot = current_quota()
+        quota_blocked = bool(snapshot and snapshot.ordinary_usage_allowed is False)
+    if writer and not quota_blocked:
         notify("Drafting the Savi brief and any visual references…")
         drafted, result = draft_handoff(writer, Path(app).resolve(), request, target, images, balance, model,
                                         documents, conversation,
                                         work_route.direct_scope if work_route and work_route.mode == "mixed" else "")
+    elif quota_blocked:
+        result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
     reference_note = ""
     concepts = []
     image_details = []

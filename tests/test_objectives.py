@@ -70,7 +70,7 @@ class ObjectiveTests(unittest.TestCase):
     def test_explicit_astral_request_edits_instead_of_preparing_a_spawn_brief(self):
         calls, attempts = self.exercise('Please change "Old" to "New" in button.py yourself.',
                                         connection_context="@example/game")
-        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
+        self.assertEqual(calls, [("Inspect", "daily"), ("Edit", "daily")])
         self.assertEqual(attempts[-1]["outcome"], "success")
         self.assertIn("Savi handoff bypassed", attempts[0]["model_reason"])
 
@@ -83,13 +83,13 @@ class ObjectiveTests(unittest.TestCase):
 
     def test_inspection_simplifies_scope(self):
         calls, attempts = self.exercise('Investigate the UI and change "Old" to "New"')
-        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
+        self.assertEqual(calls, [("Inspect", "daily"), ("Edit", "daily")])
         self.assertIn("narrowed", attempts[-1]["model_reason"])
         self.assertEqual(attempts[-1]["outcome"], "success")
 
     def test_running_objective_keeps_its_preference_snapshot(self):
         calls, _ = self.exercise('Investigate the UI and change "Old" to "New"', change_preferences=True)
-        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
+        self.assertEqual(calls, [("Inspect", "daily"), ("Edit", "daily")])
 
     def test_sandbox_failure_stops(self):
         calls, attempts = self.exercise('Change "Old" to "New" in button.py', blocked=True)
@@ -99,7 +99,7 @@ class ObjectiveTests(unittest.TestCase):
 
     def test_inspection_timeout_is_reported_ahead_of_approval_warning(self):
         calls, attempts = self.exercise("Investigate the best approach", timed_out=True)
-        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA)])
+        self.assertEqual(calls, [("Inspect", "daily")])
         self.assertTrue(attempts[-1]["diagnostic"].startswith("Codex reached the 15-minute inspect timeout."))
 
     def test_selectable_claude_supervisor_leaves_edit_with_worker(self):
@@ -111,7 +111,7 @@ class ObjectiveTests(unittest.TestCase):
     def test_catalog_routing_prefers_available_models_by_capability(self):
         catalog = ("gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra")
         self.assertEqual(pick_model(catalog, objective_route("Edit", "Fix a typo")), "gpt-6-luna")
-        self.assertEqual(pick_model(catalog, objective_route("Inspect", "Inspect the checkpoint flow")), "gpt-6.2-sol")
+        self.assertEqual(pick_model(catalog, objective_route("Inspect", "Inspect the checkpoint flow")), "gpt-6-luna")
         self.assertEqual(pick_model(catalog, objective_route("Inspect", "Review the screenshot")), "gpt-6.1-terra")
         self.assertEqual(pick_model(catalog, objective_route("Review", "Review cross-system behavior")), "gpt-6.2-astra")
         self.assertEqual(pick_model(("gpt-6.2-sol",), "focused"), "gpt-6.2-sol")

@@ -23,6 +23,7 @@ from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
 from .routing import WorkRoute, choose_work_route, project_work_route, direct_execution, verification_request
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
+from .quota import current_quota
 
 
 PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
@@ -96,8 +97,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         if direct_execution(review_feedback):
             work_route = WorkRoute("direct", "Explicit Astral/Codex choice in task feedback overrides the saved route.", request)
         elif feedback_route.mode == "savi" and feedback_route.reason == "You asked for a Savi handoff.":
-            work_route = WorkRoute("savi", "Explicit Savi choice in task feedback overrides the saved route.", savi_scope=request)
-            return record_handoff(app, project, request, work_route.reason, connection_context, notify,
+            work_route = WorkRoute("savi", "Explicit Savi choice in task feedback overrides the saved route.", savi_scope=review_feedback)
+            return record_handoff(app, project, review_feedback, work_route.reason, connection_context, notify,
                                   images=images, writer=savi_writer, task_id=task_id, documents=documents,
                                   conversation=conversation, on_started=on_started, work_route=work_route,
                                   continuation_attempt=expected_attempt, user_feedback=review_feedback)
@@ -163,6 +164,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         reason = "Calculate nearby jumps from the world’s movement settings."
     supervisor = supervisor if not local_spacing else None
     catalog = available_models() if runner is run_codex and not local_spacing and not preflight_error else ()
+    quota = current_quota() if runner is run_codex and not local_spacing and not preflight_error else None
+    if quota and quota.ordinary_usage_allowed is False:
+        preflight_error = "Codex reports that ordinary subscription usage is unavailable. Wait for an allowance reset or choose an available provider."
     reference = None
     last_stage = first + 2 if resume or reattempt or review_feedback is not None else 3
     consumers = set()
@@ -172,6 +176,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
             route = "visual" if images and number == first else objective_route(stage, request, len(consumers))
+            limited = bool(quota and (quota.five_hour.remaining is not None and quota.five_hour.remaining <= 40
+                                     or quota.weekly.remaining is not None and quota.weekly.remaining <= 40))
+            if limited and route in ("standard", "deep") and not (supervisor and supervisor.model):
+                route = "focused"
             configured = everyday
             model = None if local_spacing else configured or pick_model(catalog, route)
             active_provider = PROVIDERS["codex"]
@@ -184,10 +192,17 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     model = pick_model(catalog, "visual")
                     route_reason = " Codex is handling the attached images for this stage."
                 else:
-                    model = supervisor.selected_model(catalog)
+                    if (supervisor.provider == "codex" and supervisor.model is None
+                            and route == "focused"):
+                        model = configured or pick_model(catalog, "focused") or supervisor.selected_model(catalog)
+                        route_reason = " Focused inspection uses the everyday worker to conserve allowance."
+                    else:
+                        model = supervisor.selected_model(catalog)
+                        route_reason = f" Supervisor: {active_provider.label}."
                     if supervisor.provider != "codex":
                         stage_runner = active_provider.run
-                    route_reason = f" Supervisor: {active_provider.label}."
+            if limited:
+                route_reason += " Reported allowance is low; avoid a deeper automatic route."
             selection = ModelSelection(model, f"{stage}: {reason}{route_reason}")
             with db:
                 if number == 1:
@@ -455,10 +470,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     manual_checks = [check for check in dict.fromkeys([*inspection_checks, *data["proposed_checks"]])
                                      if check.lower() not in performed]
                     manual_checks.extend(data["remaining_work"])
-                    if consumers or data["remaining_work"] or manual_checks:
+                    if consumers:
                         verified = "targeted checks passed"
                         next_stage = "Review"
                         reason = "Shared dependencies or outstanding checks require supervisor review."
+                    elif data["remaining_work"] or manual_checks:
+                        verified, outcome = "targeted checks passed; outstanding checks need review", "needs_review"
+                        checks.append("Outstanding Player Mode or manual checks are listed without an extra model review.")
+                        deploy_file = relative
                     else:
                         verified, outcome = "passed", "success"
                         deploy_file = relative

@@ -307,6 +307,8 @@ class AstralWindow:
         if view == self.current_page:
             return
         if self.current_page is not None:
+            if self.current_page == self.usage_tab:
+                self.usage_tab.stop_quota_polling()
             self.current_page.grid_remove()
             self.nav_buttons[self.current_page].state(["!selected"])
         self.current_page = view
@@ -315,6 +317,7 @@ class AstralWindow:
         self.page_title.set(self.page_titles[view])
         if view == self.usage_tab:
             self.usage_tab.refresh()
+            self.usage_tab.start_quota_polling()
         elif view == self.spawn_page:
             self.spawn_page.refresh()
         elif view == self.settings_page:
@@ -800,6 +803,8 @@ class AstralWindow:
     def refresh_after_worker(self, task_id):
         if self.current_page == self.spawn_page:
             self.spawn_page.refresh()
+        if self.current_page == self.usage_tab:
+            self.usage_tab.refresh_quota()
         self.refresh_history(task_id, announce=True, keep_selection=self.current_page == self.history_page)
 
     def refresh_overview(self, rows, active_task):

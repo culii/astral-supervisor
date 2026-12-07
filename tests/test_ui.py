@@ -78,6 +78,19 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
         return self.window.usage_tab
 
+    def test_agents_shows_authoritative_quota_without_inference(self):
+        from datetime import datetime, timezone
+        from astral.quota import Allowance, Quota
+        snapshot = Quota(Allowance(0, 1800000000), Allowance(37, 1800600000),
+                         datetime(2026, 12, 7, tzinfo=timezone.utc), False)
+        with patch("astral.usage.current_quota", return_value=snapshot) as read:
+            self.open_window(lambda *_args, **_kwargs: self.fail("Viewing Agents must not run a worker."))
+            self.open_usage()
+            self.pump_until(lambda: "Weekly: 37% remaining" in self.window.usage_tab.quota.get())
+            self.assertIn("5-hour: 0% remaining", self.window.usage_tab.quota.get())
+            self.assertIn("Source: signed-in Codex account", self.window.usage_tab.quota.get())
+            read.assert_called()
+
     def test_command_centre_submission(self):
         self.open_window(self.fail)
         self.assertEqual(self.window.current_page, self.window.command)

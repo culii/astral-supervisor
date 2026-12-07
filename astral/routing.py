@@ -129,7 +129,7 @@ def route_report(app, catalog=()):
     rows = [
         "ACTIVE ROUTING · local rules",
         DIRECT_RULE, SAVI_RULE,
-        "Direct work starts with inspection when scope is uncertain. Independently verifiable literal edits can run directly.",
+        "Direct work starts with inspection when scope is uncertain. Focused inspections use the everyday worker unless a supervisor model is explicitly set. Independently verifiable literal edits can run directly.",
         "Inspection is read-only. A validated single-file inspection patch moves to an Edit worker with workspace-write permissions. Explicit review-only requests and real clarification questions wait for Your feedback.",
         f"Supervisor · Inspect / Review\n{PROVIDERS[supervisor.provider].label} · {supervisor.selected_model(catalog)}",
         f"Worker · focused edit\nCodex · {label(worker.model_id)}\n{worker.reason}",
@@ -143,7 +143,8 @@ def route_report(app, catalog=()):
         f"Savi brief drafting\nCodex · {label(models[0])}. Savi implements after you copy the handoff. Local-only briefs use no model.",
         f"Reference-image generation\nCodex · {label(pick_model(catalog, 'visual'))} requests the built-in image tool. Image-call models and usage are recorded separately when reported.",
         "Requested model records Astral's choice. Reported model comes from the run. Unknown means no model evidence was returned; historical choices are never inferred from today's settings.",
-        "Shared dependencies widen checks and trigger supervisor review. Direct work is bounded to three stages per submission; mixed work can then prepare one scoped Savi handoff. A prepared handoff is not delivered or verified construction.",
+        "Shared code dependencies trigger supervisor review. Manual or Player Mode checks remain pending without another model call. Direct work is bounded to three stages per submission; mixed work can then prepare one scoped Savi handoff. A prepared handoff is not delivered or verified construction.",
+        "Signed-in Codex allowance is checked separately from tokens. At 40% or less in either reported window, automatic standard/deep routes use a focused model unless the supervisor model was explicitly set. If Codex reports ordinary usage unavailable, a new stage is blocked. Unknown allowance is never estimated.",
         "Explicit CLI model overrides win. Retry normally reuses its previous selection. Preferences apply to the next task/retry; running tasks keep their snapshot.",
         "No automatic Claude worker fallback or independent-review queue is enabled. A configured Claude supervisor handles inspection/review only.",
     ])

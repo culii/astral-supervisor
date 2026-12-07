@@ -107,9 +107,9 @@ class PlannedEditTests(unittest.TestCase):
     def test_natural_objective_reaches_writable_edit_checks_and_dev_without_literal_user_patch(self):
         task = self.submit()
         saved = get_task(Path(self.app), task)
-        self.assertEqual([row['objective_stage'] for row in saved.attempts], ['Inspect', 'Edit', 'Review'])
+        self.assertEqual([row['objective_stage'] for row in saved.attempts], ['Inspect', 'Edit'])
         permissions = [cmd[cmd.index('--sandbox') + 1] for cmd in self.commands]
-        self.assertEqual(permissions, ['read-only', 'workspace-write', 'read-only'])
+        self.assertEqual(permissions, ['read-only', 'workspace-write'])
         self.assertIn('&& !transitioning', self.source.read_text())
         self.assertIn('JavaScript syntax', saved.attempts[1]['diagnostic'])
         self.assertIn('ordinary: absorption !== lastAbsorption && !transitioning', saved.attempts[1]['diff'])
@@ -142,7 +142,7 @@ for (const [absorption, transitioning, expected] of [[4,false,true],[5,true,fals
         continue_task(self.app, task, 'Yes, keep the ordinary burst on later absorptions. Apply the fix.', expected_attempt=1)
         saved = get_task(self.app, task)
         self.assertEqual(dict(saved.attempts[0]), first)
-        self.assertEqual([row['objective_stage'] for row in saved.attempts], ['Inspect', 'Inspect', 'Edit', 'Review'])
+        self.assertEqual([row['objective_stage'] for row in saved.attempts], ['Inspect', 'Inspect', 'Edit'])
         self.assertIn('keep the ordinary burst', saved.attempts[1]['user_feedback'])
         self.assertIn('JavaScript syntax', saved.attempts[2]['diagnostic'])
         self.assertEqual(self.push.call_count, 1)
