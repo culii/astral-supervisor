@@ -10,6 +10,18 @@ from astral.tasks import get_task
 
 
 class SelfContainedBriefTests(unittest.TestCase):
+    def test_drafting_launch_failure_is_saved_as_failure_without_echoing_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            def writer(*args, **kwargs):
+                raise OSError("simulated launch failure")
+            task = record_handoff(app, None, "Build the next biome with my reference", "Test", "@example/mutant",
+                                  lambda _: None, writer=writer)
+            saved = get_task(app, task).attempts[-1]
+            self.assertEqual(saved["outcome"], "brief_failed")
+            self.assertNotIn("Build the next biome", saved["final_answer"])
+            self.assertIn("could not be started", saved["diagnostic"])
+
     def test_file_dependency_gets_one_rewrite_with_inline_requirements(self):
         calls = []
         def writer(root, prompt, output, timeout, **kwargs):

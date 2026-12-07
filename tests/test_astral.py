@@ -3,6 +3,8 @@ import json
 from contextlib import redirect_stdout
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -177,6 +179,34 @@ class UsageTests(unittest.TestCase):
             run_codex(workspace, "Look at this", last_message, 10, images=(image_path,))
             command = popen.call_args.args[0]
             self.assertEqual(command[command.index("--image") + 1], str(image_path))
+
+    def test_large_prompt_uses_stdin_and_preserves_complete_unicode_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            script = workspace / "fake_codex.py"
+            script.write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "assert sys.argv[-1] == '-'\n"
+                "prompt = sys.stdin.buffer.read().decode('utf-8')\n"
+                "output = Path(sys.argv[sys.argv.index('--output-last-message') + 1])\n"
+                "output.write_text(prompt, encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            original_popen = subprocess.Popen
+            captured = []
+            def launch(command, **kwargs):
+                captured.append(command)
+                return original_popen([sys.executable, str(script), *command[1:]], **kwargs)
+            prompt = ('Quoted reference "keep all of this"\n' * 2000) + "Complete Unicode context — garden 🌱"
+            output = workspace / "answer"
+            with patch("astral.runner.resolve_codex", return_value=sys.executable), patch(
+                "astral.runner.subprocess.Popen", side_effect=launch,
+            ):
+                result = run_codex(workspace, prompt, output, 10)
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), prompt)
+            self.assertEqual(captured[0][-1], "-")
+            self.assertLess(len(subprocess.list2cmdline(captured[0])), 24000)
 
 
 if __name__ == "__main__":

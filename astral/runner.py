@@ -172,6 +172,9 @@ def run_codex(
     for image in images:
         command.extend(("--image", str(image)))
     command.extend(("--", prompt))
+    use_stdin = len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 > 24000
+    if use_stdin:
+        command[-1] = "-"
     # A temporary file has no pipe buffer to fill while we wait for Codex.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         with subprocess.Popen(
@@ -179,13 +182,16 @@ def run_codex(
             cwd=workspace,
             env={key: value for key, value in os.environ.items()
                  if not key.upper().startswith("SPAWN_") and key.upper() != "ASTRAL_IMAGE_API_KEY"},
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,
         ) as process:
             timed_out = False
             try:
-                process.wait(timeout=timeout)
+                if use_stdin:
+                    process.communicate(input=prompt.encode("utf-8"), timeout=timeout)
+                else:
+                    process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 process.kill()

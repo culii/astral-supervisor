@@ -279,6 +279,20 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Remaining: Unknown", page.balance.get())
         self.assertTrue(page.open_task.instate(["disabled"]))
 
+    def test_failed_savi_draft_is_not_offered_as_ready_to_copy(self):
+        from astral.savi import record_handoff
+        def broken_writer(*args, **kwargs):
+            raise OSError("cannot launch")
+        task = record_handoff(self.app, None, "Prepare a Savi brief", "Test", "@example/mutant",
+                              lambda _: None, writer=broken_writer)
+        self.open_window(self.fail)
+        page = self.window.spawn_page
+        self.window.show_page(page)
+        self.assertEqual(page.handoff["task_id"], task)
+        self.assertIn("generation failed", page.brief_status.get())
+        self.assertTrue(page.copy_prompt.instate(["disabled"]))
+        self.assertEqual(page.prompts, ())
+
     def test_retry_recovers_misrouted_savi_prompt_under_same_task(self):
         workspace = self.app / ".astral" / "worlds" / "example" / "mutant"
         request = "The report mentions design.md. I need the next set of prompts for Savi, no lockins remaining."

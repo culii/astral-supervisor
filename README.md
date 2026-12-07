@@ -66,6 +66,10 @@ and image retrieval failures appear in the diagnostic. Image-call usage is
 saved separately in the attempt details when reported.
 
 Overview retrieves bounded recent context for the selected world or project.
+Requests to use a supplied or saved reference retrieve the latest saved document
+for that workspace even after it leaves the recent-task window. Large model
+inputs travel over stdin to stay within Windows command-line limits. Failed
+brief generation appears as a failure and disables prompt copying.
 Follow-ups such as “I forgot to say this needs to be a Lock-in” revise a saved
 Savi handoff under the same task ID, preserving reference documents and images.
 This works after reopening. Start a request with **New task** or **New topic**

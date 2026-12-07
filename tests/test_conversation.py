@@ -12,6 +12,31 @@ from astral.tasks import get_task
 
 
 class ConversationTests(unittest.TestCase):
+    def test_supplied_reference_is_retrieved_beyond_recent_history_after_reopening(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            prompts = []
+            def writer(root, prompt, output, timeout, **kwargs):
+                prompts.append(prompt)
+                output.write_text(json.dumps({"prompts": ["Savi, build the next playable encounter."],
+                                              "image_prompts": []}))
+                return ProcessResult(0)
+            converse(app, None, "Ask Savi to build the initial game", self.fail, lambda _: None,
+                     connection_context="@example/mutant", savi_writer=writer,
+                     references=(Reference("mutant.md", "Mutations are selected at a laboratory terminal."),))
+            for index in range(5):
+                converse(app, None, f"Ask Savi to polish prop number {index}", self.fail, lambda _: None,
+                         connection_context="@example/mutant", savi_writer=writer)
+            task = converse(Path(folder), None, "Using supplied reference, give me the next prompts for Savi",
+                            self.fail, lambda _: None, connection_context="@example/mutant", savi_writer=writer)
+            saved = get_task(app, task).attempts[-1]
+            self.assertIn("Mutations are selected at a laboratory terminal", prompts[-1])
+            self.assertIn("mutant.md", saved["reference_context"])
+            self.assertEqual(saved["outcome"], "handoff_recommended")
+            with self.assertRaisesRegex(ValueError, "No saved reference"):
+                converse(app, None, "Using supplied reference, give me prompts for Savi",
+                         self.fail, lambda _: None, connection_context="@example/other", savi_writer=writer)
+
     def test_small_task_uses_its_current_scope_for_lock_in(self):
         from astral.savi import LockInBalance
         balance = LockInBalance("example", 2, "2026-01-01")

@@ -145,10 +145,13 @@ class SpawnPanel(ttk.Frame):
                          f"Source: Creator report\nUpdated: {balance.checked_at[:19].replace('T', ' ')} UTC"
                          if balance else "Remaining: Unknown\nSource: No creator report\nUpdated: Unknown")
         handoff = self.handoff = self.handoffs.get(None if world == UNASSIGNED else world)
-        self.brief_status.set("Ready to copy" if handoff else "No prepared brief for this world.")
+        ready = handoff is not None and handoff["outcome"] == "handoff_recommended"
+        self.brief_status.set("Ready to copy" if ready else
+                             "Brief generation failed · Open originating attempt" if handoff else
+                             "No prepared brief for this world.")
         self.set_text(self.objective, ("Objective: " + handoff["prompt"]) if handoff else "")
         self.open_task.configure(state="normal" if handoff else "disabled")
-        self.prompts = tuple(handoff["final_answer"].split(PROMPT_SEPARATOR)) if handoff else ()
+        self.prompts = tuple(handoff["final_answer"].split(PROMPT_SEPARATOR)) if ready else ()
         self.prompt_picker.configure(values=[f"Prompt {i}" for i in range(1, len(self.prompts) + 1)],
                                      state="readonly" if self.prompts else "disabled")
         if self.prompts:

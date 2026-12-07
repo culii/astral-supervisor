@@ -144,7 +144,7 @@ def saved_handoffs(app):
         return {}
     with closing(connection) as db:
         rows = db.execute("""SELECT t.prompt, a.* FROM attempts a JOIN tasks t USING (task_id)
-                             WHERE objective_stage='Savi handoff' AND outcome='handoff_recommended'
+                             WHERE objective_stage='Savi handoff' AND outcome IN ('handoff_recommended', 'brief_failed')
                                AND final_answer IS NOT NULL
                              ORDER BY COALESCE(finished_at, started_at) DESC, a.task_id, a.number DESC""")
         latest = {}
@@ -439,7 +439,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     elif drafted and re.search(r"\bvoxel\b", scope, re.I) and (voxels := render_references(app, artifact_id, drafted[2])):
         images += tuple(voxels)
         reference_note = f"Saved {len(voxels)} local voxel concept image(s)."
-    elif image_requested and voxel_flower(scope):
+    elif image_requested and voxel_flower(scope) and (drafted or writer is None):
         path = Path(app).resolve() / ".astral" / "references" / artifact_id / "voxel-flower.png"
         try:
             write_flower_reference(path)
@@ -476,16 +476,35 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         prompts[0] = "/lock-in " + prompts[0]
     brief = PROMPT_SEPARATOR.join(prompts)
     diagnostic = " ".join(filter(None, (reason, advice, lock_reason, reference_note)))
+    outcome = "handoff_recommended"
+    if writer and not drafted:
+        outcome = "brief_failed"
+        failure = "The model returned an invalid brief or no readable result."
+        if result is None:
+            failure = "The Codex drafting process could not be started or its result could not be read."
+        elif result.timed_out:
+            failure = "Codex timed out while drafting the brief."
+        elif result.tool_failure:
+            failure = result.tool_failure
+        elif result.model_rejected:
+            failure = "Codex rejected the selected drafting model."
+        elif result.exit_code:
+            failure = f"Codex exited with code {result.exit_code} while drafting."
+        diagnostic = "Savi brief generation failed. " + failure
+        brief = diagnostic
     with closing(connect(app, create=True)) as db, db:
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', finished_at=?,
-                   outcome='handoff_recommended', final_answer=?, diagnostic=?, verification='not run',
+                   outcome=?, final_answer=?, diagnostic=?, verification='not run',
                    savi_world=?, savi_references=?, actual_model=?, token_usage=?, exit_code=?, image_details=?
                    WHERE task_id=? AND number=?""",
-                   (utc_now(), brief, diagnostic, target if WORLD.fullmatch(target) else None,
+                   (utc_now(), outcome, brief, diagnostic, target if WORLD.fullmatch(target) else None,
                     json.dumps(images), result.actual_model if result else None,
                     json.dumps(result.usage) if result and result.usage else None,
                     result.exit_code if result else None, json.dumps(image_details) if image_details else None,
                     task_id, number))
+    if outcome == "brief_failed":
+        notify(diagnostic)
+        return task_id
     next_step = ("Copy the brief into your Savi chat in Spawn." if len(prompts) == 1
                  else f"Copy the {len(prompts)} Savi prompts in order, after reviewing each pass.")
     if images:

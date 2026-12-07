@@ -16,6 +16,27 @@ FOLLOW_UP = re.compile(
     r"continue|follow[- ]?up|needs? to be (?:a )?lock[ -]?in|use (?:a )?lock[ -]?in)\b", re.I,
 )
 FRESH_TOPIC = re.compile(r"^\s*(?:new task|new topic|start fresh|unrelated request)\b", re.I)
+REUSE_REFERENCE = re.compile(
+    r"\b(?:supplied|provided|given|previous|earlier|existing|saved)\s+"
+    r"(?:references?(?!\s+images?\b)|designs?|documents?|specs?|files?)\b"
+    r"|\b(?:use|using|follow|based on|as per)\s+(?:(?:my|the|our|this|that)\s+)?"
+    r"(?:reference(?!\s+images?\b)|design document|specification)\b",
+    re.I,
+)
+
+
+def saved_reference(app, project, world):
+    db = connect(app)
+    if db is None:
+        return None
+    with closing(db):
+        scope = "a.savi_world=?" if world else "t.workspace=? AND a.savi_world IS NULL"
+        value = world or str(Path(project or app).resolve())
+        return db.execute(f"""
+            SELECT a.task_id, a.number, a.reference_context FROM attempts a JOIN tasks t USING(task_id)
+            WHERE {scope} AND a.reference_context IS NOT NULL AND a.reference_context<>''
+            ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1
+        """, (value,)).fetchone()
 
 
 def prior_context(app, project, request, world):
@@ -45,17 +66,14 @@ def prior_context(app, project, request, world):
         lines = [f"Task {history.task['task_id']} · {latest['outcome']}",
                  "Original objective: " + history.task["prompt"][:3000]]
         for attempt in history.attempts[-3:]:
-            if attempt["request_text"]:
+            if attempt["request_text"] and attempt["request_text"] != history.task["prompt"]:
                 lines.append("User follow-up: " + attempt["request_text"][:2000])
         lines.append("Latest result: " + (latest["final_answer"] or latest["diagnostic"] or "")[:5000])
         entries.append("\n".join(lines))
-    docs = next((attempt["reference_context"] for history in histories for attempt in reversed(history.attempts)
-                 if attempt["reference_context"]), "")
     background = (
         "\n\nPrevious task context for this same workspace. Use it to resolve follow-ups. "
         "The current user request takes priority and a new objective may change scope.\n"
         + "\n\n".join(reversed(entries))
-        + ("\nPreviously supplied reference documents:\n" + docs[:24000] if docs else "")
     ) if entries else ""
     return histories, CREDENTIAL.sub("[redacted]", background[:50000])
 
@@ -71,9 +89,14 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     histories, background = prior_context(app, project, request, world)
     follow_up = bool(histories and FOLLOW_UP.search(request) and not FRESH_TOPIC.search(request))
     documents = reference_context(references)
-    if follow_up and not documents:
-        documents = next((attempt["reference_context"] for history in histories
-                          for attempt in reversed(history.attempts) if attempt["reference_context"]), "")
+    reuse_reference = bool(REUSE_REFERENCE.search(request))
+    if not documents and (follow_up or reuse_reference):
+        source = saved_reference(app, project, world)
+        if source:
+            documents = source["reference_context"]
+            notify(f"Using saved reference from task {source['task_id']} · attempt {source['number']}.")
+        elif reuse_reference:
+            raise ValueError("No saved reference document was found for this world or project. Add the reference file in Overview.")
     if background:
         notify(f"Using saved context for {world or 'this project'}.")
     previous = histories[0] if histories else None
