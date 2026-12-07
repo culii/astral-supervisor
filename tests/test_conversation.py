@@ -72,3 +72,25 @@ class ConversationTests(unittest.TestCase):
                                   connection_context="@example/garden", savi_writer=writer)
             self.assertEqual(first, second)
             self.assertEqual(list(map(Path, json.loads(get_task(app, first).attempts[1]["savi_references"]))), [image])
+
+    def test_regenerated_image_does_not_replace_earlier_attempt_image(self):
+        from astral.savi import record_handoff
+        from astral.savi_image import write_flower_reference
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            def writer(root, prompt, output, timeout, **kwargs):
+                output.write_text(json.dumps({"prompts": ["Build the scene"], "image_prompts": ["A garden scene"]}))
+                return ProcessResult(0)
+            def generate(path, prompt):
+                write_flower_reference(path)
+                return True
+            with patch("astral.savi.generate_reference", side_effect=generate):
+                task_id = record_handoff(app, None, "A garden", "Test", "@example/art", lambda _: None, writer=writer)
+                first = Path(json.loads(get_task(app, task_id).attempts[0]["savi_references"])[0])
+                before = first.read_bytes()
+                record_handoff(app, None, "Change the garden", "Test", "@example/art", lambda _: None,
+                               writer=writer, task_id=task_id)
+            second = Path(json.loads(get_task(app, task_id).attempts[1]["savi_references"])[0])
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.read_bytes(), before)
+            self.assertTrue(second.is_file())

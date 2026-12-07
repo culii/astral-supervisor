@@ -365,6 +365,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                     target if WORLD.fullmatch(target) else None, task_id, number))
     if on_started:
         on_started(task_id)
+    artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"
     drafted = result = None
     if writer:
         notify("Drafting the Savi brief and any visual references…")
@@ -382,7 +383,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                 continue
             composition = [CREDENTIAL.sub("[redacted]", value.strip()) if isinstance(value, str) else ""
                            for value in (fields.get("viewpoint"), fields.get("orientation"))]
-            path = Path(app).resolve() / ".astral" / "references" / task_id / f"savi-reference-{index}.png"
+            path = Path(app).resolve() / ".astral" / "references" / artifact_id / f"savi-reference-{index}.png"
             prompt = reference_prompt(CREDENTIAL.sub("[redacted]", draft), request, *composition)
             notify(f"Generating Savi reference {index} through signed-in Codex…")
             generated = generate_reference(path, prompt)
@@ -393,11 +394,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if concepts:
         images += tuple(concepts)
         reference_note = f"Saved {len(concepts)} generated reference image(s)."
-    elif drafted and re.search(r"\bvoxel\b", scope, re.I) and (voxels := render_references(app, task_id, drafted[2])):
+    elif drafted and re.search(r"\bvoxel\b", scope, re.I) and (voxels := render_references(app, artifact_id, drafted[2])):
         images += tuple(voxels)
         reference_note = f"Saved {len(voxels)} local voxel concept image(s)."
     elif image_requested and voxel_flower(scope):
-        path = Path(app).resolve() / ".astral" / "references" / task_id / "voxel-flower.png"
+        path = Path(app).resolve() / ".astral" / "references" / artifact_id / "voxel-flower.png"
         try:
             write_flower_reference(path)
         except OSError:

@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -93,6 +94,54 @@ class DesktopTests(unittest.TestCase):
         self.pump_until(lambda: not self.window.active)
         self.assertIn("success", self.window.workflow.get())
         self.assertIn("README updated", self.window.workflow.get())
+
+    def test_reference_pixels_selection_and_history_links(self):
+        self.open_window(self.fail)
+        paths = [self.app / "red.png", self.app / "blue.png"]
+        for path, color in zip(paths, ("#ee2222", "#2244ee")):
+            image = tk.PhotoImage(master=self.root, width=600, height=400)
+            image.put(color, to=(0, 0, 600, 400))
+            image.write(str(path), format="png")
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id,workspace,prompt) VALUES ('art',?,'Build a scene')", (str(self.app),))
+            for number, references in ((1, [str(paths[0])]), (2, list(map(str, paths)))):
+                db.execute("""
+                    INSERT INTO attempts(task_id,number,started_at,outcome,objective_stage,final_answer,
+                                         savi_world,savi_references)
+                    VALUES ('art',?,'2026-01-01','handoff_recommended','Savi handoff',
+                            'Target world: @example/art\nBuild it','@example/art',?)
+                """, (number, json.dumps(references)))
+        page = self.window.spawn_page
+        self.window.show_page(page)
+        self.assertEqual(page.preview_photo.get(20, 20), (238, 34, 34))
+        page.references.selection_set("1")
+        page.show_preview()
+        self.assertEqual(page.preview_photo.get(20, 20), (34, 68, 238))
+        page.refresh()
+        self.assertEqual(page.references.selection(), ("1",))
+        self.assertEqual(page.preview_photo.get(20, 20), (34, 68, 238))
+        enlarged = page.open_preview()
+        self.assertEqual(enlarged.image_path, paths[1])
+        self.assertEqual(enlarged.winfo_children()[0].image.get(20, 20), (34, 68, 238))
+        enlarged.destroy()
+        with patch("astral.spawn_panel.copy_image", return_value=True) as copy:
+            page.copy_image.invoke()
+            copy.assert_called_once_with(paths[1])
+        self.window.open_saved_attempt("art", 1)
+        text = self.window.history_images.get("1.0", "end")
+        self.assertIn(str(paths[0]), text)
+        self.assertNotIn(str(paths[1]), text)
+        self.assertTrue(self.root.tk.call(self.window.history_images._w, "tag", "bind", "reference_0", "<Button-1>"))
+        enlarged = self.window.open_history_image(paths[0])
+        self.assertEqual(enlarged.winfo_children()[0].image.get(20, 20), (238, 34, 34))
+        enlarged.destroy()
+        self.window.open_saved_attempt("art", 2)
+        self.assertIn(str(paths[1]), self.window.history_images.get("1.0", "end"))
+        self.destroy()
+        paths[1].unlink()
+        self.open_window(self.fail)
+        self.window.open_saved_attempt("art", 2)
+        self.assertIn("blue.png · Missing", self.window.history_images.get("1.0", "end"))
 
     def test_overview_reference_file_reaches_worker_and_saved_history(self):
         from astral.tasks import get_task

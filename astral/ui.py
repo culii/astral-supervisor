@@ -5,6 +5,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
 import sqlite3
+import subprocess
 from textwrap import shorten
 from threading import Thread
 import tkinter as tk
@@ -22,7 +23,7 @@ from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
-from .image_clipboard import copy_image
+from .image_clipboard import copy_image, open_image_preview
 from .settings_panel import SettingsPanel
 from .conversation import converse
 from .references import TEXT_FORMATS, read_references
@@ -402,9 +403,11 @@ class AstralWindow:
         summary_frame, self.summary = text_area(tabs, height=4)
         answer_frame, self.answer = text_area(tabs, height=4)
         diff_frame, self.diff = text_area(tabs, height=4, wrap="none")
+        images_frame, self.history_images = text_area(tabs, height=4)
         tabs.add(summary_frame, text="Attempt details")
         tabs.add(answer_frame, text="Final answer")
         tabs.add(diff_frame, text="Git diff")
+        tabs.add(images_frame, text="Images")
 
     def browse(self):
         folder = filedialog.askdirectory(parent=self.root, title="Select a Git repository", mustexist=True)
@@ -779,6 +782,7 @@ class AstralWindow:
             set_text(self.summary, "No saved tasks yet.")
             set_text(self.answer, "")
             set_text(self.diff, "")
+            self.show_image_links(None)
             return
         if not task_id or not self.tasks.exists(task_id):
             task_id = rows[0]["task_id"]
@@ -967,6 +971,42 @@ class AstralWindow:
         set_text(self.answer, answer if answer is not None else "Final answer unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")
+        self.show_image_links(attempt["savi_references"])
+
+    def show_image_links(self, raw):
+        widget = self.history_images
+        for tag in widget.tag_names():
+            if tag.startswith("reference_"):
+                widget.tag_delete(tag)
+        set_text(widget, "")
+        try:
+            values = json.loads(raw or "[]")
+            paths = [Path(value) for value in values if isinstance(value, str) and value] if isinstance(values, list) else []
+        except (ValueError, TypeError):
+            paths = []
+        if not paths:
+            set_text(widget, "No reference images saved for this attempt.")
+            return
+        widget.configure(state="normal")
+        widget.insert("end", "Click an image link to open its larger preview.\n\n")
+        for index, path in enumerate(paths):
+            tag = f"reference_{index}"
+            missing = " · Missing" if not path.is_file() else ""
+            widget.insert("end", f"{path.name}{missing}\n{path}\n\n", tag)
+            widget.tag_configure(tag, foreground=ACCENT, underline=True)
+            widget.tag_bind(tag, "<Button-1>", lambda _, selected=path: self.open_history_image(selected))
+            widget.tag_bind(tag, "<Enter>", lambda _: widget.configure(cursor="hand2"))
+            widget.tag_bind(tag, "<Leave>", lambda _: widget.configure(cursor=""))
+        widget.configure(state="disabled")
+
+    def open_history_image(self, path):
+        try:
+            if not path.is_file():
+                self.status.set(f"Reference image is missing: {path.name}")
+                return
+            return open_image_preview(self.root, path)
+        except (tk.TclError, OSError, subprocess.SubprocessError):
+            self.status.set(f"Could not open reference image: {path.name}")
 
     def close(self):
         if self.active:

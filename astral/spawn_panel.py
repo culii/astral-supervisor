@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .savi import PROMPT_SEPARATOR, lock_in_balance, saved_handoffs
-from .image_clipboard import copy_image, preview_image
+from .image_clipboard import copy_image, open_image_preview, preview_image
 from .spawn import CREDENTIAL, saved_links
 
 
@@ -88,6 +88,7 @@ class SpawnPanel(ttk.Frame):
         self.preview.pack(side="right", padx=(8, 0))
         self.preview.bind("<Double-1>", self.open_preview)
         self.preview_photo = None
+        self.preview_path = None
         files = ttk.Frame(file_list)
         files.pack(side="left", fill="x", expand=True)
         self.references = ttk.Treeview(files, columns=("file", "status"), show="headings",
@@ -174,13 +175,17 @@ class SpawnPanel(ttk.Frame):
             self.copy(self.prompts[index], f"Savi prompt {index + 1} copied. Paste it in Savi chat.")
 
     def show_references(self):
+        previous = self.preview_path
         self.references.delete(*self.references.get_children())
         for index, path in enumerate(self.paths):
             self.references.insert("", "end", iid=str(index),
                                    values=(path.name, "Available" if path.is_file() else "Missing"))
         if not self.paths:
             self.references.insert("", "end", iid="empty", values=("No saved paths", ""))
-        first = next((str(index) for index, path in enumerate(self.paths) if path.is_file()), None)
+        first = next((str(index) for index, path in enumerate(self.paths)
+                      if path == previous and path.is_file()), None)
+        if first is None:
+            first = next((str(index) for index, path in enumerate(self.paths) if path.is_file()), None)
         if first is not None:
             self.references.selection_set(first)
         self.show_preview()
@@ -192,10 +197,12 @@ class SpawnPanel(ttk.Frame):
     def show_preview(self, _event=None):
         path = self.selected_path()
         self.preview_photo = None
+        self.preview_path = None
         message = "Select an image"
         if path and path.is_file():
             try:
                 self.preview_photo = preview_image(self, path, 104, 74)
+                self.preview_path = path
             except (tk.TclError, OSError, subprocess.SubprocessError):
                 message = "Preview unavailable"
         elif path:
@@ -210,23 +217,14 @@ class SpawnPanel(ttk.Frame):
             if not row or row == "empty":
                 return
             self.references.selection_set(row)
-        path = self.selected_path()
+        path = self.selected_path() if event and event.widget is self.references else self.preview_path
         if path is None or not path.is_file():
             return
         try:
-            image = preview_image(self, path, min(900, self.winfo_screenwidth() - 80),
-                                  min(700, self.winfo_screenheight() - 100))
+            return open_image_preview(self, path)
         except (tk.TclError, OSError, subprocess.SubprocessError):
             self.copy(None, "Could not open that image.")
             return
-        window = tk.Toplevel(self)
-        window.title(path.name)
-        window.transient(self.winfo_toplevel())
-        label = ttk.Label(window, image=image)
-        label.image = image
-        label.pack()
-        window.bind("<Escape>", lambda _: window.destroy())
-        return window
 
     def copy_selected_image(self):
         path = self.selected_path()
