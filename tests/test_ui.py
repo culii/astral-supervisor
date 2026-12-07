@@ -293,6 +293,56 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(page.copy_prompt.instate(["disabled"]))
         self.assertEqual(page.prompts, ())
 
+    def test_visible_reattempt_reuses_savi_request_context_and_task_id(self):
+        from astral.models import ModelSelection
+        from astral.references import Reference
+        from astral.savi import record_handoff, save_lock_in_balance
+
+        request = "Give Savi the next Mutant milestone"
+        save_lock_in_balance(self.app, "example", 0)
+        task = record_handoff(self.app, None, request, "Test", "@example/mutant", lambda _: None,
+                              references=(Reference("plan.md", "Mutations are selected at a terminal."),),
+                              selection=ModelSelection("gpt-original", "Explicit model choice."))
+        ready, release = Event(), Event()
+        calls = []
+        def writer(root, prompt, output, timeout, **kwargs):
+            calls.append(kwargs["model"])
+            self.assertIn(request, prompt)
+            self.assertIn("Mutations are selected at a terminal", prompt)
+            self.assertIn("@example/mutant", prompt)
+            ready.set()
+            self.assertTrue(release.wait(6))
+            output.write_text(json.dumps({"prompts": ["Savi, add one terminal and test selecting a mutation."],
+                                          "image_prompts": [], "lock_in": {"recommended": True}}))
+            return ProcessResult(0)
+        self.open_window(self.fail)
+        self.window.savi_writer = writer
+        self.window.show_page(self.window.history_page)
+        self.assertEqual(self.window.retry_button.cget("text"), "Re-attempt task")
+        self.assertTrue(self.window.retry_button.instate(["!disabled"]))
+        self.window.select_spawn_world("@other/world")
+        self.window.retry_button.invoke()
+        try:
+            self.pump_until(lambda: ready.is_set())
+            self.assertTrue(self.window.retry_button.instate(["disabled"]))
+            self.window.submit_retry()
+            self.assertEqual(calls, ["gpt-original"])
+        finally:
+            release.set()
+        self.pump_until(lambda: not self.window.active)
+        saved = get_task(self.app, task)
+        self.assertEqual(self.window.tasks.get_children(), (task,))
+        self.assertEqual(len(saved.attempts), 2)
+        self.assertEqual(saved.task["prompt"], request)
+        self.assertEqual(saved.attempts[1]["reference_context"], saved.attempts[0]["reference_context"])
+        self.assertEqual(saved.attempts[1]["savi_world"], "@example/mutant")
+        self.assertFalse(saved.attempts[1]["final_answer"].startswith("/lock-in"))
+        self.window.retry_override.set("gpt-override")
+        self.window.retry_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        self.assertEqual(calls, ["gpt-original", "gpt-override"])
+        self.assertEqual(len(get_task(self.app, task).attempts), 3)
+
     def test_retry_recovers_misrouted_savi_prompt_under_same_task(self):
         workspace = self.app / ".astral" / "worlds" / "example" / "mutant"
         request = "The report mentions design.md. I need the next set of prompts for Savi, no lockins remaining."

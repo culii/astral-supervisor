@@ -15,11 +15,11 @@ import webbrowser
 from .codex_catalog import available_models, cached_models
 from .models import retry_model
 from .storage import active_world, list_tasks, requested_model_label
-from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task, retry, retry_block_reason
+from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
 from .usage import UsageTab
-from .objectives import can_resume_spawn, objective
 from .runner import run_codex
-from .savi import PROMPT_SEPARATOR, lock_in_balance, record_handoff, save_lock_in_balance, savi_route
+from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
+from .replay import replay_block_reason, replay_task
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
@@ -395,8 +395,8 @@ class AstralWindow:
         self.retry_label.grid(row=1, column=0, sticky="w", padx=(0, 6))
         self.retry_entry = ttk.Entry(self.retry_bar, textvariable=self.retry_override, width=14)
         self.retry_entry.grid(row=1, column=1, sticky="ew", padx=(0, 6))
-        self.retry_button = ttk.Button(self.retry_bar, text="Retry", command=self.submit_retry)
-        self.retry_button.grid(row=1, column=2, sticky="e")
+        self.retry_button = ttk.Button(self.retry_bar, text="Re-attempt task", command=self.submit_retry)
+        self.retry_button.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
         self.retry_bar.grid_remove()
         tabs = self.result_tabs = ttk.Notebook(panel)
         tabs.grid(row=5, column=0, columnspan=2, sticky="nsew")
@@ -417,14 +417,7 @@ class AstralWindow:
     def submit_retry(self):
         if self.history is None or self.active:
             return
-        if can_resume_spawn(self.app_root, self.history):
-            task = self.history.task
-            latest = self.history.attempts[-1]
-            handoff = not latest["diff"] and savi_route(task["prompt"], latest["savi_world"])
-            self.start_worker("Preparing the saved Savi handoff…" if handoff else "Resuming Spawn inspection…",
-                              self.resume_spawn, task["task_id"], task["prompt"])
-            return
-        blocked = retry_block_reason(self.history)
+        blocked = replay_block_reason(self.history)
         if blocked:
             self.status.set(blocked)
             return
@@ -432,7 +425,7 @@ class AstralWindow:
             return
         task_id = self.history.task["task_id"]
         override = self.retry_override.get() or None
-        self.start_worker("Checking the saved task before retry…", self.run_retry, task_id, override)
+        self.start_worker("Re-attempting the saved request…", self.run_saved_task, task_id, override)
 
     def start_worker(self, status, operation, *args):
         self.active = True
@@ -566,7 +559,7 @@ class AstralWindow:
             prompts = self.savi_brief.split(PROMPT_SEPARATOR)
             index = self.savi_prompt_index
             self.root.clipboard_clear()
-            self.root.clipboard_append(prompts[index])
+            self.root.clipboard_append(available_prompt(self.app_root, prompts[index]))
             self.status.set(f"Savi prompt {index + 1} of {len(prompts)} copied.")
             self.savi_prompt_index = (index + 1) % len(prompts)
             if len(prompts) > 1:
@@ -643,23 +636,16 @@ class AstralWindow:
     def started(self, task_id: str):
         self.events.put(("running", task_id))
 
-    def run_retry(self, task_id: str, override: str | None) -> str:
-        retry(self.app_root, task_id, timeout=600, runner=self.runner, model=override, on_started=self.started)
-        return task_id
-
-    def resume_spawn(self, task_id, request):
-        history = get_task(self.app_root, task_id)
-        latest = history.attempts[-1]
-        if (latest["objective_stage"] == "Inspect" and not latest["diff"]
-                and (reason := savi_route(request, latest["savi_world"]))):
-            return record_handoff(
-                self.app_root, None, request, reason, latest["savi_world"],
-                lambda message: self.events.put(("stage", message)), writer=self.savi_writer,
-                task_id=task_id, documents=latest["reference_context"] or "",
-                conversation=latest["conversation_context"] or "", on_started=self.started,
-            )
-        return objective(self.app_root, None, request, self.objective_runner, task_id=task_id, resume=True,
-                         notify=lambda message: self.events.put(("stage", message)), on_started=self.started)
+    def run_saved_task(self, task_id, override):
+        result = replay_task(
+            self.app_root, task_id, edit_runner=self.runner, objective_runner=self.objective_runner,
+            savi_writer=self.savi_writer, override=override, on_started=self.started,
+            notify=lambda message: self.events.put(("stage", message)),
+        )
+        latest = get_task(self.app_root, task_id).attempts[-1]
+        if latest["outcome"] == "handoff_recommended":
+            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"])))
+        return result
 
     def run_in_worker(self, operation, *args):
         try:
@@ -917,34 +903,27 @@ class AstralWindow:
 
     def update_retry_controls(self):
         self.retry_button.configure(state="disabled")
-        if self.history is not None and can_resume_spawn(self.app_root, self.history):
-            task, latest = self.history.task, self.history.attempts[-1]
-            self.retry_info.set("Prepare saved Savi handoff" if not latest["diff"] and savi_route(
-                task["prompt"], latest["savi_world"]) else "Resume saved Spawn inspection")
-            self.retry_bar.grid()
-            self.retry_label.grid_remove()
-            self.retry_entry.grid_remove()
-            self.retry_button.grid()
-            self.retry_button.configure(state="disabled" if self.active else "normal")
-            return
-        if self.history is None or self.history.task["expect_file"] is None:
+        if self.history is None:
             self.retry_bar.grid_remove()
             return
         latest = self.history.attempts[-1]
-        if latest["outcome"] == "success":
-            self.retry_bar.grid_remove()
-            return
-        reason = retry_block_reason(self.history)
+        reason = replay_block_reason(self.history)
         self.retry_bar.grid()
         if reason:
             self.retry_info.set(reason)
-            for control in (self.retry_label, self.retry_entry, self.retry_button):
+            for control in (self.retry_label, self.retry_entry):
                 control.grid_remove()
+            self.retry_button.grid()
         else:
             model = retry_model(None, latest["requested_model"], latest["number"])
-            self.retry_info.set(f"Retry model: {model.label} from attempt {latest['number']}")
+            editable_model = self.history.task["expect_file"] is not None or latest["objective_stage"] == "Savi handoff"
+            self.retry_info.set(f"Retry model: {model.label} from attempt {latest['number']}" if editable_model else
+                                "Re-attempt the saved request and context.")
             for control in (self.retry_label, self.retry_entry, self.retry_button):
                 control.grid()
+            if not editable_model:
+                self.retry_label.grid_remove()
+                self.retry_entry.grid_remove()
             state = "disabled" if self.active else "normal"
             self.retry_entry.configure(state=state)
             self.retry_button.configure(state=state)

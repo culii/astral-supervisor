@@ -34,7 +34,7 @@ STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
 
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
               connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=(),
-              conversation="", documents=""):
+              conversation="", documents="", reattempt=False):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
@@ -49,7 +49,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
+        if reattempt and history and history.attempts[-1]["outcome"] == "running":
+            raise ValueError("Another attempt for this task is already running.")
         prior_outcome = "blocked" if resume else "needs_clarification"
+        if reattempt and history:
+            prior_outcome = history.attempts[-1]["outcome"]
         if not history or history.attempts[-1]["outcome"] != prior_outcome:
             raise ValueError("This objective is no longer waiting for clarification.")
         if resume and not can_resume_spawn(app, history):
@@ -58,7 +62,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         if not documents:
             documents = history.attempts[-1]["reference_context"] or ""
         project = history.task["workspace"]
-        if resume:
+        if resume or reattempt:
             request = history.task["prompt"]
         else:
             clarification = request
@@ -68,6 +72,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     files = FILE.findall(request)
     relative = files[0] if len(files) == 1 else None
     needs_workspace = not answer or relative or re.search(r"\b(this|our|repo|project|codebase)\b", request, re.I)
+    if reattempt and not needs_workspace and Path(project or app).resolve() == Path(app).resolve():
+        project = None
     if not project and needs_workspace:
         worlds = (set(WORLD.findall(request.lower())) or
                   set(WORLD.findall(connection_context or "")) or saved_worlds() or discover_worlds())
@@ -108,7 +114,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     supervisor = supervisor if not local_spacing else None
     catalog = available_models() if runner is run_codex and not local_spacing else ()
     reference = None
-    last_stage = first + 2 if resume else 3
+    last_stage = first + 2 if resume or reattempt else 3
     consumers = set()
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
@@ -134,7 +140,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if number == 1:
                     db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
                                (task_id, str(workspace), request))
-                elif (clarification or resume) and number == first:
+                elif (clarification or resume or reattempt) and number == first:
                     db.execute("BEGIN IMMEDIATE")
                     latest = db.execute("SELECT number, outcome FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
                                         (task_id,)).fetchone()

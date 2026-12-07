@@ -83,11 +83,20 @@ task to inspect each attempt’s verification, answer, and diff. The UI uses the
 same Astral history as the command line.
 
 The history shows each task’s project, latest status, and last update in UTC.
-Select a failed or incomplete edit and use **Retry** to run the saved request
+Select a failed or incomplete edit and use **Re-attempt task** to run the saved request
 and verification rule again. Leave the model override blank to reuse the
 previous selection. Each retry appears as a new attempt under the original
 task. Explicit sandbox startup and approval failures appear in the saved
 diagnostic alongside the Git verification result.
+
+In **Tasks**, select a task and choose **Re-attempt task** below its timeline.
+Savi briefs, objective workflows and smoke tests can create another numbered
+attempt under the same task ID. The original request and saved references are
+reused. Eligible verified edits use the existing retry checks. The button
+shows a blocking reason for active attempts or records that cannot be replayed.
+Savi and edit retries reuse the previous model unless an override is entered.
+When the creator reports zero Lock-ins, briefs and clipboard copies use regular
+prompts, including when an older saved brief was prepared with a Lock-in.
 
 **Agents → Agents & Usage** shows the configured Codex routes and reported tokens for
 each saved attempt, including failures and retries. Select a row to see its

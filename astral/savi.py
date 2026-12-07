@@ -24,6 +24,12 @@ SOURCE_DEPENDENCY = re.compile(
     r"\b(?:attached|uploaded|supplied)\s+(?:reference\s+)?(?:file|document)s?\b"
     r"|\b(?:read|see|consult|refer to)\s+(?:the\s+)?(?:design|reference)\s+(?:file|document|notes)\b", re.I,
 )
+NO_LOCK_INS = re.compile(
+    r"\b(?:no|zero|0)\s+lock[ -]?ins?\s+(?:left|remaining)\b"
+    r"|\b(?:don't|dont|do not)\s+have\s+(?:any\s+)?lock[ -]?ins?\b"
+    r"|\b(?:have|got)\s+(?:no|zero|0)\s+lock[ -]?ins?\b"
+    r"|\b(?:out of|run out of|ran out of)\s+lock[ -]?ins?\b", re.I,
+)
 IMAGE_REQUEST = re.compile(
     r"\b(?:and\s+)?(?:generate|create|make|provide|include|add|draw)\s+(?:\w+\s+){0,4}"
     r"(?:refer[ea]nce image|concept image|visual refer[ea]nce)\b", re.I,
@@ -260,6 +266,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "the supplied game design and previous context. Initial game foundations, important first builds, "
         "or substantial connected systems are candidates. Small polish usually uses a regular prompt. "
         "Return lock_in as an object with recommended (boolean) and reason (string). "
+        "When the reported balance is zero, use ordinary bite-sized prompts, one focused change and its "
+        "checks per prompt. Aim for at most 1600 characters per ordinary prompt. Treat mentions of past "
+        "Lock-ins and complaints about previous prompts as history, not instructions to start one. "
         "Astral adds the /lock-in prefix when appropriate. Do not add it yourself. "
         "Return valid JSON only with keys prompts (array of 1-3 nonempty strings directed to Savi), "
         "image_prompts, references, and lock_in. "
@@ -346,16 +355,27 @@ def render_references(app, task_id, plans):
 
 
 def lock_in_choice(request, context, balance, proposed=None):
-    mentioned = bool(re.search(r"\block[ -]?ins?\b", request, re.I))
-    decline = mentioned and bool(re.search(r"\b(?:no|not|without|avoid|don't|do not|skip)\b", request, re.I))
+    request = request.replace("’", "'")
+    if balance is not None and balance.remaining == 0:
+        return False, f"@{balance.account} last reported 0 Lock-ins remaining. Prepared regular prompts."
+    decline = NO_LOCK_INS.search(request) or re.search(
+        r"\b(?:without|no)\s+(?:(?:a|any)\s+)?lock[ -]?ins?\b"
+        r"|\b(?:don't|dont|do not|never|avoid|skip)\s+(?:(?:use|using|a|any)\s+){0,2}lock[ -]?ins?\b",
+        request, re.I,
+    )
     if decline:
         return False, "Using regular prompts as requested."
-    explicit = mentioned
+    explicit = bool(re.search(
+        r"\b(?:use|start|activate|prepare|make|needs? to be|should be|want|need|would like)"
+        r"(?:\s+\w+){0,5}\s+lock[ -]?in\b", request, re.I,
+    ))
     substantial = bool(re.search(r"\b(?:from scratch|first (?:prompt|build)|new game|foundation|overhaul|"
                                  r"full redesign|initial (?:build|game)|cross-system)\b", request + context, re.I))
     if isinstance(proposed, dict) and proposed.get("recommended") is True:
         substantial = True
     if explicit:
+        if balance is None:
+            return False, "Lock In requested, but the remaining balance is unknown. Prepared regular prompts."
         return True, "Lock In requested for the first prompt. Confirm availability in Spawn before starting it."
     if substantial:
         detail = proposed.get("reason") if isinstance(proposed, dict) else None
@@ -368,8 +388,18 @@ def lock_in_choice(request, context, balance, proposed=None):
     return False, "A regular Savi prompt fits this focused change."
 
 
+def available_prompt(app, prompt):
+    world = WORLD.search(prompt)
+    if world:
+        creator = world[0][1:].split("/", 1)[0]
+        balance = lock_in_balance(app, creator)
+        if balance is not None and balance.remaining == 0:
+            return re.sub(r"^\s*/lock-in\s+", "", prompt, flags=re.I)
+    return prompt
+
+
 def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
-                   references=(), task_id=None, documents="", conversation="", on_started=None):
+                   references=(), task_id=None, documents="", conversation="", on_started=None, selection=None):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or "")) or saved_worlds())
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
@@ -379,11 +409,14 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     scope, image_requested = build_scope(request)
     creator = target[1:].split("/", 1)[0].lower() if WORLD.fullmatch(target) else None
     balance = lock_in_balance(app, creator) if creator else None
-    if creator and re.search(r"\b(?:no|zero|0)\s+lock[ -]?ins?\s+(?:left|remaining)\b", request, re.I):
+    if creator and NO_LOCK_INS.search(request.replace("’", "'")):
         save_lock_in_balance(app, creator, 0)
         balance = lock_in_balance(app, creator)
-    model = load_models(app)[0] if writer else None
-    selection = ModelSelection(model, reason)
+    if selection is None:
+        model = load_models(app)[0] if writer else None
+        selection = ModelSelection(model, reason)
+    else:
+        model = selection.model_id
     documents = documents or reference_context(references)
     with closing(connect(app, create=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")

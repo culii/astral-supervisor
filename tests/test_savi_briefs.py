@@ -5,11 +5,35 @@ import unittest
 
 from astral.references import Reference
 from astral.runner import ProcessResult
-from astral.savi import draft_handoff, record_handoff
+from astral.savi import LockInBalance, available_prompt, draft_handoff, lock_in_choice, record_handoff, save_lock_in_balance
 from astral.tasks import get_task
 
 
 class SelfContainedBriefTests(unittest.TestCase):
+    def test_zero_balance_overrides_explicit_requests_history_and_model_recommendation(self):
+        balance = LockInBalance("example", 0, "2026-01-01")
+        for request in ("Use a lockin", "I dont have any lockins left but you gave me a lockin prompt",
+                        "I don't have any lockins left", "I don’t have any lockins left",
+                        "I only used the first Lock In", "Prepare the next milestone"):
+            with self.subTest(request=request):
+                use, diagnostic = lock_in_choice(request, "An important first build", balance,
+                                                 {"recommended": True, "reason": "Complex task"})
+                self.assertFalse(use)
+                self.assertIn("0 Lock-ins", diagnostic)
+        positive = LockInBalance("example", 1, "2026-01-01")
+        self.assertFalse(lock_in_choice("Savi finished her first lockin", "", positive)[0])
+        self.assertTrue(lock_in_choice("Use a lockin", "", positive)[0])
+
+    def test_copying_old_prompt_uses_current_account_balance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            prompt = "/lock-in Target world: @example/mutant\nSavi, build the encounter."
+            save_lock_in_balance(app, "example", 1)
+            self.assertEqual(available_prompt(app, prompt), prompt)
+            save_lock_in_balance(app, "example", 0)
+            self.assertEqual(available_prompt(app, prompt), prompt.removeprefix("/lock-in "))
+            other = prompt.replace("@example/mutant", "@other/world")
+            self.assertEqual(available_prompt(app, other), other)
     def test_drafting_launch_failure_is_saved_as_failure_without_echoing_request(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)

@@ -7,7 +7,7 @@ import subprocess
 import tkinter as tk
 from tkinter import ttk
 
-from .savi import PROMPT_SEPARATOR, lock_in_balance, saved_handoffs
+from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, saved_handoffs
 from .image_clipboard import copy_image, open_image_preview, preview_image
 from .spawn import CREDENTIAL, saved_links
 
@@ -169,13 +169,13 @@ class SpawnPanel(ttk.Frame):
 
     def show_prompt(self, _event=None):
         index = self.prompt_picker.current()
-        self.set_text(self.prompt, self.prompts[index] if index >= 0 else "")
+        self.set_text(self.prompt, available_prompt(self.app, self.prompts[index]) if index >= 0 else "")
         self.copy_prompt.configure(state="normal" if index >= 0 else "disabled")
 
     def copy_selected_prompt(self):
         index = self.prompt_picker.current()
         if index >= 0:
-            self.copy(self.prompts[index], f"Savi prompt {index + 1} copied. Paste it in Savi chat.")
+            self.copy(available_prompt(self.app, self.prompts[index]), f"Savi prompt {index + 1} copied. Paste it in Savi chat.")
 
     def show_references(self):
         previous = self.preview_path
