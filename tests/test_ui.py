@@ -470,6 +470,34 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.settings_page.everyday.get(), "")
         self.assertEqual(self.window.usage_tab.header_model.get(), "Astra (Default)")
 
+    def test_worker_dropdowns_use_discovery_save_clear_and_reopen(self):
+        from astral.models import load_models
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.window.show_page(settings)
+        catalog = ("gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra")
+        with patch("astral.settings_panel.cached_models", return_value=catalog):
+            settings.refresh_choices()
+            self.assertEqual(tuple(settings.everyday_picker["values"]), ("", *catalog))
+            self.assertEqual(tuple(settings.stronger_picker["values"]), ("", *catalog))
+            settings.everyday_picker.current(1)
+            settings.stronger_picker.current(3)
+            settings.save_button.invoke()
+            self.assertEqual(load_models(self.app), (catalog[0], catalog[2]))
+            settings.everyday.set("unsaved-draft")
+            settings.refresh_choices()
+            self.assertEqual(settings.everyday.get(), "unsaved-draft")
+            settings.discard()
+        self.destroy()
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.assertEqual(settings.everyday.get(), catalog[0])
+        self.assertEqual(settings.stronger.get(), catalog[2])
+        settings.everyday_picker.current(0)
+        settings.stronger_picker.current(0)
+        settings.save()
+        self.assertEqual(load_models(self.app), (None, None))
+
     def test_command_centre_can_copy_the_saved_savi_brief(self):
         self.open_window(self.fail)
         self.window.objective_runner = self.fail
@@ -769,6 +797,38 @@ class DesktopTests(unittest.TestCase):
             usage.open_selected()
             self.assertEqual(self.window.tasks.selection(), ("task",))
             self.assertEqual(self.window.attempts.selection(), ("1",))
+
+    def test_agents_routing_and_model_details_are_visible_at_both_sizes(self):
+        self.open_window(self.fail)
+        usage = self.open_usage()
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id,workspace,prompt) VALUES ('route',?,'Fixture')", (str(self.repo),))
+            db.execute("""INSERT INTO attempts(task_id,number,started_at,outcome,model_provider,
+                          requested_model,actual_model,model_reason,objective_stage)
+                          VALUES ('route',1,'2026-01-01','success','Codex','chosen','reported',
+                                  'Explicit direct execution.','Edit')""")
+        with patch("astral.usage.cached_models", return_value=()):
+            usage.refresh()
+        self.root.update()
+        self.assertEqual(usage.table.selection(), ("route:1",))
+        self.assertIn("Requested: chosen · Reported: reported", usage.detail.get())
+        self.assertIn("Explicit direct execution", usage.detail.get())
+        self.assertIn("takes priority over Savi", usage.routing_text.get("1.0", "end"))
+        for size in ("1220x850", "900x730"):
+            self.root.deiconify()
+            self.root.geometry(size)
+            self.root.update()
+            self.assertTrue(usage.routing_text.winfo_ismapped())
+            self.assertGreater(usage.routing_text.winfo_width(), 140)
+            self.assertGreater(usage.table.winfo_height(), 70)
+            for column in ("provider", "requested", "reported"):
+                x, y, width, height = usage.table.bbox("route:1", column)
+                self.assertLessEqual(x + width, usage.table.winfo_width())
+            self.assertLessEqual(usage.routing_text.winfo_rootx() + usage.routing_text.winfo_width(),
+                                 self.root.winfo_rootx() + self.root.winfo_width())
+        usage.table.selection_set("route:1")
+        usage.open_selected()
+        self.assertEqual(self.window.attempts.selection(), ("1",))
 
     def test_load_existing_history_run_fake_edit_and_reopen(self):
         def seed_smoke(root, prompt, last_message, timeout):

@@ -164,6 +164,10 @@ def saved_handoffs(app):
 
 
 def savi_route(request, connection_context, *, use_saved_world=False):
+    from .routing import direct_execution
+
+    if direct_execution(request):
+        return None
     text = re.sub(r'''"[^"]*"|'[^']*'|`[^`]*`''', "", request.lower())
     if re.search(r"\b(?:without|avoid|do not|don't|never)\b.{0,40}\bsavi\b", text):
         return None

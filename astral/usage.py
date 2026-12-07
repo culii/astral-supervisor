@@ -10,6 +10,7 @@ from .models import ModelSettingsError, load_models
 from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor, provider_availability
 from .codex_catalog import cached_models
 from .storage import list_attempts
+from .routing import route_report
 
 
 UNKNOWN = "Unknown"
@@ -75,11 +76,12 @@ class UsageTab(ttk.Frame):
         self.columnconfigure(0, weight=1, uniform="usage_summary")
         self.columnconfigure(1, weight=1, uniform="usage_summary")
         self.rowconfigure(1, weight=1)
-        top = ttk.Notebook(self)
+        top = ttk.Notebook(self, height=190)
         top.grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, 10))
         workforce = ttk.Frame(top, padding=12)
         top.add(workforce, text="Provider workforce")
         workforce.columnconfigure(0, weight=1)
+        workforce.columnconfigure(3, weight=1)
         workforce.rowconfigure(1, weight=1)
         ttk.Label(workforce, text="Models and evidence", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(workforce, text="Refresh discovery", command=refresh_catalog,
@@ -88,15 +90,28 @@ class UsageTab(ttk.Frame):
         self.workforce.heading("#0", text="Provider / model")
         self.workforce.heading("evidence", text="Evidence")
         self.workforce.heading("value", text="Role / detail")
-        self.workforce.column("#0", width=175, minwidth=120)
-        self.workforce.column("evidence", width=165, minwidth=120)
-        self.workforce.column("value", width=240, minwidth=160)
+        self.workforce.column("#0", width=115, minwidth=90)
+        self.workforce.column("evidence", width=115, minwidth=80)
+        self.workforce.column("value", width=145, minwidth=100)
         self.workforce.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(6, 0))
         scroll = ttk.Scrollbar(workforce, orient="vertical", command=self.workforce.yview)
         scroll.grid(row=1, column=2, sticky="ns")
         self.workforce.configure(yscrollcommand=scroll.set)
+        policy = ttk.Frame(workforce, padding=(12, 0, 0, 0))
+        policy.grid(row=0, column=3, rowspan=2, sticky="nsew")
+        policy.columnconfigure(0, weight=1)
+        policy.rowconfigure(1, weight=1)
+        ttk.Label(policy, text="Active routing rules", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        self.routing_text = tk.Text(policy, height=10, width=35, wrap="word", state="disabled",
+                                    background="#101827", foreground="#e6e9f2", borderwidth=0,
+                                    padx=8, pady=6)
+        self.routing_text.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
+        policy_scroll = ttk.Scrollbar(policy, command=self.routing_text.yview)
+        policy_scroll.grid(row=1, column=1, sticky="ns")
+        self.routing_text.configure(yscrollcommand=policy_scroll.set)
         preferences = ttk.Frame(top)
         top.add(preferences, text="Routing preferences & totals")
+        top.bind("<<NotebookTabChanged>>", lambda _: top.configure(height=190 if top.index("current") == 0 else 345))
         preferences.columnconfigure(0, weight=1, uniform="preferences")
         preferences.columnconfigure(1, weight=1, uniform="preferences")
         routes = ttk.Frame(preferences, padding=12)
@@ -121,16 +136,25 @@ class UsageTab(ttk.Frame):
         panel.grid(row=1, column=0, columnspan=2, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
-        ttk.Label(panel, text="Recent usage", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(panel, text="Task models & reported usage", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(panel, text="Refresh", command=self.refresh).grid(row=0, column=1, sticky="e")
         self.build_table(panel)
-        detail = ttk.Label(panel, textvariable=self.detail, justify="left")
-        detail.grid(
-            row=3, column=0, sticky="w", pady=(8, 0)
-        )
+        detail_frame = ttk.Frame(panel)
+        detail_frame.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        detail = tk.Text(detail_frame, height=6, width=40, wrap="word", state="disabled",
+                         background="#101827", foreground="#e6e9f2", borderwidth=0)
+        detail_scroll = ttk.Scrollbar(detail_frame, command=detail.yview)
+        detail_scroll.pack(side="right", fill="y")
+        detail.configure(yscrollcommand=detail_scroll.set)
+        detail.pack(fill="x", expand=True)
+        def update_detail(*_):
+            detail.configure(state="normal")
+            detail.delete("1.0", "end")
+            detail.insert("1.0", self.detail.get())
+            detail.configure(state="disabled")
+        self.detail.trace_add("write", update_detail)
         self.open_button = ttk.Button(panel, text="Open task & attempt", command=self.open_selected)
         self.open_button.grid(row=3, column=1, sticky="se", padx=(8, 0))
-        panel.bind("<Configure>", lambda event: detail.configure(wraplength=max(100, event.width - 200)))
         self.selection_changed()
 
     def build_supervisor(self, parent):
@@ -262,13 +286,14 @@ class UsageTab(ttk.Frame):
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         columns = (
-            ("time", "Started (UTC)", 146),
-            ("task", "Task ID", 218),
-            ("attempt", "Attempt", 64),
-            ("status", "Status", 105),
             ("provider", "Provider", 105),
             ("requested", "Requested model", 130),
             ("reported", "Reported model", 120),
+            ("stage", "Stage", 100),
+            ("status", "Status", 105),
+            ("attempt", "Attempt", 64),
+            ("task", "Task ID", 218),
+            ("time", "Started (UTC)", 146),
             ("reason", "Selection reason", 160),
             ("input", "Input tokens", 90),
             ("output", "Output tokens", 94),
@@ -293,6 +318,14 @@ class UsageTab(ttk.Frame):
         self.table.bind("<Return>", self.open_selected)
 
     def refresh(self):
+        try:
+            policy = route_report(self.app_root, self.discovered.get("codex") or ())
+        except (ValueError, OSError) as error:
+            policy = f"Routing settings unavailable. {error}"
+        self.routing_text.configure(state="normal")
+        self.routing_text.delete("1.0", "end")
+        self.routing_text.insert("1.0", policy)
+        self.routing_text.configure(state="disabled")
         try:
             everyday, stronger = load_models(self.app_root)
         except ModelSettingsError as error:
@@ -335,8 +368,9 @@ class UsageTab(ttk.Frame):
             if attempt["objective_stage"] == "Spawn dev":
                 requested = "Git deployment"
             self.table.insert("", "end", iid=row_id, values=(
-                attempt["started_at"][:19].replace("T", " "), attempt["task_id"],
-                attempt["number"], attempt["outcome"], attempt_provider(attempt)[0], requested, attempt["actual_model"] or UNKNOWN,
+                attempt_provider(attempt)[0], requested, attempt["actual_model"] or UNKNOWN,
+                attempt["objective_stage"] or UNKNOWN, attempt["outcome"], attempt["number"], attempt["task_id"],
+                attempt["started_at"][:19].replace("T", " "),
                 attempt["model_reason"] or UNKNOWN, tokens.get(INPUT_TOKENS, UNKNOWN),
                 tokens.get(OUTPUT_TOKENS, UNKNOWN),
             ))
@@ -349,6 +383,8 @@ class UsageTab(ttk.Frame):
         if selected and selected[0] in self.rows:
             self.table.selection_set(selected[0])
             self.table.see(selected[0])
+        elif self.rows:
+            self.table.selection_set(next(iter(self.rows)))
         self.selection_changed()
 
     def selection_changed(self, _event=None):
@@ -359,6 +395,7 @@ class UsageTab(ttk.Frame):
             return
         attempt, tokens = self.rows[selected[0]]
         self.detail.set(
+            f"Task {attempt['task_id']} · Attempt {attempt['number']} · {attempt['objective_stage'] or UNKNOWN}\n"
             f"Provider: {attempt_provider(attempt)[0]} · {attempt_provider(attempt)[1]}\n"
             f"Requested: {self.table.set(selected[0], 'requested')} · Reported: {attempt['actual_model'] or UNKNOWN}\n"
             f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"

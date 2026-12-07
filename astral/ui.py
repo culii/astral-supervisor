@@ -241,7 +241,7 @@ class AstralWindow:
         self.spawn_page = SpawnPanel(content, app_root, self.open_saved_attempt, self.update_lock_ins,
                                      self.copy_to_clipboard, text_area, set_text,
                                      selected_world=self.spawn_context, select_world=self.select_spawn_world)
-        self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor)
+        self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor, self.check_models)
         self.usage_tab.bind("<<SupervisorSaved>>", lambda _: self.settings_page.discard())
         destinations = {
             self.command: ("Overview", "Command Centre"),
@@ -670,6 +670,7 @@ class AstralWindow:
                 if event == "catalog":
                     self.usage_tab.catalog.set(value)
                     self.usage_tab.update_discovery("codex", cached_models())
+                    self.settings_page.refresh_choices()
                 elif event == "stage":
                     self.workflow.set(value)
                 elif event == "savi_brief":

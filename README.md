@@ -112,11 +112,23 @@ the original result. The totals include reported values, and the missing-data
 count includes attempts without an input or output count.
 The provider workforce groups configured preferences, discovered models, and
 models reported by saved runs. **Refresh discovery** uses Codex's model catalog.
+The main Agents view shows **Active routing rules** alongside the workforce.
+Provider, requested model, reported model, and stage are the first usage columns.
+The newest attempt is selected initially so its full decision is visible below.
+An explicit request for Astral or Codex to do the work bypasses the automatic
+Savi handoff, including a follow-up saying to do the work yourself.
+Codex model reporting reads lifecycle events and, when available, the matching
+run's local turn metadata. A missing report stays **Unknown**; historical model
+choices are never reconstructed from current preferences.
 The **Routing preferences & totals** tab contains supervisor controls and usage
 totals. Provider availability describes local CLI evidence and discovery results.
 
 **Settings** edits the supervisor provider and model plus the everyday and stronger
 Codex worker preferences. **Save changes** validates the whole form.
+Both worker dropdowns use the discovered Codex catalog. **Refresh available
+models** updates it without inference. You can also type a verified ID, or clear
+the field to remove the preference. The optional stronger preference currently
+applies to CLI `run --complex`; objective inspection and review use the supervisor.
 **Discard unsaved edits** restores saved values. The saved behavior panel uses
 the execution routing rules and cached model discovery. Changes apply to the
 next task or retry. A running objective keeps its settings for all remaining

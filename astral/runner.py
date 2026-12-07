@@ -121,6 +121,13 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | 
         if not isinstance(event, dict):
             continue
         event_type = event.get("type")
+        if event_type in ("thread.started", "turn.started", "turn.completed"):
+            reported = event.get("actual_model", event.get("model"))
+            if reported is not None:
+                try:
+                    actual_model = model_id(reported)
+                except ValueError:
+                    pass
         if event_type in ("error", "turn.failed"):
             error = event.get("error", event)
             if isinstance(error, dict):
@@ -152,6 +159,46 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | 
             if numeric_counts:
                 usage = numeric_counts
     return usage, actual_model, rejected, tool_failure
+
+
+def session_model(stdout, home=None):
+    """Read model metadata only for the thread started by this subprocess.
+
+    Some Codex exec versions omit the model in JSON completion events but
+    report it in their own turn_context. Never copy raw session data to history.
+    """
+    threads = set()
+    for line in stdout:
+        try:
+            event = json.loads(line)
+            if isinstance(event, dict) and event.get("type") == "thread.started":
+                identifier = event.get("thread_id")
+                if isinstance(identifier, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", identifier):
+                    threads.add(identifier)
+        except (ValueError, RecursionError):
+            continue
+    if len(threads) != 1:
+        return None
+    root = Path(home or os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    try:
+        paths = list(root.glob(f"*/*/*/*{next(iter(threads))}.jsonl"))
+        if len(paths) != 1:
+            return None
+        with paths[0].open("r", encoding="utf-8") as stream:
+            lines = stream.read(4 * 1024 * 1024).splitlines()
+        reported = None
+        for line in lines:
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get("type") == "turn_context":
+                    payload = event.get("payload")
+                    if isinstance(payload, dict) and payload.get("model") is not None:
+                        reported = model_id(payload["model"])
+            except (ValueError, RecursionError):
+                continue
+        return reported
+    except (OSError, ValueError):
+        return None
 
 
 def run_codex(
@@ -203,6 +250,9 @@ def run_codex(
 
         stdout.seek(0)
         usage, actual_model, rejected, tool_failure = read_events(stdout)
+        if actual_model is None:
+            stdout.seek(0)
+            actual_model = session_model(stdout)
         check_model_error = process.returncode != 0 and not timed_out
         stderr.seek(0)
         for line in stderr:

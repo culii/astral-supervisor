@@ -130,6 +130,26 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(usage)
         self.assertIsNone(tool_failure)
 
+    def test_model_metadata_is_read_from_lifecycle_events_and_matching_session_only(self):
+        from astral.runner import session_model
+        events = io.BytesIO(b'{"type":"thread.started","model":"gpt-reported"}\n'
+                            b'{"type":"item.completed","item":{"model":"invented"}}\n'
+                            b'{"type":"turn.completed","usage":{"output_tokens":0}}\n')
+        self.assertEqual(read_events(events)[1], "gpt-reported")
+        identifier = "01234567-1234-1234-1234-012345678901"
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            session = home / "sessions/2026/12/07" / f"rollout-fixture-{identifier}.jsonl"
+            session.parent.mkdir(parents=True)
+            session.write_text('{"type":"response_item","payload":{"model":"fake","text":"private"}}\n'
+                               '{"type":"turn_context","payload":{"model":"gpt-session"}}\n')
+            event = ('{"type":"thread.started","thread_id":"' + identifier + '"}\n').encode()
+            self.assertEqual(session_model(io.BytesIO(event), home), "gpt-session")
+            self.assertIsNone(session_model(io.BytesIO(b'{"type":"thread.started","thread_id":"../secret"}\n'), home))
+            self.assertIsNone(session_model(io.BytesIO(b'{}\n'), home))
+            session.unlink()
+            self.assertIsNone(session_model(io.BytesIO(event), home))
+
     def test_recognizes_tool_error_events_but_not_assistant_text_or_generic_failures(self):
         data = io.BytesIO(
             b'{"type":"item.completed","item":{"type":"agent_message",'

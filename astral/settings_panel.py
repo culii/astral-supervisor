@@ -9,7 +9,7 @@ from .settings import execution_preview, load_execution, save_execution
 
 
 class SettingsPanel(ttk.Frame):
-    def __init__(self, parent, app, changed):
+    def __init__(self, parent, app, changed, refresh_catalog=None):
         super().__init__(parent, style="App.TFrame")
         self.app, self.changed = app, changed
         self.provider = tk.StringVar(self)
@@ -24,6 +24,7 @@ class SettingsPanel(ttk.Frame):
         form = ttk.Frame(self, padding=16)
         form.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
         form.columnconfigure(0, weight=1)
+        self.pickers = {}
         ttk.Label(form, text="Execution preferences", style="Heading.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 12))
         for row, (label, variable, choices) in enumerate((
             ("Supervisor provider", self.provider, tuple(PROVIDERS)),
@@ -35,6 +36,14 @@ class SettingsPanel(ttk.Frame):
             picker = ttk.Combobox(form, textvariable=variable, values=choices or (),
                                   state="readonly" if choices else "normal")
             picker.grid(row=row * 2 + 2, column=0, sticky="ew")
+            self.pickers[str(variable)] = picker
+        self.everyday_picker = self.pickers[str(self.everyday)]
+        self.stronger_picker = self.pickers[str(self.stronger)]
+        self.provider.trace_add("write", lambda *_: self.refresh_choices())
+        self.catalog_status = tk.StringVar(self)
+        ttk.Label(form, textvariable=self.catalog_status, wraplength=280).grid(row=9, column=0, sticky="w", pady=(12, 4))
+        ttk.Button(form, text="Refresh available models", command=refresh_catalog,
+                   state="normal" if refresh_catalog else "disabled").grid(row=10, column=0, sticky="w")
         saved = ttk.Frame(self, padding=16)
         saved.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         ttk.Label(saved, text="Saved behavior", style="Heading.TLabel").pack(anchor="w")
@@ -52,6 +61,7 @@ class SettingsPanel(ttk.Frame):
         self.discard()
 
     def refresh(self):
+        self.refresh_choices()
         try:
             supervisor, models = load_execution(self.app)
         except (OSError, ValueError) as error:
@@ -59,6 +69,15 @@ class SettingsPanel(ttk.Frame):
             return None
         self.effective.set(execution_preview(supervisor, models, cached_models()))
         return supervisor, models
+
+    def refresh_choices(self):
+        models = cached_models()
+        for variable in (self.supervisor_model, self.everyday, self.stronger):
+            choices = models if variable is not self.supervisor_model or self.provider.get() == "codex" else ()
+            self.pickers[str(variable)].configure(values=tuple(dict.fromkeys(("", *choices, *([variable.get()] if variable.get() else [])))))
+        if hasattr(self, "catalog_status"):
+            self.catalog_status.set(f"{len(models)} discovered Codex models. Blank clears a preference."
+                                    if models else "No model catalog loaded. Refresh discovery or type a verified model ID. Blank clears a preference.")
 
     def discard(self):
         saved = self.refresh()

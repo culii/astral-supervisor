@@ -16,7 +16,7 @@ from astral.tasks import get_task
 
 class ObjectiveTests(unittest.TestCase):
     def exercise(self, request, *, shared=False, blocked=False, timed_out=False, supervisor=None,
-                 change_preferences=False):
+                 change_preferences=False, connection_context=None):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp)
             repo = app / "project"
@@ -55,7 +55,7 @@ class ObjectiveTests(unittest.TestCase):
                 save_supervisor(app, *supervisor)
             adapter = Provider("Claude Code", worker, "sonnet")
             with patch.dict(PROVIDERS, {"claude": adapter}):
-                task_id = objective(app, repo, request, runner=worker)
+                task_id = objective(app, repo, request, runner=worker, connection_context=connection_context)
             saved = get_task(app, task_id)
             self.assertEqual(saved.task["prompt"], request)
             self.assertEqual([a["objective_stage"] for a in saved.attempts], [c[0] for c in calls])
@@ -66,6 +66,13 @@ class ObjectiveTests(unittest.TestCase):
         self.assertEqual(calls, [("Edit", "daily")])
         self.assertEqual(attempts[-1]["outcome"], "success")
         self.assertIn("Python syntax", attempts[-1]["diagnostic"])
+
+    def test_explicit_astral_request_edits_instead_of_preparing_a_spawn_brief(self):
+        calls, attempts = self.exercise('Please change "Old" to "New" in button.py yourself.',
+                                        connection_context="@example/game")
+        self.assertEqual(calls, [("Inspect", DEFAULT_ASTRA), ("Edit", "daily")])
+        self.assertEqual(attempts[-1]["outcome"], "success")
+        self.assertIn("Savi handoff bypassed", attempts[0]["model_reason"])
 
     def test_shared_dependency(self):
         calls, attempts = self.exercise('Change "Old" to "New" in button.py', shared=True)

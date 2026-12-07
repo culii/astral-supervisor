@@ -21,6 +21,7 @@ from . import spawn_layout
 from .spawn_workspace import dev_world, discover_worlds, open_world, send_to_dev
 from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
+from .routing import direct_execution
 
 
 PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
@@ -98,6 +99,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         stage = "Edit"
     reason = {"Answer": "Information request.", "Edit": "One named file and a literal replacement.",
               "Inspect": "Inspect the workspace to resolve the scope."}[stage]
+    if direct_execution(request):
+        reason = "Direct execution requested; Savi handoff bypassed. " + reason
     if clarification:
         request = f"{history.task['prompt']}\nClarification: {clarification}"
     managed_world = spawn_layout.is_spawn_workspace(app, workspace)
