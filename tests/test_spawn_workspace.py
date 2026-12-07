@@ -10,6 +10,38 @@ from astral.spawn_workspace import CREDENTIAL_HELPER, clone_world, open_world, s
 
 
 class SpawnWorkspaceTests(unittest.TestCase):
+    def test_dev_push_accepts_only_the_verified_multi_file_set(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp).resolve()
+            checkout = app / ".astral/worlds/owner/world"
+            checkout.mkdir(parents=True)
+            for name in ("game.js", "warn.js"):
+                (checkout / name).write_text("before\n")
+            git(checkout, "init")
+            git(checkout, "remote", "add", "origin", "https://git.spawn.co/@owner/world.git")
+            git(checkout, "add", ".")
+            git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Initial")
+            base = git(checkout, "rev-parse", "HEAD").decode().strip()
+            for name in ("game.js", "warn.js"):
+                (checkout / name).write_text("after\n")
+            patch_text = git(checkout, "diff", *DIFF_FLAGS, "--binary", base, "--").decode()
+            remote_head = base
+
+            def transport(args, token, username):
+                nonlocal remote_head
+                if "push" in args:
+                    remote_head = args[-1].split(":")[0]
+                    for name in ("game.js", "warn.js"):
+                        self.assertEqual(git(checkout, "show", f"{remote_head}:{name}"), b"after\n")
+                return subprocess.CompletedProcess(args, 0, f"{remote_head}\trefs/heads/main\n".encode(), b"")
+
+            accounts = [("Codex", Identity("@@builder", {"@owner/world": "editor"}), app / "token")]
+            with patch("astral.spawn_workspace.verified_accounts", return_value=accounts), patch(
+                    "astral.spawn_workspace.spawn_git", side_effect=transport):
+                self.assertIn("Spawn dev updated", send_to_dev(
+                    app, checkout, ("game.js", "warn.js"), patch_text, base))
+
     def test_dev_push_sends_only_the_verified_commit_to_main(self):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp).resolve()

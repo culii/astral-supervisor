@@ -159,7 +159,10 @@ def dev_world(app, checkout):
 
 
 def send_to_dev(app, checkout, relative, patch, base):
-    """Push exactly the verified file to Spawn's dev branch using the linked account."""
+    """Push exactly the verified file set to Spawn's dev branch using the linked account."""
+    paths = (relative,) if isinstance(relative, str) else tuple(relative)
+    if not paths or len(paths) > 4 or len(set(paths)) != len(paths):
+        raise SpawnError("The verified dev edit needs one to four distinct files.")
     world = dev_world(app, checkout)
     if not world or not patch:
         raise SpawnError("A verified edit in a linked Spawn working copy is required.")
@@ -167,7 +170,7 @@ def send_to_dev(app, checkout, relative, patch, base):
     if git(checkout, "remote", "get-url", "--push", "origin").decode().strip() != remote:
         raise SpawnError("The working copy's push destination does not match Spawn.")
     if (git(checkout, "rev-parse", "HEAD").decode().strip() != base or
-            status(checkout) != {relative} or git(checkout, "diff", "--cached", "--name-only")):
+            status(checkout) != set(paths) or git(checkout, "diff", "--cached", "--name-only")):
         raise SpawnError("The working copy changed after verification. The dev push was skipped.")
     if git(checkout, "diff", *DIFF_FLAGS, "--binary", base, "--").decode("utf-8", "replace") != patch:
         raise SpawnError("The current diff differs from the verified edit. The dev push was skipped.")
@@ -190,7 +193,7 @@ def send_to_dev(app, checkout, relative, patch, base):
         raise SpawnError("Spawn dev has new changes. Sync the working copy before sending this edit.")
     git(checkout, "-c", f"user.name={username}", "-c", f"user.email={username}@users.noreply.invalid",
         "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}",
-        "--literal-pathspecs", "commit", "--only", "-m", f"Update {relative} for Spawn dev", "--", relative)
+        "--literal-pathspecs", "commit", "--only", "-m", "Update verified files for Spawn dev", "--", *paths)
     commit = git(checkout, "rev-parse", "HEAD").decode().strip()
     if (git(checkout, "rev-parse", "HEAD^").decode().strip() != base or
             git(checkout, "diff", *DIFF_FLAGS, "--binary", base, commit, "--").decode("utf-8", "replace") != patch):

@@ -23,7 +23,10 @@ PLAN_FORMAT = (
     "Astral validates the patch and hands it to a writable worker automatically. "
     "Do not claim implementation is blocked merely because this inspection stage is read-only. "
     "If a real user decision is needed, return a focused question in clarification_question and omit edit_plan. "
-    "If scope exceeds one file, explain that limit and the decision needed rather than inventing a patch. "
+    "For a coordinated change across 2-4 existing tracked source files, list all target paths in affected_files "
+    "and describe the implementation in remaining_work. Astral will give those files to a writable worker "
+    "and verify the resulting Git diff and syntax. Do not claim this scope is blocked by a one-file patch limit. "
+    "For wider or uncertain changes, explain what needs review instead of inventing a patch. "
     "Keep Player Mode checks in proposed_checks; never claim they ran without evidence."
 )
 

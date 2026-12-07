@@ -25,11 +25,14 @@ from .routing import WorkRoute, choose_work_route, project_work_route, direct_ex
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
 from .presentation import task_result
+from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_syntax
 
 
 PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
 FILE = re.compile(r"[\w./-]+\.(?:md|txt|py|html|css|js|ts|tsx|jsx)\b", re.I)
 APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md|txt))\.?$", re.I)
+APPROVAL = re.compile(r"^\s*(?:yes[, ]*)?(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|continue|looks good(?: go ahead)?|approved)[.! ]*$", re.I)
+IMPLEMENT = re.compile(r"\b(?:implement|apply|edit|fix|change|add|build|update|animate)\b", re.I)
 FORMAT = ('Return JSON with user_summary (one plain sentence, under 180 characters, with no code or filenames), '
           'findings (string), affected_files, remaining_work and proposed_checks '
           '(arrays of strings). Put your answer or summary in findings. For standard checks '
@@ -57,6 +60,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                   documents=documents, on_started=on_started, work_route=work_route)
     first = 1
     clarification = None
+    feedback_is_approval = False
     documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
@@ -88,8 +92,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         except (ValueError, TypeError):
             pass
         if review_feedback is not None:
-            request = ((history.attempts[-1]["request_text"] or history.task["prompt"]) +
-                       f"\nUser feedback on attempt {expected_attempt}:\n{review_feedback}")
+            feedback_is_approval = bool(APPROVAL.fullmatch(review_feedback))
+            substantive = [row["user_feedback"] for row in history.attempts if row["user_feedback"]
+                           and not APPROVAL.fullmatch(row["user_feedback"])]
+            latest_scope = review_feedback if not feedback_is_approval else (
+                substantive[-1] if substantive else history.task["prompt"])
+            request = (history.task["prompt"] +
+                       (f"\nUpdated scope: {latest_scope}" if latest_scope != history.task["prompt"] else "") +
+                       (f"\nCurrent instruction: {review_feedback}" if feedback_is_approval else ""))
         elif resume or reattempt:
             request = history.task["prompt"]
         else:
@@ -104,8 +114,22 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                   images=images, writer=savi_writer, task_id=task_id, documents=documents,
                                   conversation=conversation, on_started=on_started, work_route=work_route,
                                   continuation_attempt=expected_attempt, user_feedback=review_feedback)
+        elif work_route.mode == "direct":
+            work_route = WorkRoute("direct", "Scope updated from your feedback on this task.", request)
+        elif work_route.mode == "mixed" and not feedback_is_approval:
+            replace_scope = bool(re.search(r"\b(?:instead|replace|drop the previous|forget the previous)\b",
+                                           review_feedback, re.I))
+            direct_scope, savi_scope = work_route.direct_scope, work_route.savi_scope
+            if feedback_route.mode in ("direct", "mixed"):
+                addition = feedback_route.direct_scope or review_feedback
+                direct_scope = addition if replace_scope else direct_scope + "\nAdditional scope: " + addition
+            if feedback_route.mode in ("savi", "mixed"):
+                addition = feedback_route.savi_scope or review_feedback
+                savi_scope = addition if replace_scope else savi_scope + "\nAdditional scope: " + addition
+            work_route = WorkRoute("mixed", "Mixed scope updated from your feedback on this task.",
+                                   direct_scope, savi_scope)
     if work_route.mode == "mixed":
-        request = work_route.direct_scope + (f"\nUser feedback: {review_feedback or clarification}" if review_feedback or clarification else "")
+        request = work_route.direct_scope + (f"\nCurrent instruction: {review_feedback}" if feedback_is_approval else "")
     answer = bool(re.match(r"^(explain|what|why|how|describe|summarize)\b", request, re.I))
     pair = PAIR.search(request)
     append = APPEND.fullmatch(request)
@@ -141,13 +165,28 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     supervisor, (everyday, _) = load_execution(app)
     task_id = task_id or uuid4().hex
     stage = "Inspect"
+    multi_names = None
+    multi_target = None
+    if (review_feedback is not None and feedback_is_approval and work_route.mode == "direct"
+            and not implementation_paused(request)):
+        try:
+            prior = json.loads(history.attempts[-1]["final_answer"] or "null")
+        except (ValueError, TypeError):
+            prior = None
+        if (isinstance(prior, dict) and isinstance(prior.get("affected_files"), list)
+                and 2 <= len(prior["affected_files"]) <= 4
+                and isinstance(prior.get("remaining_work"), list)
+                and any(isinstance(item, str) and IMPLEMENT.search(item)
+                        for item in prior["remaining_work"])):
+            multi_names = prior["affected_files"]
+            stage = "Edit"
     if answer:
         stage = "Answer"
-    elif not implementation_paused(request) and (append or (
+    elif stage != "Edit" and not implementation_paused(request) and (append or (
             relative and pair and request.lower().startswith(("replace ", "rename ", "change "))
             and not re.search(r"\b(?:also|across|investigate|refactor)\b", request, re.I))):
         stage = "Edit"
-    reason = {"Answer": "Information request.", "Edit": "One named file and a literal replacement.",
+    reason = {"Answer": "Information request.", "Edit": "Saved inspection supports a coordinated edit." if multi_names else "One named file and a literal replacement.",
               "Inspect": "Inspect the workspace to resolve the scope."}[stage]
     if direct_execution(request):
         reason = "Direct execution requested; Savi handoff bypassed. " + reason
@@ -297,7 +336,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if stage == "Inspect" and trail_request:
                     prompt += "\n" + spawn_layout.PLAN_PROMPT
                 if stage == "Edit":
-                    if edit_plan is not None:
+                    if multi_names is not None:
+                        multi_target = prepare_multi_edit(workspace, multi_names)
+                        prompt += ("\nEdit only these approved existing files: " + json.dumps(multi_target.paths) +
+                                   ". Implement the latest user-approved scope. Preserve unrelated behavior. "
+                                   "Report every changed file and any checks that still need Player Mode.")
+                    elif edit_plan is not None:
                         planned = prepare_plan(workspace, edit_plan)
                         target, path, before, expected = planned.target, planned.path, planned.before, planned.expected
                         relative = target.relative
@@ -342,7 +386,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     outcome = "blocked"
                     if stage == "Edit":
                         try:
-                            diff = verify_edit(target).diff
+                            diff = (verify_multi_edit(multi_target).diff if multi_target else verify_edit(target).diff)
                         except (ValueError, OSError):
                             checks.append("Could not collect the post-failure diff.")
                     if result.timed_out:
@@ -353,7 +397,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     raise ValueError(result.tool_failure or
                                      f"{active_provider.label} did not complete the stage (exit {result.exit_code}).")
                 if stage == "Edit":
-                    checked = verify_edit(target)
+                    checked = verify_multi_edit(multi_target) if multi_target else verify_edit(target)
                     diff = checked.diff
                 if active_provider is PROVIDERS["codex"] and model and result.actual_model and model != result.actual_model:
                     raise ValueError("Codex reported a different model from the requested route.")
@@ -444,45 +488,77 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         outcome = "preparation_complete"
                         verified = "read-only preparation checked; Savi build not performed or verified"
                         checks.append("Passed: preparation completed with a clean working tree. Only the construction scope will be handed to Savi.")
+                    elif (work_route.mode == "direct" and not verification_request(request)
+                          and 2 <= len(data["affected_files"]) <= 4
+                          and any(IMPLEMENT.search(item) for item in data["remaining_work"])):
+                        multi_target = prepare_multi_edit(workspace, data["affected_files"])
+                        multi_names = list(multi_target.paths)
+                        inspection_checks = data["proposed_checks"]
+                        next_stage = "Edit"
+                        reason = "Inspection named a bounded coordinated edit. Continuing with the writable worker."
+                        checks.append("Validated the named tracked files for the coordinated edit.")
                     else:
                         if number == 1:
                             outcome = "needs_clarification"
                         checks.append("Inspection did not supply an executable single-file patch. Use Your feedback to clarify the scope or continue the task.")
                 elif stage == "Edit":
                     verified = "failed"
-                    if not diff or target_file(workspace, relative).read_text(encoding="utf-8") != expected:
-                        raise ValueError("Verification failed: the exact replacement was not observed.")
-                    if status(workspace) != {relative} or checked.outcome == "unexpected_changes":
-                        raise ValueError("Verification failed: the Git changes exceeded the expected file.")
-                    checks.append("Passed: exact replacement and single-file Git diff.")
-                    consumers = set(data["affected_files"]) - {relative}
-                    performed = {"git diff", "exact replacement"}
-                    if edit_plan is not None:
-                        syntax, performed_syntax = syntax_checks(path, expected)
-                        checks.extend(syntax)
-                        performed.update(performed_syntax)
-                    if path.suffix == ".py" and edit_plan is None:
-                        ast.parse(expected)
-                        checks.append(f"Passed: Python syntax in {relative}.")
-                        performed.update(("syntax", "python syntax"))
-                    if path.suffix in {".py", ".js", ".jsx", ".ts", ".tsx", ".css"}:
-                        matches = git(workspace, "grep", "-l", "-z", "-w", "-F", "-e", path.stem,
-                                      "--", "*.py", "*.js", "*.jsx", "*.ts", "*.tsx", "*.html", allowed=(0, 1))
-                        consumers.update(git_paths(matches) - {relative})
-                    manual_checks = [check for check in dict.fromkeys([*inspection_checks, *data["proposed_checks"]])
-                                     if check.lower() not in performed]
-                    manual_checks.extend(data["remaining_work"])
-                    if consumers:
-                        verified = "targeted checks passed"
-                        next_stage = "Review"
-                        reason = "Shared dependencies or outstanding checks require supervisor review."
-                    elif data["remaining_work"] or manual_checks:
-                        verified, outcome = "targeted checks passed; outstanding checks need review", "needs_review"
-                        checks.append("Outstanding Player Mode or manual checks are listed without an extra model review.")
-                        deploy_file = relative
+                    if multi_target is not None:
+                        if checked.outcome != "success":
+                            raise ValueError("Verification failed: " + checked.diagnostic)
+                        changed = status(workspace)
+                        if not changed.issubset(set(multi_target.paths)) or not changed:
+                            raise ValueError("Verification failed: changes exceeded the approved file set.")
+                        if data["affected_files"] and not set(data["affected_files"]).issubset(set(multi_target.paths)):
+                            raise ValueError("The worker reported a file outside the approved scope.")
+                        checks.append("Passed: changes confined to the approved files and Git diff saved.")
+                        checks.extend(check_multi_syntax(multi_target, changed))
+                        pending = list(dict.fromkeys([*inspection_checks, *data["proposed_checks"],
+                                                      *data["remaining_work"]]))
+                        if any(IMPLEMENT.search(item) for item in data["remaining_work"]):
+                            outcome, verified = "needs_review", "implementation incomplete; local checks passed"
+                            checks.append("The worker reported unfinished implementation. Review the preserved edit before deployment.")
+                        elif pending:
+                            outcome, verified = "needs_review", "local checks passed; outstanding checks need review"
+                            checks.append("Checks requiring review: " + "; ".join(pending))
+                            deploy_file = tuple(sorted(changed))
+                        else:
+                            outcome, verified = "success", "passed"
+                            deploy_file = tuple(sorted(changed))
                     else:
-                        verified, outcome = "passed", "success"
-                        deploy_file = relative
+                        if not diff or target_file(workspace, relative).read_text(encoding="utf-8") != expected:
+                            raise ValueError("Verification failed: the exact replacement was not observed.")
+                        if status(workspace) != {relative} or checked.outcome == "unexpected_changes":
+                            raise ValueError("Verification failed: the Git changes exceeded the expected file.")
+                        checks.append("Passed: exact replacement and single-file Git diff.")
+                        consumers = set(data["affected_files"]) - {relative}
+                        performed = {"git diff", "exact replacement"}
+                        if edit_plan is not None:
+                            syntax, performed_syntax = syntax_checks(path, expected)
+                            checks.extend(syntax)
+                            performed.update(performed_syntax)
+                        if path.suffix == ".py" and edit_plan is None:
+                            ast.parse(expected)
+                            checks.append(f"Passed: Python syntax in {relative}.")
+                            performed.update(("syntax", "python syntax"))
+                        if path.suffix in {".py", ".js", ".jsx", ".ts", ".tsx", ".css"}:
+                            matches = git(workspace, "grep", "-l", "-z", "-w", "-F", "-e", path.stem,
+                                          "--", "*.py", "*.js", "*.jsx", "*.ts", "*.tsx", "*.html", allowed=(0, 1))
+                            consumers.update(git_paths(matches) - {relative})
+                        manual_checks = [check for check in dict.fromkeys([*inspection_checks, *data["proposed_checks"]])
+                                         if check.lower() not in performed]
+                        manual_checks.extend(data["remaining_work"])
+                        if consumers:
+                            verified = "targeted checks passed"
+                            next_stage = "Review"
+                            reason = "Shared dependencies or outstanding checks require supervisor review."
+                        elif data["remaining_work"] or manual_checks:
+                            verified, outcome = "targeted checks passed; outstanding checks need review", "needs_review"
+                            checks.append("Outstanding Player Mode or manual checks are listed without an extra model review.")
+                            deploy_file = relative
+                        else:
+                            verified, outcome = "passed", "success"
+                            deploy_file = relative
                 else:
                     checked = verify_edit(target)
                     diff = checked.diff

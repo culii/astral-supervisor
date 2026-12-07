@@ -83,6 +83,13 @@ brief, with the preparation findings and pending post-build checks retained.
 Routing decisions are saved per attempt and shown in Tasks, Agents and CLI
 `show`. Historical routes stay unchanged. A local project never inherits an
 unrelated last-linked world for a handoff.
+When you give feedback on an unfinished task, Astral keeps the original
+request and records the latest substantive scope under the same task ID.
+A simple "continue" uses that saved scope. A new or expanded instruction is
+inspected again. A coordinated edit to two to four existing tracked source
+files can then run in one writable stage; Astral checks the Git diff, syntax,
+and unexpected files before a Spawn dev push. Dirty workspaces are preserved
+for inspection.
 Overview and Task History show a short plain-language final result and the
 next action. Worker JSON and full diagnostics remain in **Worker output** and
 **Attempt details** for inspection; the saved SQLite result is unchanged.
