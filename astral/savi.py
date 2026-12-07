@@ -144,7 +144,9 @@ def savi_route(request, connection_context, *, use_saved_world=False):
     text = re.sub(r'''"[^"]*"|'[^']*'|`[^`]*`''', "", request.lower())
     if re.search(r"\b(?:without|avoid|do not|don't|never)\b.{0,40}\bsavi\b", text):
         return None
-    if re.search(r"\b(?:ask|give|send|hand|delegate|route)\b.{0,50}\bsavi\b|\b(?:savi brief|brief for savi)\b", text):
+    if re.search(r"\b(?:ask|give|send|hand|delegate|route)\b.{0,50}\bsavi\b"
+                 r"|\bsavi\s+(?:briefs?|prompts?)\b"
+                 r"|\b(?:briefs?|prompts?)(?:\s+\w+){0,3}\s+for\s+savi\b", text):
         return "You asked for a Savi handoff."
     if re.search(r"\b(?:use codex|with codex|via codex|use astral to edit)\b", text):
         return None
@@ -308,7 +310,7 @@ def render_references(app, task_id, plans):
 
 
 def lock_in_choice(request, context, balance, proposed=None):
-    mentioned = bool(re.search(r"\block[ -]?in\b", request, re.I))
+    mentioned = bool(re.search(r"\block[ -]?ins?\b", request, re.I))
     decline = mentioned and bool(re.search(r"\b(?:no|not|without|avoid|don't|do not|skip)\b", request, re.I))
     if decline:
         return False, "Using regular prompts as requested."
@@ -341,6 +343,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     scope, image_requested = build_scope(request)
     creator = target[1:].split("/", 1)[0].lower() if WORLD.fullmatch(target) else None
     balance = lock_in_balance(app, creator) if creator else None
+    if creator and re.search(r"\b(?:no|zero|0)\s+lock[ -]?ins?\s+(?:left|remaining)\b", request, re.I):
+        save_lock_in_balance(app, creator, 0)
+        balance = lock_in_balance(app, creator)
     model = load_models(app)[0] if writer else None
     selection = ModelSelection(model, reason)
     documents = documents or reference_context(references)
@@ -348,7 +353,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         db.execute("BEGIN IMMEDIATE")
         if existing_id:
             latest = db.execute("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,)).fetchone()
-            if latest is None or latest["objective_stage"] != "Savi handoff":
+            recoverable = latest is not None and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked" and not latest["diff"]
+            if latest is None or (latest["objective_stage"] != "Savi handoff" and not recoverable):
                 raise ValueError("The saved Savi brief could not be resumed.")
             if latest["outcome"] == "running":
                 raise ValueError("Another attempt for this task is already running.")

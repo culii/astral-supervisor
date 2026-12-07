@@ -260,6 +260,25 @@ class ObjectiveTests(unittest.TestCase):
             self.assertIn("plan.md", attempt["reference_context"])
             self.assertIn("two stone lanterns", attempt["final_answer"])
 
+    def test_explicit_savi_prompts_bypass_inspection_despite_reported_filenames(self):
+        request = ("This was Savi's response from the last prompt:\n"
+                   "The first milestone passed. All numbers are in design.md.\n\n"
+                   "I have attached an updated reference file. I need the next set of prompts for Savi, "
+                   "no lockins remaining.")
+        def writer(root, prompt, output, timeout, **kwargs):
+            output.write_text(json.dumps({"prompts": ["Savi, playtest the next encounter in dev."],
+                                          "image_prompts": [], "lock_in": {"recommended": False}}))
+            return ProcessResult(0)
+        with tempfile.TemporaryDirectory() as folder, patch("astral.objectives.open_world", side_effect=AssertionError("Unexpected repo inspection")):
+            save_lock_in_balance(Path(folder), "example", 1)
+            task_id = objective(Path(folder), None, request, runner=self.fail, savi_writer=writer,
+                                connection_context="@example/mutant")
+            attempt = get_task(Path(folder), task_id).attempts[-1]
+            self.assertEqual(attempt["objective_stage"], "Savi handoff")
+            self.assertEqual(attempt["outcome"], "handoff_recommended")
+            self.assertFalse(attempt["final_answer"].startswith("/lock-in"))
+            self.assertEqual(lock_in_balance(Path(folder), "example").remaining, 0)
+
     def test_savi_preserves_creator_facing_when_draft_disagrees(self):
         request = "Prepare a brief for Savi and provide a reference image of a dog facing left in side profile."
 

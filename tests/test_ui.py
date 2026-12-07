@@ -279,6 +279,32 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Remaining: Unknown", page.balance.get())
         self.assertTrue(page.open_task.instate(["disabled"]))
 
+    def test_retry_recovers_misrouted_savi_prompt_under_same_task(self):
+        workspace = self.app / ".astral" / "worlds" / "example" / "mutant"
+        request = "The report mentions design.md. I need the next set of prompts for Savi, no lockins remaining."
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id,workspace,prompt) VALUES ('misrouted',?,?)", (str(workspace), request))
+            db.execute("""
+                INSERT INTO attempts(task_id,number,started_at,outcome,objective_stage,savi_world,
+                                     reference_context,diagnostic)
+                VALUES ('misrouted',1,'2026-01-01','blocked','Inspect','@example/mutant',
+                        'Design update: keep the latest-trait rule.',
+                        'Codex reported that the approval request failed or was denied.')
+            """)
+        def writer(root, prompt, output, timeout, **kwargs):
+            self.assertIn("keep the latest-trait rule", prompt)
+            output.write_text(json.dumps({"prompts": ["Savi, test the next room in dev."], "image_prompts": []}))
+            return ProcessResult(0)
+        self.open_window(self.fail)
+        self.window.savi_writer = writer
+        self.window.objective_runner = self.fail
+        self.window.retry_button.invoke()
+        self.pump_until(lambda: not self.window.active)
+        history = get_task(self.app, "misrouted")
+        self.assertEqual([attempt["outcome"] for attempt in history.attempts], ["blocked", "handoff_recommended"])
+        self.assertEqual(history.attempts[1]["objective_stage"], "Savi handoff")
+        self.assertFalse(history.attempts[1]["final_answer"].startswith("/lock-in"))
+
     def test_spawn_dropdown_selects_execution_world_and_restores_it(self):
         worlds = {"@example/first", "@example/second"}
         links = [(world, "Codex", "@@builder", "editor", None) for world in sorted(worlds)]

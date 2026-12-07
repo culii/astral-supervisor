@@ -19,7 +19,7 @@ from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task, retry, retry_block_rea
 from .usage import UsageTab
 from .objectives import can_resume_spawn, objective
 from .runner import run_codex
-from .savi import PROMPT_SEPARATOR, lock_in_balance, save_lock_in_balance
+from .savi import PROMPT_SEPARATOR, lock_in_balance, record_handoff, save_lock_in_balance, savi_route
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
@@ -419,7 +419,10 @@ class AstralWindow:
             return
         if can_resume_spawn(self.app_root, self.history):
             task = self.history.task
-            self.start_worker("Resuming Spawn inspection…", self.resume_spawn, task["task_id"], task["prompt"])
+            latest = self.history.attempts[-1]
+            handoff = not latest["diff"] and savi_route(task["prompt"], latest["savi_world"])
+            self.start_worker("Preparing the saved Savi handoff…" if handoff else "Resuming Spawn inspection…",
+                              self.resume_spawn, task["task_id"], task["prompt"])
             return
         blocked = retry_block_reason(self.history)
         if blocked:
@@ -645,6 +648,16 @@ class AstralWindow:
         return task_id
 
     def resume_spawn(self, task_id, request):
+        history = get_task(self.app_root, task_id)
+        latest = history.attempts[-1]
+        if (latest["objective_stage"] == "Inspect" and not latest["diff"]
+                and (reason := savi_route(request, latest["savi_world"]))):
+            return record_handoff(
+                self.app_root, None, request, reason, latest["savi_world"],
+                lambda message: self.events.put(("stage", message)), writer=self.savi_writer,
+                task_id=task_id, documents=latest["reference_context"] or "",
+                conversation=latest["conversation_context"] or "", on_started=self.started,
+            )
         return objective(self.app_root, None, request, self.objective_runner, task_id=task_id, resume=True,
                          notify=lambda message: self.events.put(("stage", message)), on_started=self.started)
 
@@ -905,7 +918,9 @@ class AstralWindow:
     def update_retry_controls(self):
         self.retry_button.configure(state="disabled")
         if self.history is not None and can_resume_spawn(self.app_root, self.history):
-            self.retry_info.set("Resume saved Spawn inspection")
+            task, latest = self.history.task, self.history.attempts[-1]
+            self.retry_info.set("Prepare saved Savi handoff" if not latest["diff"] and savi_route(
+                task["prompt"], latest["savi_world"]) else "Resume saved Spawn inspection")
             self.retry_bar.grid()
             self.retry_label.grid_remove()
             self.retry_entry.grid_remove()
