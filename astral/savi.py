@@ -19,6 +19,12 @@ from .spawn_workspace import inspect_dev_checkout
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
+PHASE_FORMAT = (
+    'For two prompts, a valid phase example is "phases": '
+    '[{"requires":[],"provides":["boss"],"verified_existing":[],"check_in_dev":[]},'
+    '{"requires":["boss"],"provides":[],"verified_existing":[],"check_in_dev":[]}]. '
+    'Replace these example IDs with the actual dependencies. For a single prompt, omit phases. '
+)
 SOURCE_FILE = re.compile(
     r"(?<![\w])(?:[\w./\\:-]+\.(?:md|markdown|txt|docx?|pdf|json|ya?ml|csv|tsv|rst|toml))\b", re.I,
 )
@@ -300,7 +306,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "Lock-ins and complaints about previous prompts as history, not instructions to start one. "
         "Astral adds the /lock-in prefix when appropriate. Do not add it yourself. "
         "Return strictly valid JSON with no trailing commas and keys prompts (array of 1-8 nonempty strings "
-        "directed to Savi), image_prompts, references, input_images, and lock_in. "
+        "directed to Savi), image_prompts, references, input_images, lock_in, and phases for multiple prompts. "
+        + PHASE_FORMAT +
         "For requested images, or visual assets where a concept would materially help, describe up to 3 "
         "distinct compositions in image_prompts, an array of objects with string keys prompt, viewpoint "
         "and orientation. Every image also needs prompt_numbers (a nonempty array of 1-based prompt numbers) "
@@ -376,8 +383,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
                         raise ValueError("The brief still relies on source documents. Include their requirements inline.")
                     validate_assignments(data, len(prompts), sum(Path(path).is_file() for path in images))
-                    if "phases" in data or (enforce_phases and len(prompts) > 1):
-                        validate_phase_order(data.get("phases"), len(prompts), bool(dev_snapshot))
+                    phases = data.get("phases")
+                    if (len(prompts) > 1 and ("phases" in data or enforce_phases)) or phases not in (None, []):
+                        validate_phase_order(phases, len(prompts), bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):
                         if any(SOURCE_FILE.search(plan["purpose"]) or SOURCE_DEPENDENCY.search(plan["purpose"])
                                for plan in data.get(field) or []):
@@ -390,9 +398,12 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if revision == 0:
                         prompt = (original_prompt + "\n\nCorrect this validation problem: " + validation_error
                                   + "\nReturn the complete valid JSON response again, preserving the requested work. "
+                                  "If you cannot give one matching phase record per prompt, use a single ordered "
+                                  "prompt with build steps before dependent checks. Keep any image assignments valid "
+                                  "for the new prompt count. "
                                   "The previous response was:\n" + response_text[:60000])
                         continue
-                    return None, replace(result, tool_failure="Savi response validation failed. " + validation_error)
+                    return None, replace(result, tool_failure="Codex draft validation failed. " + validation_error)
                 if focused and len(prompts) > 1:
                     # A model may over-split a small assignment. Keep every instruction,
                     # but give Savi one build pass and one set of attached references.

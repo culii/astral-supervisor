@@ -10,6 +10,29 @@ from astral.tasks import get_task
 
 
 class SelfContainedBriefTests(unittest.TestCase):
+    def test_missing_multipart_phases_can_recover_to_one_ordered_prompt(self):
+        calls = []
+
+        def writer(root, prompt, output, timeout, **kwargs):
+            calls.append(prompt)
+            self.assertIn("and phases for multiple prompts", prompt)
+            self.assertIn('"phases": [{"requires":[]', prompt)
+            if len(calls) == 1:
+                response = {"prompts": ["Test boss pacing.", "Build the boss."]}
+            else:
+                self.assertIn("Return one phase dependency record per prompt", prompt)
+                self.assertIn("use a single ordered prompt", prompt)
+                response = {"prompts": ["Build the boss, then test boss pacing and the lift unlock."]}
+            output.write_text(json.dumps(response), encoding="utf-8")
+            return ProcessResult(0)
+
+        with tempfile.TemporaryDirectory() as folder:
+            draft, result = draft_handoff(writer, Path(folder), "Overhaul the boss progression", "@example/arena",
+                                          (), None, None, enforce_phases=True)
+        self.assertIsNone(result.tool_failure)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(draft[0], ["Build the boss, then test boss pacing and the lift unlock."])
+
     def test_zero_balance_overrides_explicit_requests_history_and_model_recommendation(self):
         balance = LockInBalance("example", 0, "2026-01-01")
         for request in ("Use a lockin", "I dont have any lockins left but you gave me a lockin prompt",
