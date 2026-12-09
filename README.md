@@ -128,10 +128,17 @@ The image path uses the existing Codex sign-in. Missing tool access, timeouts,
 and image retrieval failures appear in the diagnostic. Image-call usage is
 saved separately in the attempt details when reported.
 
-Overview retrieves bounded recent context for the selected world or project.
-Requests to use a supplied or saved reference retrieve the latest saved document
-for that workspace even after it leaves the recent-task window. Large model
-inputs travel over stdin to stay within Windows command-line limits. Failed
+Overview searches the selected world or project's saved history using local word
+matching. It ranks relevant attempts by shared terms and recency, includes recent
+context for follow-ups such as “change that,” and looks for newer feedback on
+matched tasks. Mention a task ID to look up that task within the same scope.
+Direct work and Savi drafting receive up to 6,000 characters of quoted recall,
+including source citations and excerpts of up to 420 characters each (before
+quoting). The current request and attachments take priority. **Attempt details**
+shows why each excerpt was selected and links to the exact source attempt.
+Explicitly reused reference documents have a separate attachment budget and
+show their source in the receiving attempt. Large model inputs travel over
+stdin to stay within Windows command-line limits. Failed
 brief generation appears as a failure and disables prompt copying.
 Follow-ups such as “I forgot to say this needs to be a Lock-in” revise a saved
 Savi handoff under the same task ID, preserving reference documents and images.

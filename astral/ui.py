@@ -1067,12 +1067,31 @@ class AstralWindow:
             f"\nImage generation: {attempt['image_details'] or 'unreported'}"
         )
         set_text(self.summary, summary)
+        self.link_context_sources(summary, attempt["conversation_context"])
         answer = attempt["final_answer"]
         set_text(self.answer, task_result(attempt))
         set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")
         self.show_image_links(attempt["savi_references"], attempt["savi_attachments"])
+
+    def link_context_sources(self, summary, context):
+        for tag in self.summary.tag_names():
+            if tag.startswith("context_source_"):
+                self.summary.tag_delete(tag)
+        if not context:
+            return
+        first_line = summary.count("\n", 0, summary.rfind(context)) + 1
+        for index, match in enumerate(re.finditer(
+            r"^(?:Task |Saved reference source: task )([\w-]+) · attempt (\d+)\b", context, re.M,
+        )):
+            task_id, number = match[1], int(match[2])
+            tag = f"context_source_{index}"
+            line = first_line + context.count("\n", 0, match.start())
+            self.summary.tag_add(tag, f"{line}.0", f"{line}.{len(match[0])}")
+            self.summary.tag_configure(tag, foreground=ACCENT, underline=True)
+            self.summary.tag_bind(tag, "<Button-1>",
+                                  lambda _, task=task_id, attempt=number: self.open_saved_attempt(task, attempt))
 
     def show_image_links(self, raw, attachments=None):
         widget = self.history_images

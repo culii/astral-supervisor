@@ -239,8 +239,10 @@ def focused_brief(request):
         request, re.I)
 
 
-def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard=""):
+def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
+                  prior_assignments=()):
     focused = focused_brief(request)
+    prior_by_path = {item["path"]: item["prompt_numbers"] for item in prior_assignments}
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
@@ -290,14 +292,16 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "-4 to 4 and z from 0 to 10. Use [] when images are unnecessary. Choose a recognizable silhouette "
         "and style suited to the objective. Attached images, if any, are visual context. "
         "input_images maps existing images to prompts using image_index, prompt_numbers and purpose. "
-        "Use the input-image manifest to choose image_index. Leave an input image unassigned if it is only "
+        "Use the input-image manifest to choose image_index and preserve previous prompt assignments when still applicable. "
+        "If prompt order changes, map the images to their new prompt numbers. Leave an input image unassigned if it is only "
         "background context for Astral. Offline references also need prompt_numbers and purpose. "
         "For follow-ups that only change execution intensity or wording, keep prior assets and set "
         "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
         + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None,
                       "brief_size": "one focused prompt" if focused else "as few prompts as distinct build phases require",
-                      "input_image_manifest": [{"image_index": index, "filename": Path(path).name}
+                      "input_image_manifest": [{"image_index": index, "filename": Path(path).name,
+                                                "previous_prompt_numbers": prior_by_path.get(path, [])}
                                                for index, path in enumerate(
                                                    (path for path in images if Path(path).is_file()), start=1)]})
         + ("\nScope boundary: Astral already handled or owns the following work. Do not ask Savi to redo it: "
@@ -435,7 +439,8 @@ def available_prompt(app, prompt):
 
 def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
                    references=(), task_id=None, documents="", conversation="", on_started=None, selection=None,
-                   work_route=None, preparation_attempt=None, continuation_attempt=None, user_feedback=None):
+                   work_route=None, preparation_attempt=None, continuation_attempt=None, user_feedback=None,
+                   inherit_image_assignments=False):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or ""))
               or (saved_worlds() if project is None else set()))
@@ -465,6 +470,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     else:
         model = selection.model_id
     documents = documents or reference_context(references)
+    prior_assignments = []
+    prior_prompt_count = 0
     with closing(connect(app, create=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if existing_id:
@@ -481,6 +488,16 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             if latest["outcome"] == "running":
                 raise ValueError("Another attempt for this task is already running.")
             number = latest["number"] + 1
+            if inherit_image_assignments:
+                prior_prompt_count = len((latest["final_answer"] or "").split(PROMPT_SEPARATOR))
+                try:
+                    saved = json.loads(latest["savi_attachments"] or "[]")
+                    prior_assignments = [item for item in saved if isinstance(item, dict) and item.get("path") in images]
+                    validate_assignments({"input_images": [dict(item, image_index=index)
+                                                          for index, item in enumerate(prior_assignments, 1)]},
+                                         prior_prompt_count, len(prior_assignments))
+                except (ValueError, TypeError, RecursionError):
+                    prior_assignments = []
         else:
             number = 1
             db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
@@ -511,7 +528,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         notify("Drafting the Savi brief and any visual references…")
         drafted, result = draft_handoff(writer, Path(app).resolve(), request, target, images, balance, model,
                                         documents, conversation,
-                                        work_route.direct_scope if work_route and work_route.mode == "mixed" else "")
+                                        work_route.direct_scope if work_route and work_route.mode == "mixed" else "",
+                                        prior_assignments)
     elif quota_blocked:
         result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
     reference_note = ""
@@ -522,6 +540,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         available_images = [path for path in images if Path(path).is_file()]
         for plan in drafted[4] or []:
             bindings.append(assignment(available_images[plan["image_index"] - 1], plan))
+        if drafted[4] is None and len(drafted[0]) == prior_prompt_count:
+            bindings.extend(item for item in prior_assignments if item["path"] in available_images)
     image_prompts = drafted[1] if drafted else None
     if isinstance(image_prompts, list):
         for index, plan in enumerate(image_prompts[:3], start=1):

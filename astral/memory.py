@@ -43,17 +43,33 @@ def result_text(answer):
     return answer
 
 
-def search_memory(app, project, world, query, category="All evidence"):
-    if not (project or world):
-        return []
+def memory_rows(db, app, project, world, *, task_id=None, references=False):
     # Legacy Spawn attempts may have a managed checkout but no saved world column.
     if world:
         checkout = Path(app).resolve() / ".astral" / "worlds" / world.removeprefix("@")
         predicate = "(a.savi_world = ? COLLATE NOCASE OR (a.savi_world IS NULL AND t.workspace = ? COLLATE NOCASE))"
         parameters = (world, str(checkout))
     else:
-        predicate = "t.workspace = ? COLLATE NOCASE"
+        predicate = "t.workspace = ? COLLATE NOCASE AND a.savi_world IS NULL"
         parameters = (str(Path(project).resolve()),)
+    if task_id:
+        predicate += " AND a.task_id = ? COLLATE NOCASE"
+        parameters += (task_id,)
+    reference_columns = ", a.reference_context, a.savi_references" if references else ""
+    return db.execute(f"""
+        SELECT t.prompt, a.task_id, a.number, a.outcome, a.objective_stage,
+               a.request_text, a.user_feedback, a.final_answer, a.work_route,
+               a.model_reason, a.verification, a.diagnostic,
+               COALESCE(a.finished_at, a.started_at) AS entry_date {reference_columns}
+        FROM attempts a JOIN tasks t USING(task_id)
+        WHERE {predicate}
+        ORDER BY entry_date DESC, a.number DESC, a.task_id
+    """, parameters)
+
+
+def search_memory(app, project, world, query, category="All evidence"):
+    if not (project or world):
+        return []
     db = connect(app)
     if db is None:
         return []
@@ -61,15 +77,7 @@ def search_memory(app, project, world, query, category="All evidence"):
     terms = query.lower().split()
     entries = []
     with closing(db):
-        rows = db.execute(f"""
-            SELECT t.prompt, a.task_id, a.number, a.outcome, a.objective_stage,
-                   a.request_text, a.user_feedback, a.final_answer, a.work_route,
-                   a.model_reason, a.verification, a.diagnostic,
-                   COALESCE(a.finished_at, a.started_at) AS entry_date
-            FROM attempts a JOIN tasks t USING(task_id)
-            WHERE {predicate}
-            ORDER BY entry_date DESC, a.task_id, a.number DESC
-        """, parameters)
+        rows = memory_rows(db, app, project, world)
         for row in rows:
             brief = row["objective_stage"] == "Savi handoff" and row["outcome"] == "handoff_recommended"
             route = work_route_label(row["work_route"])
