@@ -10,6 +10,34 @@ from astral.tasks import get_task
 
 
 class SelfContainedBriefTests(unittest.TestCase):
+    def test_first_phase_cannot_rely_on_or_name_a_later_feature(self):
+        for feature, early, feedback, first, second in (
+            ("boss", "Test the pre-boss route.",
+             "again you are mentioning boss in the first savi handoff prompt when boss does not exist in the game",
+             "Tune Stage 4 so a normal run reaches it by the last combat room. Playtest those rooms.",
+             "Create the boss, then check full run pacing and the lift unlock."),
+            ("signal_relay", "Check signal-relay coverage.", None,
+             "Lay out the rooms and verify players can reach the final hallway.",
+             "Create the signal relay, then check coverage throughout the rooms."),
+        ):
+            with self.subTest(feature=feature), tempfile.TemporaryDirectory() as folder:
+                calls = []
+
+                def writer(root, prompt, output, timeout, **kwargs):
+                    self.assertIn("Move an end-to-end check to the phase that finishes its last prerequisite", prompt)
+                    calls.append(prompt)
+                    if len(calls) == 2:
+                        self.assertIn(f"'{feature}'", prompt)
+                    output.write_text(json.dumps({"prompts": [early if len(calls) == 1 else first, second],
+                                                  "phases": [{}, {"provides": [feature]}]}), encoding="utf-8")
+                    return ProcessResult(0)
+
+                draft, result = draft_handoff(writer, Path(folder), f"Overhaul progression and add {feature}",
+                                              "@example/arena", (), None, None, feedback=feedback, enforce_phases=True)
+                self.assertIsNone(result.tool_failure)
+                self.assertEqual(draft[0], [first, second])
+                self.assertEqual(len(calls), 2)
+
     def test_missing_multipart_phases_can_recover_to_one_ordered_prompt(self):
         calls = []
 

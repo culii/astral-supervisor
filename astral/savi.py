@@ -246,8 +246,8 @@ def focused_brief(request):
         request, re.I)
 
 
-def validate_phase_order(phases, count, verified_dev):
-    if not isinstance(phases, list) or len(phases) != count:
+def validate_phase_order(phases, prompts, verified_dev):
+    if not isinstance(phases, list) or len(phases) != len(prompts):
         raise ValueError("Return one phase dependency record per prompt, in prompt order.")
     plans = []
     for index, phase in enumerate(phases, 1):
@@ -268,12 +268,44 @@ def validate_phase_order(phases, count, verified_dev):
         missing = (requires - available - provides - existing - conditional) | (requires & later)
         if missing:
             raise ValueError(f"Prompt {index} requires {', '.join(sorted(missing))} before it is built. Move its check after the build phase.")
+        # IDs are supplied by the drafter. Check their readable names in the actual handoff too.
+        early = excluded_reference(prompts[index - 1], later - existing)
+        if early:
+            raise ValueError(f"Prompt {index} mentions '{early}' before it is built. Keep that feature and its checks in the build prompt or later.")
         available.update(provides | existing)
 
 
+def first_prompt_exclusions(feedback):
+    """Recognize explicit omissions and corrections to an unwanted first-prompt reference."""
+    text = (feedback or "").casefold().replace("’", "'")
+    if not re.search(r"\b(?:first|1st)\b.{0,32}\b(?:prompt|handoff)\b|\bprompt\s+(?:1|one)\b", text):
+        return set()
+    if not re.search(r"\b(?:still|again|avoid|omit|remove|exclude|stop|without|doesn'?t exist|didn'?t exist|does not exist|do not|don'?t|never|no longer)\b", text):
+        return set()
+    matches = re.findall(
+        r"\b(?:mention\w*|referenc\w*|omit|remove|exclude|avoid)\s+"
+        r"(?:(?:the (?:word|phrase)|an?|the)\s+)?"
+        r"(?:[\"`]([\w -]{1,60})[\"`]|([\w-]+(?: [\w-]+){0,4}?))"
+        r"(?=\s*(?:[,.!?;]|$)|\s+(?:at all|from|in|on|before|that|which|when|until|because|does|doesn't|didn't)\b)", text,
+    )
+    return {quoted or plain for quoted, plain in matches}
+
+
+def excluded_reference(text, exclusions):
+    normalized = re.sub(r"[\s_-]+", " ", text.casefold())
+    for term in sorted(exclusions):
+        name = re.sub(r"[\s_-]+", " ", term.casefold()).strip()
+        if name and re.search(rf"(?<!\w){re.escape(name)}(?:s|es)?(?!\w)", normalized):
+            return term
+    return None
+
+
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
-                  prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False):
-    focused = focused_brief(request)
+                  prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False,
+                  saved_exclusions=()):
+    exclusions = first_prompt_exclusions(feedback) | set(saved_exclusions)
+    focused = focused_brief(request) and not exclusions
+    requires_later_prompt = bool(excluded_reference(request, exclusions))
     prior_by_path = {item["path"]: item["prompt_numbers"] for item in prior_assignments}
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
@@ -286,8 +318,14 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "If a value is unknown, mark it provisional or ask Savi to check the dev build. "
         "Image filenames may identify images the creator will attach. "
         "Work in dev and leave publishing to the creator. Saved handoffs are plans and do not establish that a feature exists. "
-        "For multipart briefs return phases in prompt order, one object per prompt with arrays of matching feature IDs: "
-        "requires, provides, verified_existing, and check_in_dev. Include prerequisites for acceptance checks in requires. "
+        "For multipart briefs, plan the phases before writing the prompts. Return phases before prompts in the JSON. "
+        "For each phase, decide what Savi builds, what existing or earlier work it can rely on, and what can be "
+        "tested immediately after that phase. Use one object per prompt with arrays of matching feature IDs: "
+        "requires, provides, verified_existing, and check_in_dev. Name provided features with readable IDs that "
+        "match their names in the prompts. Include prerequisites for acceptance checks in requires. "
+        "Earlier phases need their own playable stopping point defined by their completed work. "
+        "Move an end-to-end check to the phase that finishes its last prerequisite. Do not tell Savi to create, "
+        "assume, prepare a placeholder for, or test a later feature in an earlier phase. "
         "Put builds before their checks. For example, verify boss pacing and lift unlock only after creating the boss. "
         "Do not list work from a later prompt as an existing feature or a conditional prerequisite. "
         "Use verified_existing only for features you can find in the confirmed checkout. Use check_in_dev only for "
@@ -352,6 +390,10 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         + conversation
         + ("\n\nCurrent creator correction. Apply this ahead of any earlier brief or scope it corrects:\n"
            + json.dumps(feedback, ensure_ascii=False) if feedback else "")
+        + ("\nHard constraint for prompt 1: omit " + ", ".join(sorted(exclusions))
+           + " everywhere, including headings, compound labels, and acceptance checks. "
+           "Use a checkpoint defined by the rooms in prompt 1. Keep excluded work and its checks in later prompts."
+           if exclusions else "")
     )
     result = None
     usage = {}
@@ -382,10 +424,15 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                         raise ValueError("prompts must contain 1-8 nonempty strings of at most 6000 characters.")
                     if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
                         raise ValueError("The brief still relies on source documents. Include their requirements inline.")
+                    excluded = excluded_reference(prompts[0], exclusions)
+                    if excluded:
+                        raise ValueError(f"Prompt 1 must omit '{excluded}', including compound labels and checks. Rewrite prompt 1 and keep that work in later prompts.")
+                    if requires_later_prompt and len(prompts) < 2:
+                        raise ValueError("Keep at least two prompts so the work excluded from prompt 1 remains in a later prompt.")
                     validate_assignments(data, len(prompts), sum(Path(path).is_file() for path in images))
                     phases = data.get("phases")
                     if (len(prompts) > 1 and ("phases" in data or enforce_phases)) or phases not in (None, []):
-                        validate_phase_order(phases, len(prompts), bool(dev_snapshot))
+                        validate_phase_order(phases, prompts, bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):
                         if any(SOURCE_FILE.search(plan["purpose"]) or SOURCE_DEPENDENCY.search(plan["purpose"])
                                for plan in data.get(field) or []):
@@ -398,8 +445,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if revision == 0:
                         prompt = (original_prompt + "\n\nCorrect this validation problem: " + validation_error
                                   + "\nReturn the complete valid JSON response again, preserving the requested work. "
-                                  "If you cannot give one matching phase record per prompt, use a single ordered "
-                                  "prompt with build steps before dependent checks. Keep any image assignments valid "
+                                  + ("Keep the first prompt exclusion and put that work in a later prompt. " if requires_later_prompt else
+                                     "If you cannot give one matching phase record per prompt, use a single ordered prompt with build steps before dependent checks. ")
+                                  + "Keep any image assignments valid "
                                   "for the new prompt count. "
                                   "The previous response was:\n" + response_text[:60000])
                         continue
@@ -521,6 +569,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     documents = documents or reference_context(references)
     prior_assignments = []
     prior_prompt_count = 0
+    saved_exclusions = set()
     with closing(connect(app, create=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if existing_id:
@@ -539,6 +588,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             if continuation_attempt is not None and latest["number"] != continuation_attempt:
                 raise ValueError("This task has a newer attempt. Refresh it before revising.")
             number = latest["number"] + 1
+            for row in db.execute("SELECT user_feedback, creator_note FROM attempts WHERE task_id=?", (task_id,)):
+                for correction in row:
+                    saved_exclusions.update(first_prompt_exclusions(correction))
             if inherit_image_assignments:
                 prior_prompt_count = len((latest["final_answer"] or "").split(PROMPT_SEPARATOR))
                 try:
@@ -584,7 +636,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                                         documents, conversation,
                                         work_route.direct_scope if work_route and work_route.mode == "mixed" else "",
                                         prior_assignments, feedback=user_feedback, dev_snapshot=dev_snapshot,
-                                        enforce_phases=writer is run_codex)
+                                        enforce_phases=writer is run_codex, saved_exclusions=saved_exclusions)
     elif quota_blocked:
         result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
     reference_note = ""
