@@ -30,6 +30,7 @@ from .conversation import converse
 from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
 from .presentation import task_result
+from .memory_panel import MemoryPanel
 
 
 BACKGROUND = "#0e1424"
@@ -247,12 +248,14 @@ class AstralWindow:
                                      self.copy_to_clipboard, text_area, set_text,
                                      selected_world=self.spawn_context, select_world=self.select_spawn_world)
         self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor, self.check_models)
+        self.memory_page = MemoryPanel(content, app_root, self.open_saved_attempt, text_area, set_text)
         self.usage_tab.bind("<<SupervisorSaved>>", lambda _: self.settings_page.discard())
         destinations = {
             self.command: ("Overview", "Command Centre"),
             self.usage_tab: ("Agents", "Agents & Usage"),
             self.spawn_page: ("Spawn & Savi", "Spawn & Savi"),
             self.history_page: ("Tasks", "Task History"),
+            self.memory_page: ("Memory", "Memory"),
             self.settings_page: ("Settings", "Settings"),
         }
         self.page_titles = {view: title for view, (_, title) in destinations.items()}
@@ -323,6 +326,8 @@ class AstralWindow:
             self.spawn_page.refresh()
         elif view == self.settings_page:
             self.settings_page.refresh()
+        elif view == self.memory_page:
+            self.memory_page.set_scope(self.project.get().strip(), self.spawn_context)
         elif view == self.command:
             self.refresh_history(keep_selection=True)
 
@@ -804,6 +809,8 @@ class AstralWindow:
         self.poll_job = self.root.after(70, self.poll_events)
 
     def refresh_after_worker(self, task_id):
+        if self.current_page == self.memory_page:
+            self.memory_page.refresh()
         if self.current_page == self.spawn_page:
             self.spawn_page.refresh()
         if self.current_page == self.usage_tab:

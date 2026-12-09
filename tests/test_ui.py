@@ -78,6 +78,81 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
         return self.window.usage_tab
 
+    def test_memory_search_reopens_exact_spawn_attempt_and_refreshes(self):
+        from astral.storage import active_world
+
+        world = "@example/park"
+        active_world(self.app, world)
+
+        def seed(db, task_id, number, *, stage, outcome, scope=world, **evidence):
+            if number == 1:
+                db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
+                           (task_id, str(self.repo), "Refine the parkour jumps"))
+            stamp = f"2026-12-09T10:0{number}:00+00:00"
+            row = dict(task_id=task_id, number=number, started_at=stamp, finished_at=stamp,
+                       savi_world=scope, objective_stage=stage, outcome=outcome, **evidence)
+            db.execute(f"INSERT INTO attempts ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                       tuple(row.values()))
+
+        diagnostic = "Spawn dev updated to abc123def456. https://www.spawn.co/@example/park@dev"
+        with closing(connect(self.app, create=True)) as db, db:
+            seed(db, "parkour-task", 1, stage="Inspect", outcome="stage_complete",
+                 work_route='{"mode":"direct","reason":"Keep normal jumps"}',
+                 final_answer='{"findings":"Spacing was too uniform."}')
+            seed(db, "parkour-task", 2, stage="Edit", outcome="needs_review", diff="+change",
+                 verification="local checks passed; playtest pending", diagnostic=diagnostic)
+            seed(db, "parkour-task", 3, stage="Review", outcome="needs_review", user_feedback="Keep jump pads")
+            seed(db, "other-world", 1, stage="Edit", outcome="success", scope="@example/elsewhere")
+            seed(db, "older-record", 1, stage=None, outcome="success")
+
+        never_run = Mock(side_effect=AssertionError("Memory must not use inference"))
+        for width, height in ((1220, 850), (900, 730)):
+            self.open_window(never_run)
+            self.window.objective_runner = self.window.savi_writer = never_run
+            self.root.geometry(f"{width}x{height}")
+            self.root.deiconify()
+            panel = self.window.memory_page
+            self.window.nav_buttons[panel].invoke()
+            panel.query.set("parkour")
+            self.pump_until(lambda: len(panel.entries) == 4)
+            self.assertIn(world, panel.scope.get())
+            self.assertEqual({row.task_id for row in panel.entries}, {"parkour-task", "older-record"})
+            inspection = next(i for i, row in enumerate(panel.entries)
+                              if (row.task_id, row.number) == ("parkour-task", 1))
+            panel.results.selection_set(str(inspection))
+            self.root.update()
+            self.assertIn("Refine the parkour jumps", panel.detail.get("1.0", "end"))
+            self.assertIn("Keep normal jumps", panel.detail.get("1.0", "end"))
+            pushed = next(i for i, row in enumerate(panel.entries) if row.number == 2)
+            panel.results.selection_set(str(pushed))
+            self.root.update()
+            self.assertIn(diagnostic, panel.detail.get("1.0", "end"))
+            self.assertEqual((self.root.winfo_width(), self.root.winfo_height()), (width, height))
+            for control in (panel.search, panel.results, panel.detail, panel.open_button):
+                self.assertTrue(control.winfo_viewable())
+                self.assertLessEqual(control.winfo_rootx() + control.winfo_width(), self.root.winfo_rootx() + width)
+                self.assertLessEqual(control.winfo_rooty() + control.winfo_height(), self.root.winfo_rooty() + height)
+            panel.open_button.invoke()
+            self.assertEqual(self.window.history.task["task_id"], "parkour-task")
+            self.assertEqual(self.window.attempts.selection(), ("2",))
+            if width == 1220:
+                self.destroy()
+
+        self.window.show_page(panel)
+        panel.query.set("no such result")
+        self.pump_until(lambda: panel.status.get() == "No matching attempts")
+        self.assertTrue(panel.open_button.instate(["disabled"]))
+        panel.query.set("jump pads")
+        self.pump_until(lambda: [row.number for row in panel.entries] == [3])
+        with closing(connect(self.app)) as db, db:
+            seed(db, "parkour-task", 4, stage="Savi handoff", outcome="handoff_recommended",
+                 final_answer="Keep jump pads in the new route")
+        self.window.refresh_after_worker("parkour-task")
+        self.pump_until(lambda: [row.number for row in panel.entries] == [4, 3])
+        panel.category.set("Savi briefs")
+        self.pump_until(lambda: [row.number for row in panel.entries] == [4])
+        never_run.assert_not_called()
+
     def test_agents_shows_authoritative_quota_without_inference(self):
         from datetime import datetime, timezone
         from astral.quota import Allowance, Quota
