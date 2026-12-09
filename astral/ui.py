@@ -19,7 +19,7 @@ from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
 from .usage import UsageTab
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
-from .replay import continue_block_reason, continue_task, replay_block_reason, replay_task
+from .replay import continue_block_reason, continue_task, replay_block_reason, replay_task, save_task_feedback
 from .savi_assets import image_assignment
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
@@ -452,9 +452,13 @@ class AstralWindow:
         ttk.Label(self.feedback_tab, text="Your feedback").grid(row=1, column=0, sticky="w")
         feedback_frame, self.feedback_input = text_area(self.feedback_tab, height=3)
         feedback_frame.grid(row=2, column=0, sticky="nsew", pady=(5, 7))
-        self.continue_button = ttk.Button(self.feedback_tab, text="Continue task", style="Submit.TButton",
+        feedback_actions = ttk.Frame(self.feedback_tab)
+        feedback_actions.grid(row=3, column=0, sticky="ew")
+        self.continue_button = ttk.Button(feedback_actions, text="Continue task", style="Submit.TButton",
                                           command=self.submit_feedback)
-        self.continue_button.grid(row=3, column=0, sticky="ew")
+        self.continue_button.pack(side="left", padx=(0, 6))
+        self.save_feedback_button = ttk.Button(feedback_actions, text="Save feedback", command=self.save_feedback)
+        self.save_feedback_button.pack(side="left")
         self.feedback_button = ttk.Button(self.retry_bar, text="Continue task with feedback…", style="Submit.TButton",
                                           command=lambda: self.result_tabs.select(self.feedback_tab))
         self.feedback_button.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
@@ -469,20 +473,36 @@ class AstralWindow:
             self.feedback_input.insert("1.0", self.feedback_drafts.get(task_id, ""))
             self.feedback_task = task_id
         blocked = continue_block_reason(self.history)
+        latest = self.history.attempts[-1] if self.history else None
+        can_save = bool(latest and latest["outcome"] != "running" and not self.active)
+        revise = bool(latest and latest["objective_stage"] == "Savi handoff")
         if blocked:
-            self.feedback_info.set(blocked)
+            self.feedback_info.set("Save feedback for future work. Saving does not start a run." if can_save else blocked)
         else:
             number = self.history.attempts[-1]["number"]
-            self.feedback_info.set(f"Reply to the latest saved result (attempt {number}). Your feedback continues this "
+            self.feedback_info.set(f"Describe what to correct in handoff {number}. Astral keeps the earlier brief." if revise else
+                                   f"Reply to the latest saved result (attempt {number}). Your feedback continues this "
                                    "task under the same ID and preserves its earlier attempts. Opening this page makes no model call.")
         state = "normal" if not self.active and not blocked else "disabled"
-        self.feedback_input.configure(state=state)
-        self.continue_button.configure(state=state)
-        self.feedback_button.configure(state="disabled" if self.active else "normal")
-        if blocked:
-            self.feedback_button.grid_remove()
-        else:
-            self.feedback_button.grid()
+        self.feedback_input.configure(state="normal" if can_save else "disabled")
+        self.continue_button.configure(state=state, text="Revise handoff" if revise else "Continue task")
+        self.save_feedback_button.configure(state="normal" if can_save else "disabled")
+        self.feedback_button.configure(state="normal" if can_save else "disabled",
+                                       text="Revise handoff…" if revise else "Give feedback…" if blocked else "Continue task with feedback…")
+        self.feedback_button.grid()
+
+    def save_feedback(self):
+        if self.history is None or self.active:
+            return
+        task_id = self.history.task["task_id"]
+        number = self.history.attempts[-1]["number"]
+        try:
+            save_task_feedback(self.app_root, task_id, number, self.feedback_input.get("1.0", "end-1c"))
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.status.set(str(error))
+            return
+        self.load_task(task_id)
+        self.status.set(f"Feedback saved on attempt {number}.")
 
     def submit_feedback(self):
         if self.history is None or self.active:
@@ -987,7 +1007,7 @@ class AstralWindow:
             lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
-        if continue_block_reason(self.history) is None:
+        if continue_block_reason(self.history) is None and latest["objective_stage"] != "Savi handoff":
             lines.append("Awaiting your input · Open the Your feedback tab below, then Continue task.")
         deployment = None
         for attempt in reversed(attempts):
@@ -1078,6 +1098,7 @@ class AstralWindow:
             f"Attempt {attempt['number']} · {attempt['outcome']}\n"
             f"Follow-up request: {attempt['request_text'] or task['prompt']}\n"
             f"Your feedback: {attempt['user_feedback'] or 'None recorded'}\n"
+            + (f"Saved creator note: {attempt['creator_note']}\n" if attempt["creator_note"] else "") +
             f"Verification: {attempt['verification'] or ('pending' if attempt['outcome'] == 'running' else 'unavailable')}\n"
             f"Exit code: {exit_code if exit_code is not None else 'unavailable'}\n"
             f"Diagnostic: {attempt['diagnostic'] or 'unavailable'}\n\n"

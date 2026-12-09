@@ -15,6 +15,7 @@ from .storage import connect
 from .tasks import start_attempt, utc_now
 from .references import reference_context
 from .savi_assets import annotate_prompts, assignment, validate_assignments
+from .spawn_workspace import inspect_dev_checkout
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
@@ -239,8 +240,33 @@ def focused_brief(request):
         request, re.I)
 
 
+def validate_phase_order(phases, count, verified_dev):
+    if not isinstance(phases, list) or len(phases) != count:
+        raise ValueError("Return one phase dependency record per prompt, in prompt order.")
+    plans = []
+    for index, phase in enumerate(phases, 1):
+        if not isinstance(phase, dict):
+            raise ValueError("Each phase must be a dependency record.")
+        fields = []
+        for key in ("requires", "provides", "verified_existing", "check_in_dev"):
+            items = phase.get(key, [])
+            if not isinstance(items, list) or any(not isinstance(item, str) or not item.strip() for item in items):
+                raise ValueError(f"Prompt {index}: {key} must list feature IDs.")
+            fields.append({item.strip().casefold() for item in items})
+        plans.append(fields)
+    available = set()
+    for index, (requires, provides, existing, conditional) in enumerate(plans, 1):
+        if existing and not verified_dev:
+            raise ValueError(f"Prompt {index}: existing features are unconfirmed. Make the check conditional in the prompt.")
+        later = set().union(*(phase[1] for phase in plans[index:])) - available - provides
+        missing = (requires - available - provides - existing - conditional) | (requires & later)
+        if missing:
+            raise ValueError(f"Prompt {index} requires {', '.join(sorted(missing))} before it is built. Move its check after the build phase.")
+        available.update(provides | existing)
+
+
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
-                  prior_assignments=()):
+                  prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False):
     focused = focused_brief(request)
     prior_by_path = {item["path"]: item["prompt_numbers"] for item in prior_assignments}
     prompt = (
@@ -253,7 +279,13 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "filenames, including design.md. State relevant gameplay numbers directly when they are known. "
         "If a value is unknown, mark it provisional or ask Savi to check the dev build. "
         "Image filenames may identify images the creator will attach. "
-        "avoid claiming to have inspected or changed the world. Work in dev and leave publishing to the creator. "
+        "Work in dev and leave publishing to the creator. Saved handoffs are plans and do not establish that a feature exists. "
+        "For multipart briefs return phases in prompt order, one object per prompt with arrays of matching feature IDs: "
+        "requires, provides, verified_existing, and check_in_dev. Include prerequisites for acceptance checks in requires. "
+        "Put builds before their checks. For example, verify boss pacing and lift unlock only after creating the boss. "
+        "Do not list work from a later prompt as an existing feature or a conditional prerequisite. "
+        "Use verified_existing only for features you can find in the confirmed checkout. Use check_in_dev only for "
+        "uncertain pre-existing features, and make those steps explicitly conditional in the prompt. "
         "Use exactly one short prompt for focused work. Use multiple prompts only when the request has "
         "distinct, substantial build phases that cannot be handled in one pass. Do not split similar changes "
         "into separate prompts. Savi is the builder, not an orchestrator: do not tell Savi to hand work off, "
@@ -307,8 +339,12 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         + ("\nScope boundary: Astral already handled or owns the following work. Do not ask Savi to redo it: "
            + scope_guard + ". Implement only the objective above. Carry pending post-build checks as acceptance criteria, not completed results."
            if scope_guard else "")
+        + (f"\nConfirmed Spawn dev revision {dev_snapshot[1]}. Inspect its local tracked files read-only for relevant features."
+           if dev_snapshot else "\nCurrent Spawn dev state is unconfirmed. Ask Savi to check uncertain existing features in dev before relying on them.")
         + documents
         + conversation
+        + ("\n\nCurrent creator correction. Apply this ahead of any earlier brief or scope it corrects:\n"
+           + json.dumps(feedback, ensure_ascii=False) if feedback else "")
     )
     result = None
     usage = {}
@@ -318,7 +354,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
             original_prompt = prompt
             for revision in range(2):
                 answer.unlink(missing_ok=True)
-                result = writer(app, prompt, answer, 300, sandbox="read-only", model=model,
+                result = writer(dev_snapshot[0] if dev_snapshot else app, prompt, answer, 300, sandbox="read-only", model=model,
                                 images=tuple(Path(path) for path in images if Path(path).is_file()))
                 for name, count in (result.usage or {}).items():
                     usage[name] = usage.get(name, 0) + count
@@ -340,6 +376,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
                         raise ValueError("The brief still relies on source documents. Include their requirements inline.")
                     validate_assignments(data, len(prompts), sum(Path(path).is_file() for path in images))
+                    if "phases" in data or (enforce_phases and len(prompts) > 1):
+                        validate_phase_order(data.get("phases"), len(prompts), bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):
                         if any(SOURCE_FILE.search(plan["purpose"]) or SOURCE_DEPENDENCY.search(plan["purpose"])
                                for plan in data.get(field) or []):
@@ -487,6 +525,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                 raise ValueError("The saved Savi brief could not be resumed.")
             if latest["outcome"] == "running":
                 raise ValueError("Another attempt for this task is already running.")
+            if continuation_attempt is not None and latest["number"] != continuation_attempt:
+                raise ValueError("This task has a newer attempt. Refresh it before revising.")
             number = latest["number"] + 1
             if inherit_image_assignments:
                 prior_prompt_count = len((latest["final_answer"] or "").split(PROMPT_SEPARATOR))
@@ -524,12 +564,16 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         from .quota import current_quota
         snapshot = current_quota()
         quota_blocked = bool(snapshot and snapshot.ordinary_usage_allowed is False)
+    dev_snapshot = None
     if writer and not quota_blocked:
         notify("Drafting the Savi brief and any visual references…")
+        if writer is run_codex:
+            dev_snapshot = inspect_dev_checkout(app, target)
         drafted, result = draft_handoff(writer, Path(app).resolve(), request, target, images, balance, model,
                                         documents, conversation,
                                         work_route.direct_scope if work_route and work_route.mode == "mixed" else "",
-                                        prior_assignments)
+                                        prior_assignments, feedback=user_feedback, dev_snapshot=dev_snapshot,
+                                        enforce_phases=writer is run_codex)
     elif quota_blocked:
         result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
     reference_note = ""
@@ -608,17 +652,21 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     use_lock_in, lock_reason = lock_in_choice(
         request, documents + (conversation if existing_id else ""), balance, drafted[3] if drafted else None,
     )
-    prompts = [prompts[0].removeprefix("/lock-in "), *prompts[1:]]
-    if use_lock_in:
+    prompts = [] if user_feedback and not writer else [prompts[0].removeprefix("/lock-in "), *prompts[1:]]
+    if use_lock_in and prompts:
         prompts[0] = "/lock-in " + prompts[0]
     brief = PROMPT_SEPARATOR.join(prompts)
-    diagnostic = " ".join(filter(None, (reason, advice, lock_reason, reference_note,
+    state_note = (f"Drafting checkout matched Spawn dev at {dev_snapshot[1][:12]}." if dev_snapshot else
+                  "Current Spawn dev state was not confirmed.")
+    diagnostic = " ".join(filter(None, (reason, state_note, advice, lock_reason, reference_note,
                          "Ready to copy. Delivery is unconfirmed; Savi's result has not been verified.")))
     outcome = "handoff_recommended"
-    if writer and not drafted:
+    if not prompts or (writer and not drafted):
         outcome = "brief_failed"
         failure = "The model returned an invalid brief or no readable result."
-        if result is None:
+        if not writer:
+            failure = "Revising with feedback requires a Savi drafting model."
+        elif result is None:
             failure = "The Codex drafting process could not be started or its result could not be read."
         elif result.timed_out:
             failure = "Codex timed out while drafting the brief."

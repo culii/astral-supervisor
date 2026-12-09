@@ -58,7 +58,9 @@ def memory_rows(db, app, project, world, *, task_id=None, references=False):
     reference_columns = ", a.reference_context, a.savi_references" if references else ""
     return db.execute(f"""
         SELECT t.prompt, a.task_id, a.number, a.outcome, a.objective_stage,
-               a.request_text, a.user_feedback, a.final_answer, a.work_route,
+               a.request_text, COALESCE(a.creator_note || char(10) || a.user_feedback,
+                                        a.creator_note, a.user_feedback) AS user_feedback,
+               a.final_answer, a.work_route,
                a.model_reason, a.verification, a.diagnostic,
                COALESCE(a.finished_at, a.started_at) AS entry_date {reference_columns}
         FROM attempts a JOIN tasks t USING(task_id)

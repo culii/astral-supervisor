@@ -158,6 +158,32 @@ def dev_world(app, checkout):
     return world if origin.decode().strip() == remote else None
 
 
+def inspect_dev_checkout(app, world):
+    """Use only a clean local checkout whose HEAD matches the current Spawn dev ref."""
+    if not WORLD.fullmatch(world) or CREDENTIAL.search(world):
+        return None
+    checkout = Path(app).resolve() / ".astral" / "worlds" / world[1:].lower()
+    if checkout.resolve() != checkout or not checkout.is_dir():
+        return None
+    try:
+        if dev_world(app, checkout) != world.lower() or status(checkout):
+            return None
+        if Path(git(checkout, "rev-parse", "--show-toplevel").decode().strip()).resolve() != checkout:
+            return None
+        head = git(checkout, "rev-parse", "HEAD").decode().strip()
+        for _, identity, token_file in verified_accounts(spawn_directory(), OfficialClient()):
+            if world in identity.worlds:
+                result = spawn_git(["-C", str(checkout), "ls-remote", "--exit-code",
+                                    f"https://git.spawn.co/{world}.git", "refs/heads/main"],
+                                   token_file, identity.handle[2:])
+                if not result.returncode and result.stdout.split() == [head.encode("ascii"), b"refs/heads/main"]:
+                    if not status(checkout) and git(checkout, "rev-parse", "HEAD").decode().strip() == head:
+                        return checkout, head
+    except (ValueError, OSError):
+        return None
+    return None
+
+
 def send_to_dev(app, checkout, relative, patch, base):
     """Push exactly the verified file set to Spawn's dev branch using the linked account."""
     paths = (relative,) if isinstance(relative, str) else tuple(relative)

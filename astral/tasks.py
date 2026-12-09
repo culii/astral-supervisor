@@ -128,10 +128,17 @@ def retry(
             number = latest["number"] + 1
             selection = retry_model(model, latest["requested_model"], latest["number"])
             start_attempt(connection, task_id, number, selection)
+            feedback = latest["creator_note"] or latest["user_feedback"]
+            if feedback:
+                connection.execute("UPDATE attempts SET user_feedback=? WHERE task_id=? AND number=?",
+                                   (feedback, task_id, number))
         if on_started is not None:
             on_started(task_id)
+        request = task["prompt"]
+        if feedback:
+            request += "\n\nCreator feedback for this retry (the saved verification rule still applies):\n" + feedback
         outcome = execute_attempt(
-            connection, task_id, number, project, task["prompt"], timeout, runner, target, selection,
+            connection, task_id, number, project, request, timeout, runner, target, selection,
             app_root=app_root,
         )
     return number, outcome

@@ -20,12 +20,35 @@ def continue_block_reason(history):
     if any(attempt["outcome"] == "running" for attempt in history.attempts):
         return "Another attempt for this task is already running."
     latest = history.attempts[-1]
+    if latest["objective_stage"] == "Savi handoff":
+        return None
     if (history.task["expect_file"] is not None
             or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing")):
         return "This saved workflow supports re-attempting, but cannot continue with review feedback."
     if latest["outcome"] not in ("needs_review", "needs_clarification"):
         return "This task is not awaiting review or clarification."
     return None
+
+
+def clean_feedback(feedback):
+    if not isinstance(feedback, str) or not feedback.strip():
+        raise ValueError("Enter your feedback before continuing this task.")
+    if len(feedback) > 12000:
+        raise ValueError("Keep review feedback within 12,000 characters.")
+    return CREDENTIAL.sub("[redacted]", feedback.strip())
+
+
+def save_task_feedback(app, task_id, number, feedback):
+    """Save a correction on a finished attempt without running its workflow."""
+    feedback = clean_feedback(feedback)
+    db = connect(app)
+    if db is None:
+        raise ValueError("This task could not be found.")
+    with closing(db), db:
+        updated = db.execute("""UPDATE attempts SET creator_note=? WHERE task_id=? AND number=?
+                                AND outcome<>'running'""", (feedback, task_id, number)).rowcount
+        if not updated:
+            raise ValueError("Select a finished attempt before saving feedback.")
 
 
 def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
@@ -38,11 +61,7 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     latest = history.attempts[-1]
     if latest["number"] != expected_attempt:
         raise ValueError("This task has a newer attempt. Refresh it before continuing.")
-    if not isinstance(feedback, str) or not feedback.strip():
-        raise ValueError("Enter your feedback before continuing this task.")
-    if len(feedback) > 12000:
-        raise ValueError("Keep review feedback within 12,000 characters.")
-    feedback = CREDENTIAL.sub("[redacted]", feedback.strip())
+    feedback = clean_feedback(feedback)
     evidence = [{"attempt": row["number"], "stage": row["objective_stage"], "outcome": row["outcome"],
                  "result": (row["final_answer"] or row["diagnostic"] or "")[:10000],
                  "verification": row["verification"], "diff": (row["diff"] or "")[:10000]}
@@ -54,6 +73,16 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
         images = tuple(Path(path) for path in paths if isinstance(path, str) and Path(path).is_file())
     except (ValueError, TypeError):
         images = ()
+    if latest["objective_stage"] == "Savi handoff":
+        route = read_work_route(latest)
+        scope = latest["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
+        return record_handoff(
+            app, history.task["workspace"], scope, "Revising a Savi handoff with creator feedback.",
+            latest["savi_world"], notify, images=images, writer=savi_writer, task_id=task_id,
+            documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
+            on_started=on_started, work_route=route, continuation_attempt=expected_attempt,
+            user_feedback=feedback, inherit_image_assignments=True,
+        )
     return objective(app, history.task["workspace"], history.task["prompt"], runner, notify,
                      task_id, latest["savi_world"], images=images, on_started=on_started,
                      documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
@@ -76,6 +105,13 @@ def replay_block_reason(history):
     return "This older record lacks the workflow information needed to re-attempt it."
 
 
+def read_work_route(attempt):
+    try:
+        return WorkRoute(**json.loads(attempt["work_route"])) if attempt["work_route"] else None
+    except (ValueError, TypeError):
+        return None
+
+
 def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_codex, savi_writer=None,
                 override=None, notify=lambda message: None, on_started=None):
     history = get_task(app, task_id)
@@ -92,22 +128,19 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
                        and not latest["diff"]
                        and savi_route(task["prompt"], context) == "You asked for a Savi handoff.")
     if latest["objective_stage"] == "Savi handoff" or recover_handoff:
-        saved_route = None
-        try:
-            if latest["work_route"]:
-                saved_route = WorkRoute(**json.loads(latest["work_route"]))
-        except (ValueError, TypeError):
-            pass
+        saved_route = read_work_route(latest)
         try:
             images = tuple(json.loads(latest["savi_references"] or "[]"))
         except (ValueError, TypeError):
             images = ()
         return record_handoff(
-            app, task["workspace"], saved_route.savi_scope if saved_route and saved_route.savi_scope else task["prompt"],
+            app, task["workspace"], latest["request_text"] if latest["objective_stage"] == "Savi handoff" and latest["request_text"]
+            else saved_route.savi_scope if saved_route and saved_route.savi_scope else task["prompt"],
             "Manual re-attempt of the original Savi request.", context, notify,
             images=images, writer=savi_writer, task_id=task_id, documents=latest["reference_context"] or "",
             conversation=latest["conversation_context"] or "", on_started=on_started, selection=selection,
-            work_route=saved_route,
+            work_route=saved_route, user_feedback=latest["creator_note"] or latest["user_feedback"],
+            inherit_image_assignments=True,
         )
     if task["prompt"] == PROMPT:
         with closing(connect(app)) as db:
@@ -124,9 +157,11 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
             execute_attempt(db, task_id, number, Path(task["workspace"]), task["prompt"], 120,
                             objective_runner, None, selection, app_root=app)
         return task_id
-    resume = can_resume_spawn(app, history)
+    note = latest["creator_note"]
+    resume = can_resume_spawn(app, history) and not note
     return objective(
         app, task["workspace"], task["prompt"], objective_runner, notify, task_id, context,
         resume=resume, reattempt=not resume, on_started=on_started,
         documents=latest["reference_context"] or "", conversation=latest["conversation_context"] or "",
+        review_feedback=note, expected_attempt=latest["number"] if note else None,
     )

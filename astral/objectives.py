@@ -67,7 +67,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         history = get_task(app, task_id)
         if review_feedback is not None:
             from .replay import continue_block_reason
-            blocked = continue_block_reason(history)
+            blocked = None if reattempt and history else continue_block_reason(history)
             if blocked:
                 raise ValueError(blocked)
             if history.attempts[-1]["number"] != expected_attempt:

@@ -24,7 +24,8 @@ def active_world(app, world=None):
         return row[0] if row else None
 ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider",
                    "savi_world", "savi_references", "reference_context", "request_text",
-                   "conversation_context", "image_details", "savi_attachments", "user_feedback", "work_route")
+                   "conversation_context", "image_details", "savi_attachments", "user_feedback", "work_route",
+                   "creator_note")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -63,6 +64,7 @@ CREATE TABLE attempts (
     savi_attachments TEXT,
     user_feedback TEXT,
     work_route TEXT,
+    creator_note TEXT,
     PRIMARY KEY (task_id, number)
 )
 """

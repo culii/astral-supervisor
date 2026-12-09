@@ -85,3 +85,45 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "newer attempt"):
             continue_task(self.app, "review", "Use a clearer title", expected_attempt=1, runner=self.fail)
         self.assertEqual(len(get_task(self.app, "review").attempts), 2)
+class SaviCorrectionTests(unittest.TestCase):
+    def test_corrected_handoff_rejects_check_before_boss_and_saves_feedback(self):
+        from astral.runner import ProcessResult
+        from astral.replay import continue_task
+        from astral.savi import PROMPT_SEPARATOR, record_handoff, save_lock_in_balance
+        from astral.recall import select_evidence
+
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder).resolve()
+            world = "@creator/arena"
+            save_lock_in_balance(app, "creator", 0)
+            task_id = record_handoff(app, None, "Overhaul boss progression and distinct mutation stages", "Test",
+                                     world, lambda _: None)
+            original = get_task(app, task_id).attempts[0]["final_answer"]
+            correction = "Build the boss before testing boss pacing or lift unlock."
+            calls = []
+
+            def writer(root, prompt, output, timeout, **kwargs):
+                self.assertIn(correction, prompt)
+                self.assertIn("Current Spawn dev state is unconfirmed", prompt)
+                calls.append(prompt)
+                if len(calls) == 1:
+                    prompts = ["Test boss pacing before the lift.", "Build the boss."]
+                    phases = [{"requires": ["boss"]}, {"provides": ["boss"]}]
+                else:
+                    self.assertIn("requires boss before it is built", prompt)
+                    prompts = ["Tune mutation progression up to the final room.",
+                               "Build the boss, then test pacing and the lift unlock."]
+                    phases = [{"provides": ["progression"]}, {"requires": ["progression", "boss"], "provides": ["boss"]}]
+                output.write_text(json.dumps({"prompts": prompts, "phases": phases}), encoding="utf-8")
+                return ProcessResult(0)
+
+            self.assertEqual(continue_task(app, task_id, correction, expected_attempt=1,
+                                           runner=self.fail, savi_writer=writer), task_id)
+            first, updated = get_task(app, task_id).attempts
+            self.assertEqual(first["final_answer"], original)
+            self.assertEqual(updated["user_feedback"], correction)
+            self.assertEqual(updated["outcome"], "handoff_recommended")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("Build the boss, then test pacing", updated["final_answer"].split(PROMPT_SEPARATOR)[1])
+            self.assertIn(correction, select_evidence(app, None, world, "Tune boss progression",
+                                                     follow_up=False, reuse_reference=False)[2])

@@ -152,7 +152,15 @@ Start new work in **Overview → Command Centre**. In **Tasks**, select a saved
 task to inspect each attempt’s verification, answer, and diff. The UI uses the
 same Astral history as the command line.
 
-When a task is awaiting review or clarification, choose **Give feedback…** in
+Use **Your feedback → Save feedback** to save a correction on a finished task
+without starting a run. Relevant corrections can be recalled for related work.
+For a Savi handoff, **Revise handoff** drafts another attempt under the same
+task ID with the correction and prior references. Astral checks declared phase
+dependencies before offering a multipart brief. It can use a clean local world
+checkout when its commit matches Spawn dev. Otherwise the brief asks Savi to
+check uncertain prerequisites in dev.
+
+When a task is awaiting review or clarification, choose **Continue task with feedback…** in
 Tasks (or open **Your feedback**), enter your answer or requested adjustment,
 and click **Continue task**. This continues the latest result under the same
 task ID using its saved request, findings, and reference context. Earlier
