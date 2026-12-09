@@ -403,6 +403,11 @@ class DesktopTests(unittest.TestCase):
         request = "Overhaul terrain, multiplayer and progression"
         task_id = record_handoff(self.app, None, request, "Test handoff", world, lambda _: None,
                                  images=images)
+        assignments = [dict(path=str(images[0]), prompt_numbers=[1], purpose="First layout"),
+                       dict(path=str(images[1]), prompt_numbers=[2], purpose="Second lighting")]
+        with closing(connect(self.app)) as db, db:
+            db.execute("UPDATE attempts SET savi_attachments=? WHERE task_id=? AND number=1",
+                       (json.dumps(assignments), task_id))
         record_handoff(self.app, None, "Refine the arena", "Older workflow", other, lambda _: None)
         with closing(connect(self.app)) as db, db:
             db.execute("UPDATE attempts SET savi_world=NULL, savi_references=NULL WHERE task_id<>?", (task_id,))
@@ -433,8 +438,13 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(len(page.prompts), 2)
             self.assertFalse(page.prompts[0].startswith("/lock-in"))
             page.prompt_picker.current(1)
-            page.show_prompt()
+            page.show_prompt(object())
+            self.assertEqual(page.references.selection(), ("1",))
+            self.assertEqual(page.references.set("1", "prompts"), "Prompt 2")
             images[0].unlink()
+            page.show_references()
+            self.assertEqual(page.references.set("0", "status"), "Missing")
+            self.assertEqual(page.references.set("1", "status"), "Available")
             with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
                 page.copy_prompt.invoke()
                 page.copy_prompt.invoke()
@@ -454,9 +464,25 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(copy.call_count, 2)
             self.assertEqual(page.references.set("0", "status"), "Missing")
             self.assertEqual(page.references.set("1", "file"), images[1].name)
+            self.root.deiconify()
+            for size in ("1220x850", "900x730"):
+                self.root.geometry(size)
+                self.root.update()
+                for widget in (page.world_picker, page.prompt_picker, page.prompt, page.references, page.copy_image):
+                    self.assertTrue(widget.winfo_viewable())
+                    self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                         self.root.winfo_rooty() + self.root.winfo_height())
             page.open_task.invoke()
             self.assertEqual(self.window.tasks.selection(), (task_id,))
             self.assertEqual(self.window.attempts.selection(), ("1",))
+            self.assertIn("Ready to copy", self.window.latest_result.get())
+            for size in ("1220x850", "900x730"):
+                self.root.geometry(size)
+                self.root.update()
+                for widget in (self.window.tasks, self.window.attempts, self.window.result_tabs):
+                    self.assertTrue(widget.winfo_viewable())
+                    self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                         self.root.winfo_rooty() + self.root.winfo_height())
 
     def test_spawn_panel_empty_store(self):
         with patch("astral.spawn.spawn_directory", return_value=self.app / "missing"):
@@ -1261,6 +1287,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
                 ("older", 1, "2025-12-01T10:00:00+00:00", None, "success",
                  None, None, None, None),
             ])
+        self.open_window(self.fail)
+        self.destroy()
         self.open_window(self.fail)
         self.window.nav_buttons[self.window.history_page].invoke()
         self.assertEqual(self.window.tasks.selection(), ("parkour",))

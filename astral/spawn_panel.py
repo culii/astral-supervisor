@@ -31,8 +31,8 @@ class SpawnPanel(ttk.Frame):
         self.balance = tk.StringVar(self)
         self.link_status = tk.StringVar(self)
         self.brief_status = tk.StringVar(self)
-        self.columnconfigure(0, weight=2, uniform="spawn")
-        self.columnconfigure(1, weight=3, uniform="spawn")
+        self.columnconfigure(0, weight=1, uniform="spawn")
+        self.columnconfigure(1, weight=2, uniform="spawn")
         self.rowconfigure(1, weight=1)
 
         header = ttk.Frame(self, padding=12)
@@ -70,7 +70,7 @@ class SpawnPanel(ttk.Frame):
         objective_frame.pack(fill="x")
         self.open_task = ttk.Button(brief, text="Open originating attempt",
                                     command=lambda: open_attempt(self.handoff["task_id"], self.handoff["number"]))
-        self.open_task.pack(anchor="w", pady=(4, 6))
+        self.open_task.pack(anchor="e", pady=(4, 6))
 
         actions = ttk.Frame(brief)
         actions.pack(fill="x")
@@ -93,7 +93,7 @@ class SpawnPanel(ttk.Frame):
         files = ttk.Frame(file_list)
         files.pack(side="left", fill="x", expand=True)
         self.references = ttk.Treeview(files, columns=("file", "status", "prompts"), show="headings",
-                                       selectmode="browse", height=2)
+                                       selectmode="browse", height=3)
         self.references.heading("file", text="File")
         self.references.heading("status", text="Availability")
         self.references.column("file", width=90, minwidth=60)

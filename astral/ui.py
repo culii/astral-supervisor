@@ -455,7 +455,7 @@ class AstralWindow:
         self.continue_button = ttk.Button(self.feedback_tab, text="Continue task", style="Submit.TButton",
                                           command=self.submit_feedback)
         self.continue_button.grid(row=3, column=0, sticky="ew")
-        self.feedback_button = ttk.Button(self.retry_bar, text="Give feedback…",
+        self.feedback_button = ttk.Button(self.retry_bar, text="Continue task with feedback…", style="Submit.TButton",
                                           command=lambda: self.result_tabs.select(self.feedback_tab))
         self.feedback_button.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
 
@@ -981,7 +981,8 @@ class AstralWindow:
         task = self.history.task
         attempts = self.history.attempts
         latest = attempts[-1]
-        lines = [task_result(latest), f"{latest['outcome']} · Attempt {latest['number']}"]
+        status = "Ready to copy" if latest["outcome"] == "handoff_recommended" else latest["outcome"]
+        lines = [task_result(latest), f"{status} · Attempt {latest['number']}"]
         if latest["work_route"]:
             lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
         if latest["objective_stage"] == "Savi handoff":
