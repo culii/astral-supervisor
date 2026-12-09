@@ -723,7 +723,7 @@ class DesktopTests(unittest.TestCase):
         self.window.objective_input.insert("1.0", "Overhaul terrain, multiplayer and progression for @example/park")
         self.window.objective_button.invoke()
         self.pump_until(lambda: not self.window.active)
-        self.assertIn("reported 1", self.window.lock_in_status.get())
+        self.assertIn("Select a world", self.window.lock_in_status.get())
         self.assertIn("Attach its reference images", self.window.workflow.get())
         with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
             self.window.copy_brief.invoke()
@@ -837,6 +837,46 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.current_page, self.window.history_page)
         self.assertEqual(self.window.tasks.selection(), (task_id,))
         self.assertEqual(self.window.attempts.selection(), ("2",))
+
+    def test_overview_world_balances_and_draft_survive_navigation(self):
+        from astral.savi import save_lock_in_balance
+        from astral.storage import active_world
+        from astral.references import Reference
+
+        save_lock_in_balance(self.app, "alice", 0)
+        save_lock_in_balance(self.app, "bob", 3)
+        active_world(self.app, "@alice/park")
+        self.open_window(self.fail)
+        self.assertIn("@alice reported 0", self.window.lock_in_status.get())
+        self.assertIn("Creator report", self.window.lock_in_status.get())
+        self.window.objective_input.insert("1.0", "A draft objective")
+        self.window.images = (self.app / "draft.png",)
+        self.window.references = (Reference("design.md", "Draft reference"),)
+        self.window.select_spawn_world("@bob/world")
+        self.assertIn("@bob reported 3", self.window.lock_in_status.get())
+        self.window.select_spawn_world("@charlie/world")
+        self.assertIn("Unknown", self.window.lock_in_status.get())
+        self.window.show_page(self.window.settings_page)
+        self.window.show_page(self.window.command)
+        self.assertEqual(self.window.objective_input.get("1.0", "end-1c"), "A draft objective")
+        self.assertEqual(len(self.window.images), 1)
+        self.assertEqual(len(self.window.references), 1)
+        self.destroy()
+        self.open_window(self.fail)
+        self.assertIn("@charlie/world", self.window.spawn_status.get())
+        self.assertIn("Unknown", self.window.lock_in_status.get())
+
+    def test_overview_controls_fit_both_window_sizes(self):
+        self.open_window(self.fail)
+        self.root.deiconify()
+        for width, height in ((1220, 850), (900, 730)):
+            self.root.geometry(f"{width}x{height}")
+            self.root.update()
+            for widget in (self.window.objective_input, self.window.reference_button,
+                           self.window.objective_button, self.window.recent_tasks):
+                self.assertTrue(widget.winfo_viewable())
+                self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), self.root.winfo_rootx() + width)
+                self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(), self.root.winfo_rooty() + height)
 
     def test_usage_routes_totals_and_attempt_navigation(self):
         with closing(connect(self.app, create=True)) as connection, connection:

@@ -188,19 +188,21 @@ class AstralWindow:
         ttk.Label(card, text="What shall we build?", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         objective_frame, self.objective_input = text_area(card, height=3)
         self.objective_input.bind("<<Paste>>", self.paste_objective)
+        self.objective_input.bind("<KeyRelease>", lambda _: self.show_target())
         self.objective_input.configure(undo=False)
         objective_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=10)
         self.spawn_status = tk.StringVar(root, f"Active Spawn world: {self.spawn_context}" if self.spawn_context
                                          else "Select a world in Spawn & Savi." if worlds else "")
         self.spawn_label = ttk.Label(card, textvariable=self.spawn_status)
         self.spawn_label.grid(row=5, column=0, columnspan=2, sticky="w")
+        self.project.trace_add("write", lambda *_: self.show_target())
         ttk.Label(card, text="Local project (optional for Spawn)").grid(row=2, column=0, sticky="w")
         ttk.Entry(card, textvariable=self.project).grid(row=3, column=0, sticky="ew")
         ttk.Button(card, text="Browse…", command=self.browse).grid(row=3, column=1, padx=(6, 0))
         self.objective_button = ttk.Button(card, text="Submit", style="Submit.TButton", command=self.submit_objective)
-        self.objective_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.objective_button.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         extras = ttk.Frame(card)
-        extras.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        extras.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Button(extras, text="Attach images…", command=self.attach_images).pack(side="left")
         self.reference_button = ttk.Button(extras, text="Add reference file…", command=self.attach_references)
         self.reference_button.pack(side="left", padx=6)
@@ -209,7 +211,7 @@ class AstralWindow:
         self.image_label = ttk.Label(card, textvariable=self.image_status)
         self.image_label.grid(row=7, column=0, columnspan=2, sticky="w")
         lock_ins = ttk.Frame(card)
-        lock_ins.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        lock_ins.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(3, 0))
         update_lock_ins = ttk.Button(lock_ins, text="Update Lock-ins…", command=self.update_lock_ins)
         update_lock_ins.pack(side="left")
         self.lock_in_status = tk.StringVar(root)
@@ -276,6 +278,20 @@ class AstralWindow:
         self.spawn_label.configure(wraplength=max(1, event.width - 36))
         self.image_label.configure(wraplength=max(1, event.width - 36))
 
+    def show_target(self):
+        request = self.objective_input.get("1.0", "end-1c")
+        project = self.project.get().strip()
+        use_spawn = self.spawn_build or "spawn" in request.lower()
+        explicit = WORLD.search(request.lower()) if use_spawn or not project else None
+        if explicit:
+            self.spawn_status.set(f"Target Spawn world: {explicit[0]}")
+        elif self.spawn_context and (use_spawn or not project):
+            self.spawn_status.set(f"Active Spawn world: {self.spawn_context}")
+        elif project:
+            self.spawn_status.set(f"Target project: {project}")
+        else:
+            self.spawn_status.set("Select a project or Spawn world when needed.")
+
     def build_recent_tasks(self):
         panel = ttk.Frame(self.command, padding=14)
         panel.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(14, 0))
@@ -284,12 +300,14 @@ class AstralWindow:
         ttk.Label(panel, textvariable=self.recent_status).pack(anchor="w")
         table = ttk.Frame(panel)
         table.pack(fill="both", expand=True, pady=(6, 0))
-        self.recent_tasks = ttk.Treeview(table, columns=("request", "status"), show="headings",
+        self.recent_tasks = ttk.Treeview(table, columns=("request", "status", "result"), show="headings",
                                          height=4, selectmode="browse")
         self.recent_tasks.heading("request", text="Request")
         self.recent_tasks.heading("status", text="Latest status")
+        self.recent_tasks.heading("result", text="Latest result")
         self.recent_tasks.column("request", width=250)
         self.recent_tasks.column("status", width=160, stretch=False)
+        self.recent_tasks.column("result", width=300)
         scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.recent_tasks.yview)
         scrollbar.pack(side="right", fill="y")
         self.recent_tasks.configure(yscrollcommand=scrollbar.set)
@@ -611,12 +629,14 @@ class AstralWindow:
         self.update_attachment_status()
 
     def show_lock_ins(self):
-        balance = lock_in_balance(self.app_root)
-        label = (f"@{balance.account} last reported {balance.remaining} Lock-ins on {balance.checked_at[:10]} (UTC)"
-                 if balance else "Spawn Lock-ins remaining: Unknown")
+        creator = self.spawn_context[1:].split("/", 1)[0] if self.spawn_context else None
+        balance = lock_in_balance(self.app_root, creator) if creator else None
+        label = (f"@{balance.account} reported {balance.remaining} · Creator report · {balance.checked_at[:10]} UTC"
+                 if balance else f"@{creator} · Unknown · No creator report" if creator else "Lock-ins: Unknown · Select a world")
         self.lock_in_status.set(label)
 
     def update_lock_ins(self, creator=None):
+        creator = creator or (self.spawn_context[1:].split("/", 1)[0] if self.spawn_context else None)
         balance = lock_in_balance(self.app_root, creator)
         account = creator or simpledialog.askstring("Spawn Lock-ins", "Creator account shown in Spawn",
                                                      initialvalue=f"@{balance.account}" if balance else "", parent=self.root)
@@ -703,8 +723,10 @@ class AstralWindow:
             self.pending_objective = None
         self.spawn_context = world
         self.spawn_status.set(f"Active Spawn world: {world}")
+        self.show_lock_ins()
         self.spawn_build = True
         self.project.set("")
+        self.show_target()
 
     def run_objective(self, project, request, images=(), context=None, references=()):
         task_id = converse(self.app_root, project, request, self.objective_runner,
@@ -758,6 +780,8 @@ class AstralWindow:
                     self.settings_page.refresh_choices()
                 elif event == "stage":
                     self.workflow.set(value)
+                    if self.active:
+                        self.refresh_history(keep_selection=True)
                 elif event == "feedback_saved":
                     if self.pending_objective == value:
                         self.pending_objective = None
@@ -824,7 +848,8 @@ class AstralWindow:
             task_id = task["task_id"]
             self.recent_attempts[task_id] = task["number"]
             request = " ".join(task["prompt"].split()) or "(empty request)"
-            self.recent_tasks.insert("", "end", iid=task_id, values=(request, task["outcome"]))
+            result = " ".join(task_result(task).split())
+            self.recent_tasks.insert("", "end", iid=task_id, values=(request, task["outcome"], result))
         self.recent_status.set("Select a task to open its latest attempt." if rows else "No saved tasks yet.")
         if not rows or (self.active and active_task is None):
             return
@@ -842,6 +867,7 @@ class AstralWindow:
         if model == "CLI default":
             model = "Codex CLI default"
         self.route.set(
+            ("Current activity\n" if self.active else "Last saved task · Idle\n") +
             f"Stage: {stage} · {latest['outcome']}\n"
             f"Provider: {provider or ('Local' if local else 'Unknown')}\n"
             f"Selected model: {model if model != 'unknown' else 'Unknown'}\n"
