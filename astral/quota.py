@@ -129,10 +129,14 @@ def current_quota(*, refresh=False):
 
 def format_allowance(label, window):
     if window.remaining is None:
-        return f"{label}: Unknown"
+        if not window.resets_at:
+            return f"{label}: Unknown"
+        remaining = "Unknown"
+    else:
+        remaining = f"{window.remaining}% remaining"
     reset = (datetime.fromtimestamp(window.resets_at, timezone.utc).strftime("%d %b %H:%M UTC")
              if window.resets_at else "Unknown")
-    return f"{label}: {window.remaining}% remaining · resets {reset}"
+    return f"{label}: {remaining} · resets {reset}"
 
 
 def quota_text(quota):

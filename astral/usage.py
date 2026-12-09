@@ -84,9 +84,24 @@ class UsageTab(ttk.Frame):
 
         self.columnconfigure(0, weight=1, uniform="usage_summary")
         self.columnconfigure(1, weight=1, uniform="usage_summary")
-        self.rowconfigure(1, weight=1)
-        top = ttk.Notebook(self, height=190)
-        top.grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, 10))
+        self.rowconfigure(2, weight=1)
+        allowance = ttk.Frame(self, padding=(12, 8))
+        allowance.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        allowance.columnconfigure((0, 1), weight=1, uniform="allowance")
+        ttk.Label(allowance, text="Codex subscription allowance", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        self.allowance_windows = []
+        for column in range(2):
+            label = ttk.Label(allowance, justify="left")
+            label.grid(row=1, column=column, sticky="ew", padx=(0, 8))
+            label.bind("<Configure>", lambda event, widget=label: widget.configure(wraplength=event.width))
+            self.allowance_windows.append(label)
+        self.allowance_source = ttk.Label(allowance)
+        self.allowance_source.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.quota.trace_add("write", self.show_allowance)
+        self.show_allowance()
+        top = ttk.Notebook(self, height=158)
+        top.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 10))
         workforce = ttk.Frame(top, padding=12)
         top.add(workforce, text="Provider workforce")
         workforce.columnconfigure(0, weight=1)
@@ -95,7 +110,7 @@ class UsageTab(ttk.Frame):
         ttk.Label(workforce, text="Models and evidence", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(workforce, text="Refresh discovery", command=refresh_catalog,
                    state="normal" if refresh_catalog else "disabled").grid(row=0, column=1, sticky="e")
-        self.workforce = ttk.Treeview(workforce, columns=("evidence", "value"), height=6)
+        self.workforce = ttk.Treeview(workforce, columns=("evidence", "value"), height=4)
         self.workforce.heading("#0", text="Provider / model")
         self.workforce.heading("evidence", text="Evidence")
         self.workforce.heading("value", text="Role / detail")
@@ -111,7 +126,7 @@ class UsageTab(ttk.Frame):
         policy.columnconfigure(0, weight=1)
         policy.rowconfigure(1, weight=1)
         ttk.Label(policy, text="Active routing rules", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
-        self.routing_text = tk.Text(policy, height=10, width=35, wrap="word", state="disabled",
+        self.routing_text = tk.Text(policy, height=5, width=35, wrap="word", state="disabled",
                                     background="#101827", foreground="#e6e9f2", borderwidth=0,
                                     padx=8, pady=6)
         self.routing_text.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
@@ -120,16 +135,12 @@ class UsageTab(ttk.Frame):
         self.routing_text.configure(yscrollcommand=policy_scroll.set)
         preferences = ttk.Frame(top)
         top.add(preferences, text="Routing preferences & totals")
-        top.bind("<<NotebookTabChanged>>", lambda _: top.configure(height=190 if top.index("current") == 0 else 345))
+        top.bind("<<NotebookTabChanged>>", lambda _: top.configure(height=158 if top.index("current") == 0 else 176))
         preferences.columnconfigure(0, weight=1, uniform="preferences")
         preferences.columnconfigure(1, weight=1, uniform="preferences")
         routes = ttk.Frame(preferences, padding=12)
         routes.grid(row=0, column=0, sticky="nsew")
-        ttk.Label(routes, text="Configured models", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(routes, text="Worker provider: Codex").pack(anchor="w", pady=(6, 0))
-        ttk.Label(routes, textvariable=self.everyday).pack(anchor="w")
-        ttk.Label(routes, textvariable=self.stronger).pack(anchor="w")
-        ttk.Label(routes, text="Model IDs are routing preferences.").pack(anchor="w", pady=(5, 0))
+        ttk.Label(routes, text="Supervisor preference", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(routes, textvariable=self.settings_error, wraplength=400).pack(anchor="w")
         self.build_supervisor(routes)
 
@@ -137,11 +148,9 @@ class UsageTab(ttk.Frame):
         summary.grid(row=0, column=1, sticky="nsew")
         ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
-        ttk.Label(summary, text="Subscription quota / remaining allowance", style="Heading.TLabel").pack(anchor="w", pady=(5, 0))
-        ttk.Label(summary, textvariable=self.quota, justify="left", wraplength=350).pack(anchor="w")
 
-        panel = ttk.Frame(self, padding=14)
-        panel.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        panel = ttk.Frame(self, padding=10)
+        panel.grid(row=2, column=0, columnspan=2, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
         ttk.Label(panel, text="Task models & reported usage", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
@@ -149,7 +158,7 @@ class UsageTab(ttk.Frame):
         self.build_table(panel)
         detail_frame = ttk.Frame(panel)
         detail_frame.grid(row=3, column=0, sticky="ew", pady=(8, 0))
-        detail = tk.Text(detail_frame, height=6, width=40, wrap="word", state="disabled",
+        detail = tk.Text(detail_frame, height=3, width=40, wrap="word", state="disabled",
                          background="#101827", foreground="#e6e9f2", borderwidth=0)
         detail_scroll = ttk.Scrollbar(detail_frame, command=detail.yview)
         detail_scroll.pack(side="right", fill="y")
@@ -164,6 +173,12 @@ class UsageTab(ttk.Frame):
         self.open_button = ttk.Button(panel, text="Open task & attempt", command=self.open_selected)
         self.open_button.grid(row=3, column=1, sticky="se", padx=(8, 0))
         self.selection_changed()
+
+    def show_allowance(self, *_):
+        five_hour, weekly, source = self.quota.get().splitlines()
+        for label, window in zip(self.allowance_windows, (five_hour, weekly)):
+            label.configure(text=window.replace(" · resets ", "\nResets ", 1))
+        self.allowance_source.configure(text=source)
 
     def build_supervisor(self, parent):
         try:
@@ -450,6 +465,7 @@ class UsageTab(ttk.Frame):
             f"Requested: {self.table.set(selected[0], 'requested')} · Reported: {attempt['actual_model'] or UNKNOWN}\n"
             f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
             f"Work route: {work_route_label(attempt['work_route'])}\n"
+            f"Input tokens: {tokens.get(INPUT_TOKENS, UNKNOWN)}  ·  Output tokens: {tokens.get(OUTPUT_TOKENS, UNKNOWN)}\n"
             f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
             f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"
             + ("\nIncludes reported image-generation usage; see attempt details for each call."

@@ -9,7 +9,7 @@ import tempfile
 from uuid import uuid4
 
 from .edit import DIFF_FLAGS, git, git_paths, prepare_edit, status, target_file, verify_edit
-from .models import ModelSelection, objective_route, pick_model
+from .models import ModelSelection
 from .runner import run_codex
 from .codex_catalog import available_models
 from .providers import PROVIDERS
@@ -21,7 +21,8 @@ from . import spawn_layout
 from .spawn_workspace import dev_world, discover_worlds, open_world, refresh_world, send_to_dev
 from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
-from .routing import WorkRoute, choose_work_route, project_work_route, direct_execution, verification_request
+from .routing import (WorkRoute, choose_work_route, project_work_route, direct_execution,
+                      objective_model, verification_request)
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
 from .presentation import task_result
@@ -216,34 +217,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     post_build_checks = []
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
-            route = "visual" if images and number == first else objective_route(stage, request, len(consumers))
             limited = bool(quota and (quota.five_hour.remaining is not None and quota.five_hour.remaining <= 40
                                      or quota.weekly.remaining is not None and quota.weekly.remaining <= 40))
-            if limited and route in ("standard", "deep") and not (supervisor and supervisor.model):
-                route = "focused"
-            configured = everyday
-            model = None if local_spacing else configured or pick_model(catalog, route)
-            active_provider = PROVIDERS["codex"]
-            stage_runner = runner
-            route_reason = f" Automatic {route} route." if model and not configured else ""
-            if supervisor and stage in ("Inspect", "Review"):
-                active_provider = PROVIDERS[supervisor.provider]
-                if images and number == first and not active_provider.accepts_images:
-                    active_provider = PROVIDERS["codex"]
-                    model = pick_model(catalog, "visual")
-                    route_reason = " Codex is handling the attached images for this stage."
-                else:
-                    if (supervisor.provider == "codex" and supervisor.model is None
-                            and route == "focused"):
-                        model = configured or pick_model(catalog, "focused") or supervisor.selected_model(catalog)
-                        route_reason = " Focused inspection uses the everyday worker to conserve allowance."
-                    else:
-                        model = supervisor.selected_model(catalog)
-                        route_reason = f" Supervisor: {active_provider.label}."
-                    if supervisor.provider != "codex":
-                        stage_runner = active_provider.run
-            if limited:
-                route_reason += " Reported allowance is low; avoid a deeper automatic route."
+            provider, model, route_reason = objective_model(
+                stage, request, supervisor, everyday, catalog, shared_count=len(consumers),
+                images=bool(images and number == first), limited=limited, local_spacing=local_spacing,
+            )
+            active_provider = PROVIDERS[provider]
+            stage_runner = runner if provider == "codex" else active_provider.run
             selection = ModelSelection(model, f"{stage}: {reason}{route_reason}")
             with db:
                 if number == 1:

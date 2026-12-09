@@ -4,12 +4,38 @@ import re
 import json
 from dataclasses import asdict, dataclass
 
-from .models import MODEL_PREFERENCES, edit_model, load_models, pick_model
+from .models import MODEL_PREFERENCES, edit_model, load_models, objective_route, pick_model
 from .providers import PROVIDERS, load_supervisor
 
 
 DIRECT_RULE = "An explicit Astral/Codex choice takes priority over Savi's default preference. Explicit assignments to each worker remain split."
 SAVI_RULE = "Prefer Savi for substantial game content, art, level design and engine construction. Prefer direct work for bounded code, debugging, integration and verification. Savi preference breaks ties; it is never a quota."
+
+
+def objective_model(stage, request, supervisor, everyday, catalog, *, shared_count=0, images=False,
+                    limited=False, local_spacing=False):
+    """Select the provider, model and reason for an Overview stage."""
+    route = "visual" if images else objective_route(stage, request, shared_count)
+    if limited and route in ("standard", "deep") and not (supervisor and supervisor.model):
+        route = "focused"
+    provider = "codex"
+    model = None if local_spacing else everyday or pick_model(catalog, route)
+    reason = f" Automatic {route} route." if model and not everyday else ""
+    if supervisor and stage in ("Inspect", "Review"):
+        if images and not PROVIDERS[supervisor.provider].accepts_images:
+            model = pick_model(catalog, "visual")
+            reason = " Codex is handling the attached images for this stage."
+        else:
+            provider = supervisor.provider
+            if provider == "codex" and supervisor.model is None and route == "focused":
+                model = everyday or pick_model(catalog, "focused") or supervisor.selected_model(catalog)
+                reason = " Focused inspection uses the everyday worker to conserve allowance."
+            else:
+                model = supervisor.selected_model(catalog)
+                reason = f" Supervisor: {PROVIDERS[provider].label}."
+    if limited:
+        reason += " Reported allowance is low; avoid a deeper automatic route."
+    return provider, model, reason
 
 
 @dataclass(frozen=True)

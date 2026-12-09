@@ -25,28 +25,36 @@ class SettingsPanel(ttk.Frame):
         form.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
         form.columnconfigure(0, weight=1)
         self.pickers = {}
-        ttk.Label(form, text="Execution preferences", style="Heading.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 12))
-        for row, (label, variable, choices) in enumerate((
-            ("Supervisor provider", self.provider, tuple(PROVIDERS)),
-            ("Supervisor model · blank for provider default", self.supervisor_model, None),
-            ("Everyday Codex worker · optional", self.everyday, None),
-            ("Stronger Codex worker · optional", self.stronger, None),
-        )):
-            ttk.Label(form, text=label).grid(row=row * 2 + 1, column=0, sticky="w", pady=(6, 3))
+        ttk.Label(form, text="Supervisor", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(form, text="Codex workers", style="Heading.TLabel").grid(row=6, column=0, sticky="w", pady=(10, 0))
+        for row, label, variable, choices in (
+            (2, "Provider", self.provider, tuple(PROVIDERS)),
+            (4, "Model (blank for provider default)", self.supervisor_model, None),
+            (7, "Everyday worker", self.everyday, None),
+            (9, "Stronger worker", self.stronger, None),
+        ):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=(5, 2))
             picker = ttk.Combobox(form, textvariable=variable, values=choices or (),
                                   state="readonly" if choices else "normal")
-            picker.grid(row=row * 2 + 2, column=0, sticky="ew")
+            picker.grid(row=row + 1, column=0, sticky="ew")
             self.pickers[str(variable)] = picker
+        for row, detail in (
+            (1, "Handles review and difficult inspection. Focused Codex inspection can use the everyday worker when the supervisor model is blank."),
+            (11, "Everyday covers direct edits and brief drafting. Stronger applies to CLI run --complex."),
+        ):
+            label = ttk.Label(form, text=detail, wraplength=260, justify="left")
+            label.grid(row=row, column=0, sticky="ew", pady=(4, 0))
+            label.bind("<Configure>", lambda event, widget=label: widget.configure(wraplength=event.width))
         self.everyday_picker = self.pickers[str(self.everyday)]
         self.stronger_picker = self.pickers[str(self.stronger)]
         self.provider.trace_add("write", lambda *_: self.refresh_choices())
         self.catalog_status = tk.StringVar(self)
-        ttk.Label(form, textvariable=self.catalog_status, wraplength=280).grid(row=9, column=0, sticky="w", pady=(12, 4))
+        ttk.Label(form, textvariable=self.catalog_status, wraplength=260).grid(row=12, column=0, sticky="w", pady=(8, 4))
         ttk.Button(form, text="Refresh available models", command=refresh_catalog,
-                   state="normal" if refresh_catalog else "disabled").grid(row=10, column=0, sticky="w")
+                   state="normal" if refresh_catalog else "disabled").grid(row=13, column=0, sticky="w")
         saved = ttk.Frame(self, padding=16)
         saved.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
-        ttk.Label(saved, text="Saved behavior", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(saved, text="What Astral would choose", style="Heading.TLabel").pack(anchor="w")
         explanation = ttk.Label(saved, textvariable=self.effective, justify="left")
         explanation.pack(fill="x", pady=(10, 0))
         saved.bind("<Configure>", lambda event: explanation.configure(wraplength=max(1, event.width - 32)))
@@ -99,4 +107,4 @@ class SettingsPanel(ttk.Frame):
             return
         self.changed()
         self.discard()
-        self.message.set("Saved. These choices apply to the next task or retry.")
+        self.message.set("Saved for future tasks. A retry normally reuses the saved attempt’s model.")

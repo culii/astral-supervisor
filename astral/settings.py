@@ -2,9 +2,10 @@
 
 from dataclasses import asdict
 
-from .models import MODEL_SETTINGS, edit_model, load_models, model_id
+from .models import MODEL_SETTINGS, edit_model, load_models, model_id, retry_model
 from .providers import PROVIDERS, SETTINGS, load_supervisor, validate_supervisor
 from .settings_io import SETTINGS_LOCK, save_preferences
+from .routing import objective_model
 
 
 def load_execution(app):
@@ -23,15 +24,20 @@ def save_execution(app, provider, supervisor_model, everyday, stronger):
 
 
 def execution_preview(supervisor, models, catalog=()):
-    selected = supervisor.selected_model(catalog)
-    everyday = edit_model(models, catalog=catalog)
+    def overview(stage, request):
+        provider, model, _ = objective_model(stage, request, supervisor, models[0], catalog)
+        return f"{PROVIDERS[provider].label} · {model}" if model else "Codex CLI default"
+
+    simple = overview("Edit", 'Replace "Save" with "Publish" in button.py')
+    difficult = overview("Inspect", "Inspect a cross-system architecture migration")
     stronger = edit_model(models, complex_edit=True, catalog=catalog)
-    label = lambda selection: selection.model_id or "Codex CLI default"
+    retry = retry_model(None, "prior-model", 1)
+    delegated = retry_model(None, None, 1)
     return (
-        f"Inspection and review use {PROVIDERS[supervisor.provider].label} · {selected}.\n\n"
-        f"A focused edit uses {label(everyday)}. {everyday.reason}\n\n"
-        f"CLI --complex uses {label(stronger)}. {stronger.reason}\n\n"
-        "Retry normally reuses the prior attempt's selection, including delegation to the CLI default.\n\n"
-        "Saved changes apply to the next task or retry. A running objective keeps its settings "
-        "through its remaining stages."
+        f"Simple Overview edit\n{simple}\n\n"
+        f"Difficult Overview inspection\n{difficult}\n\n"
+        f"CLI run --complex\n{stronger.model_id or 'Codex CLI default'}\n\n"
+        f"Retry of an attempt that requested {retry.model_id}\n"
+        f"Reuses {retry.model_id}. A delegated attempt uses {delegated.model_id or 'Codex CLI default'} again.\n\n"
+        "Examples use saved preferences and cached model discovery, with no attachments or allowance restriction."
     )

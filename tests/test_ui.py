@@ -164,6 +164,23 @@ class DesktopTests(unittest.TestCase):
             self.pump_until(lambda: "Weekly: 37% remaining" in self.window.usage_tab.quota.get())
             self.assertIn("5-hour: 0% remaining", self.window.usage_tab.quota.get())
             self.assertIn("Source: signed-in Codex account", self.window.usage_tab.quota.get())
+            usage = self.window.usage_tab
+            self.root.deiconify()
+            self.root.geometry("900x730")
+            self.root.update()
+            for label, (title, window) in zip(usage.allowance_windows, (
+                ("5-hour: 0%", snapshot.five_hour), ("Weekly: 37%", snapshot.weekly),
+            )):
+                reset = datetime.fromtimestamp(window.resets_at, timezone.utc).strftime("%d %b %H:%M UTC")
+                self.assertIn(title, label.cget("text"))
+                self.assertIn(reset, label.cget("text"))
+                self.assertTrue(label.winfo_viewable())
+                self.assertLessEqual(label.winfo_rootx() + label.winfo_width(),
+                                     self.root.winfo_rootx() + self.root.winfo_width())
+                self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight())
+            usage.quota.set("5-hour: Unknown\nWeekly: Unknown\nSource: signed-in Codex account · unavailable")
+            self.assertEqual([label.cget("text") for label in usage.allowance_windows],
+                             ["5-hour: Unknown", "Weekly: Unknown"])
             read.assert_called()
 
     def test_command_centre_submission(self):
@@ -594,6 +611,18 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.usage_tab.header_model.get(), "Claude Code · sonnet")
         self.assertEqual(self.window.usage_tab.supervisor_model.get(), "sonnet")
         self.assertEqual(load_models(self.app), ("daily", "strong"))
+        self.assertIn("Simple Overview edit\nCodex · daily", settings.effective.get())
+        self.assertIn("Difficult Overview inspection\nClaude Code · sonnet", settings.effective.get())
+        self.assertIn("CLI run --complex\nstrong", settings.effective.get())
+        self.assertIn("Reuses prior-model", settings.effective.get())
+        self.root.deiconify()
+        for size in ("1220x850", "900x730"):
+            self.root.geometry(size)
+            self.root.update()
+            for widget in (settings.everyday_picker, settings.stronger_picker, settings.save_button):
+                self.assertTrue(widget.winfo_viewable())
+                self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                     self.root.winfo_rooty() + self.root.winfo_height())
         self.assertEqual(new_edit_model(self.app, None, complex_edit=False).model_id, "daily")
         self.assertEqual(new_edit_model(self.app, None, complex_edit=True).model_id, "strong")
         self.assertEqual(retry_model(None, "prior-model", 1).model_id, "prior-model")
@@ -988,10 +1017,13 @@ class DesktopTests(unittest.TestCase):
             self.assertIn(("discovered-model", "Discovered model"), evidence)
             self.assertIn(("reported", "Reported by a run"), evidence)
             self.assertEqual(usage.table.set("task:1", "requested"), "Codex CLI default")
+            self.assertEqual(usage.table.set("task:1", "reported"), "Unknown")
             self.assertEqual(usage.table.set("task:2", "input"), "0")
             before = [dict(row) for row in list_attempts(self.app)]
             usage.supervisor_model.set("new-preference")
             usage.save_supervisor()
+            self.assertIn("Difficult Overview inspection\nCodex · new-preference",
+                          self.window.settings_page.effective.get())
             self.assertEqual([dict(row) for row in list_attempts(self.app)], before)
             usage.table.selection_set("task:1")
             usage.open_selected()
