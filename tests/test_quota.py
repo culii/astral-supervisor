@@ -8,12 +8,33 @@ import unittest
 from unittest.mock import patch
 
 from astral.quota import Allowance, Quota, parse_quota, quota_text
+from astral.effort import codex_effort
+from astral.providers import Supervisor
 from astral.runner import ProcessResult, run_codex
 from astral.savi import draft_handoff, record_handoff
 from astral.tasks import get_task
 
 
 class QuotaTests(unittest.TestCase):
+    def test_preferred_supervisor_respects_discovery_and_explicit_choices(self):
+        catalog = ("gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-sol")
+        self.assertEqual(Supervisor().selected_model(catalog), "gpt-6.3-astra")
+        self.assertEqual(Supervisor().selected_model(catalog[:1]), "gpt-6.2-astra")
+        self.assertEqual(Supervisor(model="gpt-6.2-astra").selected_model(catalog), "gpt-6.2-astra")
+
+    def test_effort_uses_the_tightest_window_and_model_capabilities(self):
+        now = datetime.now(timezone.utc)
+        with patch("astral.effort.supported_efforts", return_value=("low", "medium", "high", "xhigh")):
+            self.assertEqual(codex_effort("model", "low", Quota(Allowance(90), Allowance(80), now)), "low")
+            self.assertEqual(codex_effort("model", "xhigh", Quota(Allowance(90), Allowance(80), now)), "xhigh")
+            self.assertEqual(codex_effort("model", "high", Quota(Allowance(20), Allowance(80), now)), "medium")
+            self.assertEqual(codex_effort("model", "high", Quota(Allowance(80), Allowance(0), now)), "low")
+            self.assertEqual(codex_effort("model", "high", None), "medium")
+        with patch("astral.effort.supported_efforts", return_value=("medium", "high")):
+            self.assertEqual(codex_effort("model", "low", None), "medium")
+            self.assertEqual(codex_effort("model", "xhigh", Quota(Allowance(90), Allowance(80), now)), "high")
+        self.assertIsNone(codex_effort(None, "low", None))
+
     def test_focused_savi_brief_consolidates_related_model_passes(self):
         with tempfile.TemporaryDirectory() as folder:
             def writer(project, prompt, output, timeout, **options):
@@ -42,7 +63,7 @@ class QuotaTests(unittest.TestCase):
             selected = []
 
             def worker(project, prompt, output, timeout, **options):
-                selected.append(options["model"])
+                selected.append((options["model"], options.get("effort")))
                 output.write_text(json.dumps({"findings": "No bounded edit", "affected_files": [],
                                               "remaining_work": [], "proposed_checks": []}))
                 return ProcessResult(0)
@@ -50,10 +71,12 @@ class QuotaTests(unittest.TestCase):
             allowance = Quota(Allowance(70), Allowance(35), datetime.now(timezone.utc), True)
             with patch("astral.objectives.run_codex", worker), patch(
                     "astral.objectives.current_quota", return_value=allowance), patch(
-                    "astral.objectives.available_models", return_value=("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna")):
+                    "astral.objectives.available_models", return_value=("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna")), patch(
+                    "astral.effort.supported_efforts", return_value=("low", "medium", "high", "xhigh")):
                 task = objective(root, repo, "Inspect the project and improve its behavior. " + "details " * 90,
                                  runner=worker)
-            self.assertEqual(selected, ["gpt-6-luna"])
+            self.assertEqual(selected, [("gpt-6-luna", "medium")])
+            self.assertIn("Reasoning effort: Medium", get_task(root, task).attempts[0]["model_reason"])
             self.assertIn("allowance is low", get_task(root, task).attempts[0]["model_reason"])
 
     def test_official_windows_keep_zero_and_reset_time(self):

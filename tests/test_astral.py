@@ -206,9 +206,10 @@ class UsageTests(unittest.TestCase):
             run_codex(workspace, "prompt", last_message, 10)
             self.assertNotIn("--model", popen.call_args.args[0])
             image_path = workspace / "reference image.png"
-            run_codex(workspace, "Look at this", last_message, 10, images=(image_path,))
+            run_codex(workspace, "Look at this", last_message, 10, images=(image_path,), effort="xhigh")
             command = popen.call_args.args[0]
             self.assertEqual(command[command.index("--image") + 1], str(image_path))
+            self.assertEqual(command[command.index("--config") + 1], "model_reasoning_effort=xhigh")
 
     def test_large_prompt_uses_stdin_and_preserves_complete_unicode_context(self):
         with tempfile.TemporaryDirectory() as folder:

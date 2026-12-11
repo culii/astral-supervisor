@@ -208,6 +208,7 @@ def session_model(stdout, home=None):
 def run_codex(
     workspace: Path, prompt: str, last_message: Path, timeout: float,
     *, sandbox: str = "read-only", model: str | None = None, images: tuple[Path, ...] = (),
+    effort: str | None = None,
 ) -> ProcessResult:
     command = [
         resolve_codex(),
@@ -220,6 +221,10 @@ def run_codex(
     ]
     if model is not None:
         command.extend(("--model", model_id(model)))
+    if effort is not None:
+        if effort not in ("minimal", "low", "medium", "high", "xhigh"):
+            raise ValueError("Unsupported Codex reasoning effort.")
+        command.extend(("--config", f"model_reasoning_effort={effort}"))
     for image in images:
         command.extend(("--image", str(image)))
     command.extend(("--", prompt))

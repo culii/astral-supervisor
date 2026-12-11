@@ -18,6 +18,12 @@ from .savi_assets import annotate_prompts, assignment, validate_assignments
 from .spawn_workspace import inspect_dev_checkout
 
 
+SUBSTANTIAL_BUILD = re.compile(
+    r"\b(?:from scratch|first (?:prompt|build)|new game|foundation|overhaul|"
+    r"full redesign|initial (?:build|game)|cross-system)\b", re.I,
+)
+
+
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
 PHASE_FORMAT = (
     'For two prompts, a valid phase example is "phases": '
@@ -302,7 +308,7 @@ def excluded_reference(text, exclusions):
 
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
                   prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False,
-                  saved_exclusions=()):
+                  saved_exclusions=(), effort=None):
     exclusions = first_prompt_exclusions(feedback) | set(saved_exclusions)
     focused = focused_brief(request) and not exclusions
     requires_later_prompt = bool(excluded_reference(request, exclusions))
@@ -404,7 +410,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
             for revision in range(2):
                 answer.unlink(missing_ok=True)
                 result = writer(dev_snapshot[0] if dev_snapshot else app, prompt, answer, 300, sandbox="read-only", model=model,
-                                images=tuple(Path(path) for path in images if Path(path).is_file()))
+                                images=tuple(Path(path) for path in images if Path(path).is_file()),
+                                **({"effort": effort} if effort else {}))
                 for name, count in (result.usage or {}).items():
                     usage[name] = usage.get(name, 0) + count
                 result = replace(result, usage=usage or None)
@@ -505,8 +512,7 @@ def lock_in_choice(request, context, balance, proposed=None):
         r"\b(?:use|start|activate|prepare|make|needs? to be|should be|want|need|would like)"
         r"(?:\s+\w+){0,5}\s+lock[ -]?in\b", request, re.I,
     ))
-    substantial = bool(re.search(r"\b(?:from scratch|first (?:prompt|build)|new game|foundation|overhaul|"
-                                 r"full redesign|initial (?:build|game)|cross-system)\b", request + context, re.I))
+    substantial = bool(SUBSTANTIAL_BUILD.search(request + " " + context))
     if isinstance(proposed, dict) and proposed.get("recommended") is True:
         substantial = True
     if explicit:
@@ -551,21 +557,31 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if creator and NO_LOCK_INS.search(request.replace("’", "'")):
         save_lock_in_balance(app, creator, 0)
         balance = lock_in_balance(app, creator)
+    from .runner import run_codex, ProcessResult
+    from .codex_catalog import available_models
+    from .effort import allowance_remaining, codex_effort, effort_reason
+    from .quota import current_quota
+    catalog = available_models() if writer is run_codex else ()
+    quota = current_quota() if writer is run_codex else None
     if selection is None:
         model = load_models(app)[0] if writer else None
-        from .runner import run_codex
         if writer is run_codex and not model:
-            from .codex_catalog import available_models
             from .models import pick_model
-            from .quota import current_quota
-            quota = current_quota()
-            limited = bool(quota and (quota.five_hour.remaining is not None and quota.five_hour.remaining <= 40
-                                     or quota.weekly.remaining is not None and quota.weekly.remaining <= 40))
-            model = pick_model(available_models(), "focused" if focused_brief(request) or limited else "standard")
+            remaining = allowance_remaining(quota)
+            limited = remaining is not None and remaining <= 40
+            model = pick_model(catalog, "focused" if focused_brief(request) or limited else "standard")
         selection = ModelSelection(model, reason + (" Focused Savi brief drafting." if writer and focused_brief(request)
                                                     else " Savi brief drafting." if writer else ""))
     else:
         model = selection.model_id
+    effort = None
+    quota_blocked = bool(quota and quota.ordinary_usage_allowed is False)
+    if writer is run_codex and not quota_blocked:
+        desired = "low" if focused_brief(request) and not user_feedback else "medium"
+        if SUBSTANTIAL_BUILD.search(scope):
+            desired = "high"
+        effort = codex_effort(model, desired, quota)
+        selection = ModelSelection(model, selection.reason + effort_reason(effort))
     documents = documents or reference_context(references)
     prior_assignments = []
     prior_prompt_count = 0
@@ -621,12 +637,6 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         on_started(task_id)
     artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"
     drafted = result = None
-    quota_blocked = False
-    from .runner import run_codex, ProcessResult
-    if writer is run_codex:
-        from .quota import current_quota
-        snapshot = current_quota()
-        quota_blocked = bool(snapshot and snapshot.ordinary_usage_allowed is False)
     dev_snapshot = None
     if writer and not quota_blocked:
         notify("Drafting the Savi brief and any visual references…")
@@ -636,7 +646,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                                         documents, conversation,
                                         work_route.direct_scope if work_route and work_route.mode == "mixed" else "",
                                         prior_assignments, feedback=user_feedback, dev_snapshot=dev_snapshot,
-                                        enforce_phases=writer is run_codex, saved_exclusions=saved_exclusions)
+                                        enforce_phases=writer is run_codex, saved_exclusions=saved_exclusions,
+                                        effort=effort)
     elif quota_blocked:
         result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
     reference_note = ""

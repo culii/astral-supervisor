@@ -133,11 +133,13 @@ Open **Settings** to preview routing examples. Use **Refresh available models**,
 
 | Preference | Where it applies |
 | --- | --- |
-| **Supervisor** | Inspection and review, with Astra preferred when available. Focused inspections can use the everyday worker when there's no explicit Codex supervisor model. |
+| **Supervisor** | Inspection and review, with Astra 6.3 preferred when discovered. Astral falls back to an available model if 6.3 is absent from the catalog. Focused inspections can use the everyday worker when there's no explicit Codex supervisor model. |
 | **Everyday worker** | Routine Codex edits and focused work. Clear it to allow automatic selection. |
 | **Stronger worker** | Optional preference for CLI `run --complex`. Without it, Astral falls back to the everyday preference, automatic selection or the CLI default. |
 
 A running objective keeps its settings. Claude Code supervision requires a separately installed, signed-in CLI. Codex handles edits and image processing.
+
+Astral chooses **Light**, **Medium**, **High** or **Extra high** reasoning effort for Codex from the task scope and the model's advertised settings. It uses the lower remaining percentage of the five-hour and weekly windows when both are known. With limited or unknown allowance, it prefers lower effort. The attempt's model selection reason shows the requested effort or whether Codex chose it.
 
 ### What actually ran?
 

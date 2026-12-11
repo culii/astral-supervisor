@@ -9,7 +9,7 @@ import tempfile
 from uuid import uuid4
 
 from .edit import DIFF_FLAGS, git, git_paths, prepare_edit, status, target_file, verify_edit
-from .models import ModelSelection
+from .models import ModelSelection, objective_route
 from .runner import run_codex
 from .codex_catalog import available_models
 from .providers import PROVIDERS
@@ -25,6 +25,7 @@ from .routing import (WorkRoute, choose_work_route, project_work_route, direct_e
                       objective_model, verification_request)
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
+from .effort import allowance_remaining, codex_effort, effort_reason
 from .presentation import task_result
 from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_syntax
 
@@ -217,14 +218,26 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     post_build_checks = []
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
-            limited = bool(quota and (quota.five_hour.remaining is not None and quota.five_hour.remaining <= 40
-                                     or quota.weekly.remaining is not None and quota.weekly.remaining <= 40))
+            remaining = allowance_remaining(quota)
+            limited = remaining is not None and remaining <= 40
             provider, model, route_reason = objective_model(
                 stage, request, supervisor, everyday, catalog, shared_count=len(consumers),
                 images=bool(images and number == first), limited=limited, local_spacing=local_spacing,
             )
             active_provider = PROVIDERS[provider]
             stage_runner = runner if provider == "codex" else active_provider.run
+            effort_options = {}
+            if stage_runner is run_codex and not local_spacing and not preflight_error:
+                complexity = objective_route(stage, request, len(consumers))
+                desired = {"focused": "low", "standard": "medium", "visual": "medium", "deep": "high"}[complexity]
+                if complexity == "deep" and len(consumers) >= 3 and remaining is not None and remaining > 60:
+                    desired = "xhigh"
+                if stage == "Edit" and multi_names:
+                    desired = "high" if len(multi_names) >= 3 else "medium"
+                effort = codex_effort(model, desired, quota)
+                if effort:
+                    effort_options["effort"] = effort
+                route_reason += effort_reason(effort)
             selection = ModelSelection(model, f"{stage}: {reason}{route_reason}")
             with db:
                 if number == 1:
@@ -361,7 +374,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             checks.append("Spawn reference retrieved by the supervisor and supplied in full to the worker.")
                     attachments = {"images": images} if images and number == first else {}
                     result = stage_runner(workspace, prompt, output, timeout, model=model,
-                                    sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments)
+                                    sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments,
+                                    **effort_options)
                     final = output.read_text(encoding="utf-8") if output.exists() else None
                 if result.tool_failure or result.exit_code or result.timed_out or result.model_rejected:
                     outcome = "blocked"

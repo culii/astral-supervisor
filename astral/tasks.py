@@ -16,6 +16,8 @@ from .spawn_workspace import dev_world, send_to_dev
 from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
 from .codex_catalog import available_models
+from .effort import codex_effort, effort_reason
+from .quota import current_quota
 from .storage import TaskHistory, connect, read_history
 
 
@@ -60,7 +62,8 @@ def run_edit(
         if selection.model_id is None and runner is EDIT_RUNNER:
             selection = new_edit_model(app_root, model, complex_edit=complex_edit, catalog=available_models())
     return new_task(
-        app_root, target.root, request, timeout, runner, target, selection, on_started=on_started
+        app_root, target.root, request, timeout, runner, target, selection,
+        on_started=on_started, desired_effort="high" if complex_edit else "low",
     )
 
 
@@ -74,6 +77,7 @@ def new_task(
     selection: ModelSelection = CLI_DEFAULT,
     *,
     on_started: Callable[[str], None] | None = None,
+    desired_effort: str = "low",
 ) -> tuple[str, str]:
     task_id = uuid4().hex
     with closing(connect(app_root, create=True)) as connection:
@@ -94,7 +98,7 @@ def new_task(
             on_started(task_id)
         outcome = execute_attempt(
             connection, task_id, 1, workspace, request, timeout, runner, target, selection,
-            app_root=app_root,
+            app_root=app_root, desired_effort=desired_effort,
         )
     return task_id, outcome
 
@@ -139,7 +143,7 @@ def retry(
             request += "\n\nCreator feedback for this retry (the saved verification rule still applies):\n" + feedback
         outcome = execute_attempt(
             connection, task_id, number, project, request, timeout, runner, target, selection,
-            app_root=app_root,
+            app_root=app_root, desired_effort="medium" if feedback else "low",
         )
     return number, outcome
 
@@ -179,7 +183,20 @@ def execute_attempt(
     selection: ModelSelection,
     *,
     app_root: Path,
+    desired_effort: str = "low",
 ) -> str:
+    effort = None
+    quota_blocked = False
+    if runner is EDIT_RUNNER or runner is run_codex:
+        available_models()
+        quota = current_quota()
+        quota_blocked = bool(quota and quota.ordinary_usage_allowed is False)
+        if not quota_blocked:
+            effort = codex_effort(selection.model_id, desired_effort, quota)
+            selection = ModelSelection(selection.model_id, selection.reason + effort_reason(effort))
+            with connection:
+                connection.execute("UPDATE attempts SET model_reason=? WHERE task_id=? AND number=?",
+                                   (selection.reason, task_id, number))
     prompt = request
     base = None
     if target:
@@ -202,7 +219,12 @@ def execute_attempt(
         with tempfile.TemporaryDirectory(prefix="astral-") as directory:
             last_message = Path(directory) / "last-message.txt"
             kwargs = {} if selection.model_id is None else {"model": selection.model_id}
-            result = runner(workspace, prompt, last_message, timeout, **kwargs)
+            if effort:
+                kwargs["effort"] = effort
+            if quota_blocked:
+                result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
+            else:
+                result = runner(workspace, prompt, last_message, timeout, **kwargs)
             try:
                 answer = last_message.read_text(encoding="utf-8")
             except FileNotFoundError:

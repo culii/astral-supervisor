@@ -8,8 +8,10 @@ from pathlib import Path
 import tempfile
 import zlib
 
-from .codex_catalog import cached_models
+from .codex_catalog import available_models, cached_models
+from .effort import codex_effort, effort_reason
 from .models import pick_model
+from .quota import current_quota
 from .runner import run_codex
 
 
@@ -26,7 +28,11 @@ class ImageResult:
 
 def generate_reference(path, prompt, *, runner=None):
     runner = runner or run_codex
-    model = pick_model(cached_models(), "visual")
+    model = pick_model(available_models() if runner is run_codex else cached_models(), "visual")
+    quota = current_quota() if runner is run_codex else None
+    if quota and quota.ordinary_usage_allowed is False:
+        return ImageResult(False, "Codex reports that ordinary subscription usage is unavailable.")
+    effort = codex_effort(model, "low", quota) if runner is run_codex else None
     result = None
     try:
         path = Path(path).resolve()
@@ -42,7 +48,8 @@ def generate_reference(path, prompt, *, runner=None):
                 "Do not call an API endpoint, ask for an API key, or substitute a code drawing.\n\n"
                 + prompt
             )
-            result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model)
+            result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model,
+                            **({"effort": effort} if effort else {}))
             if result.timed_out:
                 return ImageResult(False, "Signed-in Codex image generation reached its 10-minute timeout.",
                                    result.actual_model, result.usage)
@@ -67,7 +74,9 @@ def generate_reference(path, prompt, *, runner=None):
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return ImageResult(False, "Could not retrieve a PNG from signed-in Codex image generation.",
                            result.actual_model if result else None, result.usage if result else None)
-    return ImageResult(True, "Reference image generated through signed-in Codex.", result.actual_model, result.usage)
+    note = effort_reason(effort) if runner is run_codex else ""
+    return ImageResult(True, "Reference image generated through signed-in Codex." + note,
+                       result.actual_model, result.usage)
 
 
 def write_flower_reference(path):

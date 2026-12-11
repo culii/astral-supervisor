@@ -16,7 +16,7 @@ from .settings_io import save_preferences
 
 
 SETTINGS = Path(".astral") / "supervisor.json"
-DEFAULT_ASTRA = "gpt-6.2-astra"
+DEFAULT_ASTRA = "gpt-6.3-astra"
 
 
 @dataclass(frozen=True)
@@ -114,6 +114,8 @@ class Supervisor:
         if self.model is not None:
             return self.model
         if self.provider == "codex" and catalog:
+            if DEFAULT_ASTRA in catalog:
+                return DEFAULT_ASTRA
             return pick_model(catalog, "deep")
         return PROVIDERS[self.provider].default
 
