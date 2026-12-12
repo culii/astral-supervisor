@@ -13,6 +13,21 @@ from astral.tasks import get_task
 
 
 class SaviAssetTests(unittest.TestCase):
+    def test_saved_revision_lists_only_current_concepts_without_regeneration_keywords(self):
+        root = Path("references") / "task"
+        older = [root / f"savi-reference-{index}.png" for index in (1, 2)]
+        current = [root / "attempt-2" / path.name for path in older]
+        screenshot = Path("game.png")
+        paths = [str(path) for path in (*older, screenshot, *current)]
+        saved = {
+            "task_id": "task",
+            "number": 2,
+            "user_feedback": "I’ll attach how the game currently looks so you can refine your reference images for Savi.",
+            "savi_references": json.dumps(paths),
+            "savi_attachments": json.dumps([{"path": path, "prompt_numbers": [1]} for path in paths]),
+        }
+        self.assertEqual(handoff_image_paths(saved), tuple(map(str, current)))
+
     def test_exactly_three_new_references_replace_the_previous_attachment_set(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)

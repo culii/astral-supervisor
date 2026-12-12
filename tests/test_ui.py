@@ -389,7 +389,8 @@ class DesktopTests(unittest.TestCase):
                             'Target world: @example/art\nBuild it','@example/art',?)
                 """, (number, json.dumps(references)))
             db.execute("UPDATE attempts SET savi_attachments=?, final_answer=? WHERE task_id='art' AND number=2", (
-                json.dumps([{"path": str(paths[1]), "prompt_numbers": [2], "purpose": "Use the blue palette."}]),
+                json.dumps([{"path": str(paths[0]), "prompt_numbers": [1], "purpose": "Use the red palette."},
+                            {"path": str(paths[1]), "prompt_numbers": [2], "purpose": "Use the blue palette."}]),
                 "Target world: @example/art\nBuild it.\n\n--- Next Savi prompt ---\n\nUse the blue palette.",
             ))
         page = self.window.spawn_page

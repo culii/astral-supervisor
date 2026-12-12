@@ -1239,7 +1239,7 @@ class AstralWindow:
         set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")
-        references = (json.dumps(handoff_image_paths(attempt, include_context=True))
+        references = (json.dumps(handoff_image_paths(attempt))
                       if attempt["outcome"] == "handoff_recommended" else attempt["savi_references"])
         self.show_image_links(references, attempt["savi_attachments"])
 

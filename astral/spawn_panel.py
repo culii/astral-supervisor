@@ -175,7 +175,7 @@ class SpawnPanel(ttk.Frame):
             self.prompt_picker.set("")
         self.show_prompt()
         try:
-            self.paths = [Path(path) for path in handoff_image_paths(handoff, include_context=True)
+            self.paths = [Path(path) for path in handoff_image_paths(handoff)
                           if isinstance(path, str) and path and not CREDENTIAL.search(path)] if ready else []
         except (TypeError, ValueError):
             self.paths = []

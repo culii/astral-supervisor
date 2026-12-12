@@ -416,7 +416,10 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
            if dev_snapshot else "\nCurrent Spawn dev state is unconfirmed. Ask Savi to check uncertain existing features in dev before relying on them.")
         + documents
         + conversation
-        + ("\n\nCurrent creator correction. Apply this ahead of any earlier brief or scope it corrects:\n"
+        + ("\n\nUse creator screenshots as Astral context. Leave those screenshots out of the Savi prompt "
+           "and its attachments. When generating concepts for this revision, use the new set for Savi. "
+           "Keep an earlier concept only if the creator asks to retain it.\n"
+           "Current creator correction. Apply this ahead of any earlier brief or scope it corrects:\n"
            + json.dumps(feedback, ensure_ascii=False) if feedback else "")
         + ("\nHard constraint for prompt 1: omit " + ", ".join(sorted(exclusions))
            + " everywhere, including headings, compound labels, and acceptance checks. "
@@ -590,14 +593,27 @@ def available_prompt(app, prompt, target=None, feedback=None):
     return prompt
 
 
-def handoff_image_paths(attempt, *, include_context=False):
-    paths = json.loads(attempt["savi_references"] or "[]")
-    if FRESH_REFERENCES.search(attempt["user_feedback"] or ""):
-        return tuple(path for path in paths if Path(path).name.startswith(("savi-revised-", "savi-reference-"))
-                     and Path(path).parent.name == f"attempt-{attempt['number']}"
-                     and image_prompt_numbers(attempt["savi_attachments"], path))
-    return tuple(path for path in paths
-                 if include_context or image_prompt_numbers(attempt["savi_attachments"], path) != [])
+def keep_prior_savi_concepts(feedback):
+    return bool(feedback and not FRESH_REFERENCES.search(feedback) and re.search(
+        r"\b(?:keep|retain|reuse|like|liked)(?:\s+[\w-]+){0,4}\s+"
+        r"(?:icons?|concepts?|references?|images?)\b", feedback, re.I
+    ))
+
+
+def handoff_image_paths(attempt):
+    paths = tuple(path for path in json.loads(attempt["savi_references"] or "[]")
+                  if isinstance(path, str) and image_prompt_numbers(attempt["savi_attachments"], path) != [])
+    if not attempt["user_feedback"]:
+        return paths
+    task_id = attempt["task_id"]
+    generated = tuple(path for path in paths if (
+        Path(path).parent.name == task_id or
+        (Path(path).parent.name.startswith("attempt-") and Path(path).parent.parent.name == task_id)
+    ))
+    current = tuple(path for path in generated if Path(path).parent.name == f"attempt-{attempt['number']}")
+    if current and not keep_prior_savi_concepts(attempt["user_feedback"]):
+        return current
+    return generated
 
 
 @guarded_work
@@ -713,12 +729,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     refresh_visuals = fresh_references or bool(generated_inputs and user_feedback and re.search(
         r"\b(?:images?|refs?|references?|concepts?|screenshots?|visuals?|theme|style)\b", user_feedback, re.I
     ) and re.search(
-        r"\b(?:mismatch|regenerate|redo|replace|redesign|off.theme|wrong|doesn.t match|don.t match|"
+        r"\b(?:mismatch|regenerate|redo|replace|redesign|refine|off.theme|wrong|doesn.t match|don.t match|"
         r"didn.t match|do not match|does not match|did not match|too (?:bright|dark|cartoony))\b", user_feedback, re.I
     ))
-    keep_prior_concept = not fresh_references and bool(re.search(
-        r"\b(?:keep|retain|reuse|like|liked)\b", user_feedback or "", re.I
-    ))
+    keep_prior_concept = keep_prior_savi_concepts(user_feedback)
     drafted = result = None
     dev_snapshot = None
     if writer and not quota_blocked:
@@ -792,6 +806,13 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     failures = [item["diagnostic"] for item in image_details if not item["success"]]
     if failures:
         reference_note += " " + " ".join(dict.fromkeys(failures))
+    if user_feedback:
+        prior_allowed = not (concepts or refresh_visuals) or keep_prior_concept
+        current_folder = Path(app).resolve() / ".astral" / "references" / artifact_id
+        allowed = {Path(path).resolve() for path in images if Path(path).resolve().parent == current_folder}
+        if prior_allowed:
+            allowed.update(generated_inputs)
+        bindings = [binding for binding in bindings if Path(binding["path"]).resolve() in allowed]
     if drafted:
         prompts = [clean_savi_prompt(item) for item in drafted[0]]
         advice = "Review the prepared prompts before pasting them into Savi."
