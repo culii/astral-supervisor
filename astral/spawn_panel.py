@@ -14,6 +14,7 @@ from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_
 from .image_clipboard import open_image_preview, preview_image, windows_image
 from .spawn import CREDENTIAL, saved_links
 from .savi_assets import image_assignment, image_prompt_numbers
+from .plans import get_plan
 
 
 UNASSIGNED = "World not recorded"
@@ -164,6 +165,13 @@ class SpawnPanel(ttk.Frame):
         self.brief_status.set("Draft ready to copy · Delivery unconfirmed" if ready else
                              "Brief generation failed · Open originating attempt" if handoff else
                              "No prepared brief for this world.")
+        if ready and (plan := get_plan(self.app, handoff["task_id"])):
+            build = next((p for p in plan.phases if p.handoff and p.handoff.attempt == handoff["number"]), None)
+            if build and build.status == "completed":
+                self.brief_status.set(build.handoff.message)
+            elif build and build.handoff.started is not None:
+                self.brief_status.set("Monitoring dev · Open task for details" if build.handoff.next_poll
+                                      else "Monitoring off · Open task for details")
         self.set_text(self.objective, ("Objective: " + handoff["prompt"]) if handoff else "")
         self.open_task.configure(state="normal" if handoff else "disabled")
         self.prompts = tuple(handoff["final_answer"].split(PROMPT_SEPARATOR)) if ready else ()

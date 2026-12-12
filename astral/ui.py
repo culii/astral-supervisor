@@ -6,6 +6,7 @@ from queue import Empty, SimpleQueue
 import re
 import sqlite3
 import subprocess
+import time
 from textwrap import shorten
 from threading import Thread
 import tkinter as tk
@@ -34,6 +35,7 @@ from .memory_panel import MemoryPanel
 from .plan_recovery import recover_interrupted
 from .plans import describe_plan
 from .progression import Information
+from .savi_monitor import handoff_action, probe_due, verify_probe
 
 
 BACKGROUND = "#0e1424"
@@ -133,6 +135,8 @@ class AstralWindow:
         self.savi_images = ()
         self.events: SimpleQueue[tuple[str, str]] = SimpleQueue()
         self.active = False
+        self.probing = False
+        self.next_probe = time.monotonic() + 5
         self.image_copy_active = False
         self.history = None
         self.status = tk.StringVar(root, "Ready")
@@ -471,6 +475,9 @@ class AstralWindow:
         self.continue_button.pack(side="left", padx=(0, 6))
         self.save_feedback_button = ttk.Button(feedback_actions, text="Save feedback", command=self.save_feedback)
         self.save_feedback_button.pack(side="left")
+        self.handoff_button = ttk.Menubutton(feedback_actions, text="Savi actions")
+        self.handoff_menu = tk.Menu(self.handoff_button, tearoff=False)
+        self.handoff_button.configure(menu=self.handoff_menu)
         self.feedback_button = ttk.Button(self.retry_bar, text="Continue task with feedback…", style="Submit.TButton",
                                           command=lambda: self.result_tabs.select(self.feedback_tab))
         self.feedback_button.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
@@ -510,6 +517,53 @@ class AstralWindow:
         self.feedback_button.configure(state="normal" if can_save else "disabled",
                                        text="Revise handoff…" if revise_only else "Give feedback…" if blocked else "Continue task with feedback…")
         self.feedback_button.grid()
+        phase = self.history.plan.current if self.history and self.history.plan else None
+        h = phase.handoff if phase else None
+        self.handoff_button.pack_forget()
+        if h and not self.history.plan.hold:
+            self.handoff_button.pack(side="left", padx=6)
+            self.handoff_button.configure(state=state)
+            self.handoff_menu.delete(0, "end")
+            for action, label in (("start", "Savi has started / resume monitoring"),
+                                  ("finish", "Savi has finished — Check dev"),
+                                  ("check", "Check dev again"),
+                                  ("note", "Save Savi response or notes from feedback"),
+                                  ("pause", "Pause monitoring"), ("revise", "Revise handoff using feedback"),
+                                  ("confirm", f"Confirm construction at {(h.review or '')[:12]}")):
+                if action == "confirm" and not h.review:
+                    continue
+                self.handoff_menu.add_command(label=label, command=lambda a=action: self.submit_handoff(a))
+            self.feedback_info.set((h.message or "After sending the prompt, choose Savi has started.") +
+                                   " Use Savi actions for delivery, notes or revisions.")
+
+    def submit_handoff(self, action):
+        if self.active or not self.history:
+            return
+        phase = self.history.plan.current
+        text = self.feedback_input.get("1.0", "end-1c").strip() if action in ("note", "revise", "finish") else ""
+        self.start_worker("Checking the saved Savi handoff…", self.run_handoff, self.history.plan.task_id,
+                          phase.phase_id, action, text, phase.handoff.review)
+
+    def run_handoff(self, task, phase, action, text, revision):
+        result = handoff_action(self.app_root, task, action, phase_id=phase, text=text, revision=revision,
+                                runner=self.objective_runner, savi_writer=self.savi_writer,
+                                notify=self.stage_update, on_started=self.started)
+        if text:
+            self.events.put(("feedback_saved", task))
+        return result
+
+    def probe_handoffs(self):
+        probe = None
+        try:
+            probe = probe_due(self.app_root)
+        except (ValueError, OSError, sqlite3.Error):
+            self.events.put(("probe_error", "Dev monitoring could not read saved state. Check the task history."))
+        finally:
+            self.events.put(("probe_done", probe))
+
+    def check_stable_dev(self, probe):
+        return verify_probe(self.app_root, probe, runner=self.objective_runner, savi_writer=self.savi_writer,
+                            notify=self.stage_update, on_started=self.started)
 
     def update_feedback_images(self):
         images = self.feedback_images.get(self.feedback_task, ())
@@ -867,7 +921,21 @@ class AstralWindow:
         try:
             while True:
                 event, value = self.events.get_nowait()
-                if event == "catalog":
+                if event == "probe_done":
+                    self.probing = False
+                    if self.active or not value:
+                        continue
+                    if value.ready:
+                        self.start_worker(value.message, self.check_stable_dev, value)
+                    elif self.history and self.history.task["task_id"] == value.task:
+                        phase = self.history.plan.current if self.history.plan else None
+                        if phase and phase.handoff and phase.handoff.message != value.message:
+                            self.load_task(value.task)
+                elif event == "probe_error":
+                    self.next_probe = time.monotonic() + 90
+                    if not self.active:
+                        self.status.set(value)
+                elif event == "catalog":
                     self.usage_tab.catalog.set(value)
                     self.usage_tab.update_discovery("codex", cached_models())
                     self.settings_page.refresh_choices()
@@ -948,6 +1016,10 @@ class AstralWindow:
                             self.notify_finished(value)
         except Empty:
             pass
+        if not self.active and not self.probing and time.monotonic() >= self.next_probe:
+            self.probing = True
+            self.next_probe = time.monotonic() + 10
+            Thread(target=self.probe_handoffs, daemon=True).start()
         self.poll_job = self.root.after(70, self.poll_events)
 
     def notify_finished(self, task_id):
@@ -1032,7 +1104,7 @@ class AstralWindow:
         latest = next((task for task in rows if task["task_id"] == active_task), rows[0])
         reason = latest["model_reason"]
         stage = latest["objective_stage"] or "Unknown"
-        local = not latest["model_provider"] and stage in ("Savi handoff", "Trail spacing", "Spawn dev")
+        local = not latest["model_provider"] and stage in ("Savi handoff", "Savi verification", "Trail spacing", "Spawn dev")
         provider = latest["model_provider"]
         if not provider and not local:
             if reason and reason.endswith("Supervisor: Claude Code."):
@@ -1161,8 +1233,11 @@ class AstralWindow:
         latest = attempts[-1]
         status = "Ready to copy" if latest["outcome"] == "handoff_recommended" else latest["outcome"]
         signed = bool(self.history.plan and self.history.plan.signed_off)
+        phase = self.history.plan.current if self.history.plan else None
+        monitoring = phase and phase.handoff and phase.handoff.started is not None
         lines = (["Creator checks recorded. Plan complete."] if signed else
-                 [task_result(latest), f"{status} · Attempt {latest['number']}"])
+                 [f"Savi handoff {phase.handoff.attempt} · {phase.handoff.world or 'Local project'}"]
+                 if monitoring else [task_result(latest), f"{status} · Attempt {latest['number']}"])
         if latest["work_route"]:
             lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
         if self.history.plan:
@@ -1170,6 +1245,9 @@ class AstralWindow:
             lines.append(f"Plan v{self.history.plan.version} · " + (f"{owner.title()} · " if owner else "") + action[:160])
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
+        elif self.history.plan and self.history.plan.playtest_revision and any(
+                p.kind == "build" and p.status == "completed" for p in self.history.plan.phases):
+            lines.append("Construction checked · Player Mode revision " + self.history.plan.playtest_revision[:12])
         if (latest["outcome"] in ("needs_review", "needs_clarification", "blocked")
                 and (not self.history.plan or self.history.plan.current) and continue_block_reason(self.history) is None):
             lines.append("Awaiting your input · Open the Your feedback tab below, then Continue task.")

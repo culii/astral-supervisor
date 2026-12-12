@@ -7,7 +7,7 @@ import re
 from .recall import select_evidence
 from .references import reference_context
 from .spawn import WORLD
-from .progression import APPROVAL, STOP, delivery_report, status_question
+from .progression import APPROVAL, HANDOFF_ACTION, STOP, delivery_report, status_question
 
 
 FOLLOW_UP = re.compile(
@@ -58,7 +58,7 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     # Resolve short replies before routing a new objective or inheriting a brief.
     # Only the selected project/world can supply an implicit task identity.
     reply = (APPROVAL.fullmatch(request.strip()) or STOP.fullmatch(request.strip())
-             or status_question(request) or delivery_report(request)
+             or status_question(request) or delivery_report(request) or HANDOFF_ACTION.fullmatch(request.strip())
              or re.fullmatch(r"resume task[.! ]*", request, re.I))
     correction = re.match(r"^(?:instead\b|i meant\b|(?:also|actually)[, ]+(?:add|fix|change|remove|use)\b|"
                           r"(?:change|make|update|fix) (?:it|that|this)\b)", request, re.I)

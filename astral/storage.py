@@ -1,7 +1,9 @@
 """Store task metadata and numbered attempts in the local SQLite database."""
 
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 import sqlite3
 from typing import TYPE_CHECKING
@@ -11,6 +13,37 @@ if TYPE_CHECKING:
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
+_operation = ContextVar("workspace_operation", default=None)
+
+
+class WorkspaceBusy(ValueError):
+    pass
+
+
+def workspace_operation(function):
+    """Serialise checkout work across windows/processes without locking task history.
+
+    A separate SQLite reservation dies with the process. Nested stages on the
+    same worker can reuse it. Ref-only background probes never take this lock.
+    """
+    @wraps(function)
+    def run(*args, **kwargs):
+        app = (args[0] if args else kwargs.get("app", kwargs.get("app_root"))).resolve()
+        if _operation.get() == app:
+            return function(*args, **kwargs)
+        directory = app / ".astral"
+        directory.mkdir(exist_ok=True)
+        with closing(sqlite3.connect(directory / "workspace.lock", timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                raise WorkspaceBusy("Another workspace operation is already running. Try again when it finishes.") from None
+            token = _operation.set(app)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _operation.reset(token)
+    return run
 
 
 def active_world(app, world=None):
@@ -111,12 +144,15 @@ PLAN_SCHEMA = (
         PRIMARY KEY(task_id, version, phase_id, attempt, kind),
         FOREIGN KEY(task_id, version, phase_id) REFERENCES plan_phases(task_id, version, phase_id),
         FOREIGN KEY(task_id, attempt) REFERENCES attempts(task_id, number))""",
+    """CREATE TABLE IF NOT EXISTS savi_schedule (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+        phase_id TEXT NOT NULL, due REAL NOT NULL)""",
 )
 
 
 def migrate(connection: sqlite3.Connection) -> None:
     if (set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection))
-            and connection.execute("SELECT 1 FROM sqlite_master WHERE name='phase_evidence'").fetchone()):
+            and connection.execute("SELECT 1 FROM sqlite_master WHERE name='savi_schedule'").fetchone()):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -235,6 +271,8 @@ def attempt_verification(attempt: sqlite3.Row, is_edit: bool) -> str:
 
 
 def requested_model_label(attempt: sqlite3.Row) -> str:
+    if attempt["objective_stage"] == "Savi verification":
+        return "Local checks"
     if attempt["objective_stage"] == "Savi handoff" and not attempt["model_provider"]:
         return "Local brief"
     if attempt["objective_stage"] == "Trail spacing":

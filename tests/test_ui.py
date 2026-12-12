@@ -346,6 +346,38 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(len(get_task(self.app, task).attempts), 1)
             self.assertEqual(bell.call_count, 1)
 
+    def test_savi_actions_and_background_probe_leave_tk_responsive(self):
+        from astral.savi import record_handoff
+        task = record_handoff(self.app, self.repo, "Build the garden", "Local fixture", None, lambda _: None)
+        self.open_window(self.fail)
+        self.window.open_saved_attempt(task, 1)
+        self.window.objective_runner = self.window.savi_writer = self.fail
+        self.window.handoff_menu.invoke(0)
+        self.pump_until(lambda: not self.window.active)
+        self.assertIsNotNone(get_task(self.app, task).plan.current.handoff.started)
+        self.window.feedback_input.insert("1.0", "The garden is halfway done.")
+        self.window.handoff_menu.invoke(3)
+        self.pump_until(lambda: not self.window.active)
+        self.assertEqual(get_task(self.app, task).plan.current.handoff.notes, ["The garden is halfway done."])
+        started, release = Event(), Event()
+
+        def probe(app):
+            started.set()
+            release.wait(4)
+
+        with patch("astral.ui.probe_due", side_effect=probe) as check:
+            self.window.next_probe = 0
+            self.pump_until(started.is_set)
+            try:
+                self.window.nav_buttons[self.window.spawn_page].invoke()
+                self.assertIs(self.window.current_page, self.window.spawn_page)
+                self.assertFalse(self.window.active)
+                self.assertTrue(self.window.probing)
+                check.assert_called_once()
+            finally:
+                release.set()
+            self.pump_until(lambda: not self.window.probing)
+
     @unittest.skipUnless(os.name == "nt", "Windows preview decoder")
     def test_slow_preview_allows_navigation_and_reuses_cached_thumbnail(self):
         self.open_window(self.fail)

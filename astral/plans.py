@@ -1,7 +1,7 @@
 """Versioned objective plans. All writes share the transaction of the related attempt."""
 
 from contextlib import closing
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import json
 from uuid import uuid4
@@ -43,6 +43,29 @@ class Evidence:
 
 
 @dataclass
+class Handoff:
+    """The owning build phase supplies task, version, phase ID and deliverable."""
+    attempt: int
+    world: str | None
+    provider: str | None
+    handle: str | None
+    baseline: str | None
+    prompts: list[dict]
+    checks: list[str]
+    message: str = ""
+    started: float | None = None
+    next_poll: float | None = None
+    deadline: float | None = None
+    failures: int = 0
+    candidate: str | None = None
+    since: float | None = None
+    checked: str | None = None
+    review: str | None = None
+    inspections: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Phase:
     kind: str
     worker: str
@@ -52,6 +75,7 @@ class Phase:
     phase_id: str = field(default_factory=lambda: uuid4().hex)
     status: str = "pending"
     evidence: list[Evidence] = field(default_factory=list)
+    handoff: Handoff | None = None
 
     @property
     def attempts(self):
@@ -125,10 +149,13 @@ class TaskPlan:
             return None, "Plan complete"
         if phase.kind == "deploy" and phase.status == "blocked":
             return "creator", "Local checks passed. Reconcile the unconfirmed Spawn dev deployment before testing."
+        if phase.handoff and phase.handoff.message and phase.status in ("awaiting_savi", "blocked"):
+            if not any(e.kind == "interrupted" for e in phase.evidence):
+                return ("astral" if phase.handoff.next_poll else "creator"), phase.handoff.message
         if phase.status in ("blocked", "failed"):
             return "creator", "Review the last attempt and reconcile any changes before retrying."
         if phase.status == "awaiting_savi":
-            return "creator", "Share the brief with Savi and report what was built."
+            return "creator", "Share the brief with Savi, then choose Savi has started in Your feedback."
         if phase.status == "awaiting_creator_input" and phase.worker != "creator":
             for event in reversed(phase.evidence):
                 if event.kind in ("decision", "restriction"):
@@ -211,7 +238,7 @@ class TaskPlan:
 
 
 def _json_fields(obj, *exclude):
-    return json.dumps({f.name: getattr(obj, f.name) for f in fields(obj) if f.name not in exclude})
+    return json.dumps({f.name: getattr(obj, f.name) for f in fields(obj) if f.name not in exclude}, default=asdict)
 
 
 def save_plan(db, plan):
@@ -227,6 +254,16 @@ def save_plan(db, plan):
                   ON CONFLICT(task_id,version) DO UPDATE SET metadata=excluded.metadata""",
                (task, version, datetime.now(timezone.utc).isoformat(), plan.reason,
                 _json_fields(plan, "task_id", "version", "reason", "phases")))
+    # Index only live monitors. Historical versions retain the original state
+    # but cannot queue work after revision, sign-off, a pause or interruption.
+    phase = plan.current
+    if (phase and phase.handoff and phase.handoff.next_poll is not None and not plan.hold
+            and phase.status in ("awaiting_savi", "blocked")
+            and not any(e.kind == "interrupted" for e in phase.evidence)):
+        db.execute("INSERT OR REPLACE INTO savi_schedule VALUES (?,?,?)",
+                   (task, phase.phase_id, phase.handoff.next_poll))
+    else:
+        db.execute("DELETE FROM savi_schedule WHERE task_id=?", (task,))
     for position, phase in enumerate(plan.phases):
         db.execute("""INSERT INTO plan_phases VALUES (?,?,?,?,?)
                       ON CONFLICT(task_id,version,phase_id) DO UPDATE SET definition=excluded.definition,
@@ -250,6 +287,9 @@ def read_plan(db, task_id, version=None):
     phases = {key: Phase(phase_id=key, **json.loads(body)) for key, body in db.execute(
         "SELECT phase_id,definition FROM plan_phases WHERE task_id=? AND version=? ORDER BY position",
         (task_id, version))}
+    for phase in phases.values():
+        if phase.handoff:
+            phase.handoff = Handoff(**phase.handoff)
     for key, *event in db.execute("""SELECT phase_id,version,attempt,kind,detail,dev_revision
                                     FROM phase_evidence WHERE task_id=? AND version<=? ORDER BY rowid""",
                                  (task_id, version)):
@@ -279,7 +319,21 @@ def describe_plan(plan, attempt):
         link = " · includes selected attempt" if attempt in phase.attempts else ""
         revision = f" · dev {phase.dev_revision}" if phase.dev_revision else ""
         lines.append(f"{phase.worker.title()} · {phase.status} · {phase.deliverable}{revision}{link}")
+        if phase.handoff:
+            h = phase.handoff
+            lines.append(f"Handoff {h.attempt} · {h.world or 'local'} · {h.provider or ''} {h.handle or ''} · "
+                         f"dev baseline {h.baseline or 'unconfirmed'}")
+            if h.message:
+                lines.append(h.message)
+            for prompt in h.prompts:
+                details = [f"{name.replace('_', ' ')} — {', '.join(values)}"
+                           for name, values in prompt.items() if name != "number" and values]
+                if details:
+                    lines.append(f"Prompt {prompt['number']} · " + " · ".join(details))
+            lines.extend("Creator note · " + note for note in h.notes)
         for item in phase.evidence:
+            if item.kind in ("creator_report", "creator_confirmation", "delivery_checked", "handoff_started"):
+                lines.append(item.kind.replace("_", " ").title() + " · " + item.detail)
             if item.kind in ("gameplay_checked", "checks_reviewed"):
                 lines.append("Creator sign-off\n" + item.detail)
     if plan.outstanding_checks:

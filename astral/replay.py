@@ -15,7 +15,7 @@ from .spawn import CREDENTIAL
 from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
 from .plans import read_plan, save_plan
-from .progression import (APPROVAL, STOP, Information, continuation_notice, delivery_report,
+from .progression import (APPROVAL, HANDOFF_ACTION, STOP, Information, continuation_notice, delivery_report,
                           replay_barrier, saved_status, status_question)
 
 
@@ -72,7 +72,7 @@ def _set_hold(app, task_id, expected_attempt, reason):
 
 
 def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner=run_codex,
-                  notify=lambda message: None, on_started=None, savi_writer=None, documents=""):
+                  notify=lambda message: None, on_started=None, savi_writer=None, documents="", revise=False):
     """Resume the selected saved objective with explicit feedback, never new-task routing."""
     history = get_task(app, task_id)
     if not history:
@@ -83,7 +83,7 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     feedback = clean_feedback(feedback)
     plan = history.plan
     phase = plan.current if plan else None
-    if status_question(feedback):
+    if not revise and status_question(feedback):
         notify(saved_status(history))
         return task_id
     blocked = continue_block_reason(history)
@@ -98,10 +98,24 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     question = feedback_question(feedback)
     approval = APPROVAL.fullmatch(feedback)
     waiting = phase and phase.kind == "build"
-    delivery = delivery_report(feedback) and not question
+    delivery = delivery_report(feedback) and not question and not revise
     barrier = replay_barrier(history)
-    if notice := continuation_notice(history, feedback):
+    if revise and (not waiting or plan.hold or any(e.kind == "interrupted" for e in phase.evidence)):
+        raise ValueError("Select an active handoff before revising.")
+    if not revise and (notice := continuation_notice(history, feedback)):
         notify(notice)
+        return task_id
+    if not revise and waiting and phase.handoff and (
+            HANDOFF_ACTION.fullmatch(feedback) or (delivery and phase.handoff.baseline)):
+        from .savi_monitor import handoff_action
+        command = feedback.lower()
+        action = ("finish" if delivery else "pause" if command.startswith("pause") else
+                  "check" if command.startswith("check") else "start")
+        result = handoff_action(app, task_id, action, phase_id=phase.phase_id,
+                                text=feedback if delivery else "", runner=runner, savi_writer=savi_writer,
+                                notify=notify, on_started=on_started)
+        if isinstance(result, Information):
+            notify(result)
         return task_id
     if approval and phase and phase.kind == "brief" and phase.status == "ready":
         return replay_task(app, task_id, objective_runner=runner, savi_writer=savi_writer,
@@ -152,7 +166,7 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
         notify(Information(barrier))
         return task_id
     documents = documents or latest["reference_context"] or ""
-    if ((latest["objective_stage"] == "Savi handoff" or waiting) and not handoff_return
+    if revise or ((latest["objective_stage"] == "Savi handoff" or waiting) and not handoff_return
             and not question and not delegated_split(feedback)
             and correction.mode != "read_only" and not (
                 correction.policy == "explicit" and correction.mode in ("direct", "mixed"))):
@@ -161,6 +175,12 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
             source = next((row for row in reversed(history.attempts)
                            if row["objective_stage"] == "Savi handoff"), latest)
             route = read_work_route(source)
+            if source != latest and not saved_images:
+                try:
+                    earlier = json.loads(source["savi_references"] or "[]")
+                    images = tuple(dict.fromkeys([*(Path(p) for p in earlier if Path(p).is_file()), *images]))
+                except (ValueError, TypeError):
+                    pass
         scope = source["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
         if correction.mode == "savi" and correction.policy == "explicit" and route and route.mode == "mixed":
             route = correction

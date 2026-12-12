@@ -5,20 +5,21 @@ from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 from uuid import uuid4
 
 from .models import ModelSelection, load_models
 from .savi_image import ImageResult, generate_reference, write_flower_reference, write_voxel_reference
-from .spawn import CREDENTIAL, WORLD, saved_worlds
+from .spawn import CREDENTIAL, WORLD, PROVIDERS, HANDLE, saved_links, saved_worlds
 from .storage import connect
 from .tasks import start_attempt, utc_now
 from .references import reference_context
 from .savi_assets import assignment, image_prompt_numbers, validate_assignments
-from .spawn_workspace import inspect_dev_checkout
+from .spawn_workspace import DevRef, dev_world, inspect_dev_checkout, read_dev
 from .plan_workflow import begin_phase, brief_baseline, finish_brief
 from .plan_recovery import guarded_work
-from .plans import read_plan
+from .plans import Handoff, read_plan
 
 
 SUBSTANTIAL_BUILD = re.compile(
@@ -35,7 +36,43 @@ PHASE_FORMAT = (
     '{"phase":{"requires":["boss"]},"text":"Test boss pacing."}]. '
     'Replace these example IDs with the actual dependencies. Every entry in a multipart brief '
     'must include a phase object, even if it is empty. For a single prompt, the phase object is optional. '
+    'Include a phase even for one prompt where possible. In each phase also list object_names and '
+    'interfaces (exact required project identifiers only, never guesses) and acceptance_checks '
+    '(concrete verifiable construction criteria) as arrays of strings. Keep gameplay checks in the text. '
 )
+PHASE_FIELDS = ("provides", "requires", "verified_existing", "check_in_dev",
+                "object_names", "interfaces", "acceptance_checks")
+
+
+def _assignments(phases, count):
+    records = [{"number": index} for index in range(1, count + 1)]
+    for index, phase in enumerate(phases or []):
+        record = records[0 if count == 1 else index]
+        for key in PHASE_FIELDS:
+            if phase.get(key):
+                values = [CREDENTIAL.sub("[redacted]", item.strip()) for item in phase[key]]
+                record[key] = list(dict.fromkeys([*record.get(key, []), *values]))
+    return records
+
+
+def _baseline(app, target, context, live):
+    """An advertised commit can be retained even without a matching local clone."""
+    if not WORLD.fullmatch(target):
+        return None
+    expected = None
+    parts = (context or "").split(" · ")
+    if (len(parts) >= 4 and parts[0] in PROVIDERS and HANDLE.fullmatch(parts[1])
+            and not CREDENTIAL.search(parts[1]) and parts[2:4] == [target, "verified"]):
+        expected = DevRef(target, parts[0], parts[1])
+    try:
+        if not expected:
+            links = {provider: handle for world, provider, handle, role, _ in saved_links()
+                     if world == target and handle and role != "viewer"}
+            expected = next((DevRef(target, p, links[p]) for p in PROVIDERS if p in links), None)
+        if live or expected:
+            return read_dev(app, target, expected)
+    except (ValueError, OSError, sqlite3.Error):
+        return expected
 SOURCE_FILE = re.compile(
     r"(?<![\w])(?:[\w./\\:-]+\.(?:md|markdown|txt|docx?|pdf|json|ya?ml|csv|tsv|rst|toml))\b", re.I,
 )
@@ -258,17 +295,21 @@ def validate_phase_order(phases, prompts, verified_dev):
         count = len(phases) if isinstance(phases, list) else 0
         raise ValueError(f"Return one phase dependency record per prompt, in prompt order. "
                          f"Received {count} records for {len(prompts)} prompts.")
+    if len(json.dumps(phases)) > 32000:
+        raise ValueError("Keep phase requirements within 32,000 characters.")
     plans = []
     for index, phase in enumerate(phases, 1):
         if not isinstance(phase, dict):
             raise ValueError("Each phase must be a dependency record.")
         fields = []
-        for key in ("requires", "provides", "verified_existing", "check_in_dev"):
+        for key in PHASE_FIELDS:
             items = phase.get(key, [])
-            if not isinstance(items, list) or any(not isinstance(item, str) or not item.strip() for item in items):
+            if not isinstance(items, list) or len(items) > 40 or any(
+                    not isinstance(item, str) or not item.strip() or len(item) > 500 for item in items):
                 raise ValueError(f"Prompt {index}: {key} must list feature IDs.")
             fields.append({item.strip().casefold() for item in items})
-        plans.append(fields)
+        provides, requires, existing, conditional = fields[:4]
+        plans.append((requires, provides, existing, conditional))
     available = set()
     for index, (requires, provides, existing, conditional) in enumerate(plans, 1):
         if existing and not verified_dev:
@@ -512,7 +553,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                             plan["prompt_numbers"] = [1]
                 return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
                         data.get("image_prompts"), data.get("references"), data.get("lock_in"),
-                        data.get("input_images")), result
+                        data.get("input_images"), _assignments(phases, len(prompts))), result
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         return None, result
 
@@ -624,7 +665,14 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or ""))
               or (saved_worlds() if project is None else set()))
+    if project and Path(project).exists() and Path(project).resolve().is_relative_to(Path(app).resolve() / ".astral/worlds"):
+        linked = dev_world(app, project)
+        if not linked or (worlds and {w.lower() for w in worlds} != {linked}):
+            raise ValueError("The selected checkout does not match the Savi handoff world.")
+        worlds = {linked}
     target = next(iter(worlds)) if len(worlds) == 1 else "Confirm the target world in Spawn."
+    if WORLD.fullmatch(target):
+        target = target.lower()
     images = tuple(str(Path(image).resolve()) for image in images if not CREDENTIAL.search(str(image)))
     existing_id = task_id
     task_id = task_id or uuid4().hex
@@ -743,10 +791,11 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     keep_prior_concept = keep_prior_savi_concepts(user_feedback)
     drafted = result = None
     dev_snapshot = None
+    ref = _baseline(app, target, connection_context, writer is run_codex) if not quota_blocked else None
     if writer and not quota_blocked:
         notify("Drafting the Savi brief and any visual references…")
-        if writer is run_codex:
-            dev_snapshot = inspect_dev_checkout(app, target)
+        if ref and ref.revision:
+            dev_snapshot = inspect_dev_checkout(app, target, ref)
         drafted, result = draft_handoff(writer, Path(app).resolve(), request, target, images, balance, model,
                                         documents, conversation,
                                         work_route.direct_scope if work_route and work_route.mode == "mixed" else "",
@@ -847,7 +896,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         prompts[0] = "/lock-in " + prompts[0]
     brief = PROMPT_SEPARATOR.join(prompts)
     state_note = (f"Drafting checkout matched Spawn dev at {dev_snapshot[1][:12]}." if dev_snapshot else
-                  "Current Spawn dev state was not confirmed.")
+                  f"Spawn dev baseline {ref.revision[:12]} recorded without a matching checkout." if ref and ref.revision
+                  else "Current Spawn dev state was not confirmed. Use manual verification.")
     diagnostic = " ".join(filter(None, (reason, state_note, advice, lock_reason, reference_note,
                          "Ready to copy. Delivery is unconfirmed; Savi's result has not been verified.")))
     outcome = "handoff_recommended"
@@ -886,7 +936,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                     json.dumps(result.usage) if result and result.usage else None,
                     result.exit_code if result else None, json.dumps(image_details) if image_details else None,
                     json.dumps(bindings), task_id, number))
-        finish_brief(db, task_id, number, outcome, dev_snapshot, baseline)
+        handoff = Handoff(number, target if WORLD.fullmatch(target) else None,
+                          ref.provider if ref else None, ref.handle if ref else None, ref.revision if ref else None,
+                          drafted[5] if drafted else _assignments(None, len(prompts)), [])
+        finish_brief(db, task_id, number, outcome, handoff, baseline)
     if outcome == "brief_failed":
         from .presentation import task_result
         notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,

@@ -83,13 +83,13 @@ A task can show **`needs_review` after a successful dev push**. Check the deploy
 
 ## Savi handoffs
 
-**Ready to copy** means Astral prepared a brief. You still need to send it to Savi and check the result.
+**Ready to copy** means Astral prepared a brief. Only you can send the prompts and receive Savi's private replies. Copying text or images leaves monitoring off.
 
 1. Open **Spawn & Savi**, select the world and confirm its linked handle.
 2. Select the first prompt and choose **Copy prompt**. Paste it into Savi chat.
 3. Check **Attach to** for that prompt number. Select the matching image, double-click to enlarge it, then use **Copy image** to paste the image itself.
-4. Work through the prompts in order. Check that each prerequisite exists before starting the step that uses it.
-5. Choose **Open originating attempt** to return to the exact task, inspect the saved **Images** or [revise the brief](#feedback-and-retries).
+4. After sending the handoff, choose **Open originating attempt → Your feedback → Savi actions → Savi has started**. Astral watches the linked dev revision while the desktop app is open.
+5. Work through the prompts in order. Check each prerequisite before sending the step that uses it. Astral checks the entire assigned brief, including later prompts. A subsequent handoff gets its own baseline and needs its own start action.
 
 | Image label | What to do |
 | --- | --- |
@@ -100,6 +100,41 @@ A task can show **`needs_review` after a successful dev push**. Check the deploy
 **Generated references** use the signed-in Codex image tool. Astral can prepare up to three visuals when useful. If an image is missing, check the attempt diagnostic and use the remaining available images.
 
 **Lock-ins** · Use **Update Lock-ins…** to record the remaining count for the selected world's owner. Check the source and update time when switching worlds. A reported zero uses regular prompts. An unknown balance means no count was reported. You activate a Lock-in in Savi chat yourself.
+
+### Check a Savi delivery
+
+Open **Tasks → Your feedback → Savi actions** for the active build. **Attempt details** shows its saved world, linked editor, baseline, brief attempt, prompt requirements, reports and verification evidence.
+
+| Action | Effect |
+| --- | --- |
+| **Savi has started / resume monitoring** | Records that you sent or started the handoff. Starts or resumes checks when the brief has an authenticated dev baseline. |
+| **Savi has finished — Check dev** | Saves your report and checks now. Reporting completion cannot pass verification. |
+| **Check dev again** | Reads dev again without adding a completion report. If saves are still settling, wait for the next check. |
+| **Save Savi response or notes from feedback** | Stores the text you entered separately from verified results. A note cannot trigger integration. |
+| **Pause monitoring** | Stops scheduled checks for this handoff. Manual checks remain available. |
+| **Confirm construction at …** | Appears for reviewable, uncertain changes. Only use this after checking the construction against every prompt yourself. Astral rechecks that exact revision and the tracked files. This records creator confirmation separately and can release the planned integration. |
+| **Revise handoff using feedback** | Drafts a new version with the correction you entered. The previous monitor can no longer advance the task. |
+
+You can also send *“Savi has started”*, *“Savi finished the gate”*, *“Check dev again”*, *“Pause monitoring”* or *“Resume monitoring”* through **Continue task**. Older briefs without monitoring records retain the manual report workflow.
+
+### What dev can establish
+
+* **Reliable Git evidence.** Astral uses the existing Spawn identity check and authenticated Git transport. At drafting it saves the advertised `refs/heads/main` commit for the target world, even when the local copy is older. Scheduled checks revalidate the same provider, handle and editor access, then use `git ls-remote`. These checks use **zero AI calls** and fetch no project files. They cannot see private messages, identify Savi as the author, or establish that construction is finished.
+* **Stable changes.** Two matching observations separated by the quiet interval are needed. Each new commit restarts that interval. Astral opens or safely fast-forwards the managed checkout only for a stable candidate during automatic monitoring. It checks ancestry, origin, local changes and the fetched revision, then compares tracked changes against the original brief baseline. A conflicting working tree or diverging history stops automatic integration. Reconcile it before checking again. A later dev edit cannot be force-pushed over another builder's work.
+* **Construction evidence.** Astral looks for changed project data or source corresponding to named objects, features and interfaces. It checks required identifiers and applicable syntax. A narrowly specified request to add one named object can pass locally when the prompt matches the request and an existing root `world.json` or `scene.json` object list gains a matching enabled object with the requested name, type and finite 3D position. This checks that particular file structure only. Spawn projects can use different formats.
+* **Semantic review.** For relevant changes that require interpretation, Astral uses one read-only inspection of up to 180 seconds, with at most three automatic inspections of distinct changes per handoff. It requires explicit readiness, matching tracked paths and an observation for each prompt. A mixed task can use that same inspection to plan integration. Ordinary authorised edits, reviews and verified dev deployment then use the existing workflow and its separate limits. Player Mode checks remain with the creator.
+* **Limits.** Partial deliveries, absent identifiers, unrelated saves and uncertain inspections leave work pending. Asset-only or deletion-only changes, unusual schemas, ambiguous names, large changes and visual fidelity may need manual review or a revised brief. An unchanged revision does not repeat an inspection. A long pause between incremental saves can look stable. Review **Attempt details** before confirming uncertain work. No automated check signs off gameplay or publishes live.
+* **Connection problems.** If no dev baseline could be authenticated when drafting, report completion manually. Astral can inspect a refreshed checkout with editor access, but cannot establish when the change reached dev. A local HEAD alone cannot establish a remote baseline. If ref advertising later fails, **Check dev again** can use an authenticated manual fetch. Repeat after the quiet interval if requested. Expired credentials require reconnecting the same linked editor.
+
+The desktop app restores opted-in waits from SQLite after restart. Closing the app stops polling. The waiting deadline continues while closed. A task hold, interrupted worker, unconfirmed deployment or superseded brief cannot trigger a replay. A paused or timed-out monitor can be resumed from **Savi actions**.
+
+Set these optional environment variables before launching Astral. Values are seconds. Connection errors double the polling delay up to 30 minutes. Identity requests time out after 15 seconds and ref reads after 20 seconds.
+
+| Setting | Default | Range |
+| --- | ---: | ---: |
+| `ASTRAL_SAVI_POLL_SECONDS` | 90 | 30–900 |
+| `ASTRAL_SAVI_STABLE_SECONDS` | 120 | 30–1,800 |
+| `ASTRAL_SAVI_TIMEOUT_SECONDS` | 21,600 (6 hours) | 600–86,400 |
 
 ## Feedback and retries
 
@@ -126,7 +161,7 @@ Use **Continue task** to ask *“What next?”* or *“How did it go?”* for a 
 
 *“Looks good”*, *“go ahead”* and *“continue”* cannot answer an open design question, report Savi delivery or sign off gameplay. A plan-only or inspect-only request stays read-only until you explicitly request implementation. Use *“pause”* or *“stop”* on a saved task to hold further work and *“Resume task”* to release the hold. Status updates appear inline without a new completion notification.
 
-After Savi finishes, use **Continue task** and describe the result, for example *“Savi finished the gate and added the scoring lane.”* Astral records the report separately from the brief and checks the delivered files before integration. A known baseline lets Astral compare the files with the earlier checkout. Without a baseline it can check the current files but cannot establish when they changed. A checked checkout does not establish that a push succeeded or that gameplay works.
+After Savi finishes, use the [delivery controls](#check-a-savi-delivery) or describe the result through **Continue task**. A checked checkout cannot establish that an Astral push succeeded or that gameplay works.
 
 When the plan is waiting for creator checks, run them first. If all pass, copy the **Sign off checks** line from **Attempt details** into **Your feedback**, followed by one passing observation per check, in order. Choose **Continue task**. For example, a two-check playtest on a confirmed dev revision might read
 
@@ -138,9 +173,9 @@ Crossing twice awards the point only once.
 
 Use the revision shown for your task. This records creator sign-off against the checked attempt without launching another worker. If a check fails, describe the problem instead. Material corrections create a new plan version while retaining completed phases, earlier attempts and the reason for the change. **Save feedback** alone stores a note.
 
-On startup Astral marks work from a known exited process as blocked. If the process might still be active, the attempt stays running. Astral blocks replay of an interrupted operation or unconfirmed deployment. Reconcile the working tree, the dev revision and any external effects before requesting further work. A saved local diff or a refreshed checkout cannot establish deployment. Opening the app never resumes edits, pushes or handoffs automatically.
+On startup Astral marks work from a known exited process as blocked. If the process might still be active, the attempt stays running. Astral blocks replay of an interrupted operation or unconfirmed deployment. Reconcile the working tree, the dev revision and any external effects before requesting further work. A saved local diff or a refreshed checkout cannot establish deployment. A previously enabled Savi monitor can resume checking and advance newly verified work.
 
-The local SQLite migration adds `task_plans`, `plan_phases` and `phase_evidence`. Existing history remains available without synthetic phases or verification. Python callers can use `get_task(app, task_id).plan` or `astral.plans.get_plan(app, task_id, version=None)`. These return `None` for tasks without a stored plan. The task's numbered attempts remain the source of worker output, checks and diffs.
+The local SQLite migration adds `task_plans`, `plan_phases`, `phase_evidence` and `savi_schedule`. Existing history remains available without synthetic phases or verification. Python callers can use `get_task(app, task_id).plan` or `astral.plans.get_plan(app, task_id, version=None)`. These return `None` for tasks without a stored plan. Each new build phase carries its own `handoff` record. Its attempt number links to the exact saved prompts and image assignments. The task's numbered attempts remain the source of worker output, checks and diffs.
 
 ## Memory
 

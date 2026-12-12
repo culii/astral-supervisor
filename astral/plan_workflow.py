@@ -163,21 +163,26 @@ def brief_baseline(app, project, world):
             pass
 
 
-def finish_brief(db, task, number, outcome, snapshot, baseline):
+def finish_brief(db, task, number, outcome, handoff, baseline):
     plan = read_plan(db, task)
     phase = plan.current
     if outcome == "brief_failed":
         plan.transition(phase, "failed", Evidence(plan.version, number, "draft_failed"))
     else:
-        revision = snapshot[1] if snapshot else None
         if baseline:
             phase.evidence.append(Evidence(plan.version, number, "local_baseline", baseline))
         plan.transition(phase, "completed", Evidence(plan.version, number, "handoff_prepared",
-                                                     "Delivery unconfirmed", revision))
+                                                     "Delivery unconfirmed", handoff.baseline))
+        handoff.checks = list(dict.fromkeys([*plan.outstanding_checks,
+                                             *(check for p in handoff.prompts for check in p.get("acceptance_checks", []))]))
+        if not handoff.baseline:
+            handoff.message = ("Share the brief and report the result manually. "
+                               "No verified dev baseline is available for monitoring.")
+        plan.current.handoff = handoff
     save_plan(db, plan)
 
 
-def check_delivery(plan, number, workspace, revision, files):
+def check_delivery(plan, number, workspace, revision, files, proof=""):
     """Only an inspection of tracked artifacts can release the integration dependency."""
     if plan.current.kind != "build":
         return []
@@ -189,7 +194,8 @@ def check_delivery(plan, number, workspace, revision, files):
     if revision and revision != head:
         raise ValueError("The checkout changed after dev verification.")
     prior = plan.phases[:plan.phases.index(plan.current)]
-    base = next((p.dev_revision for p in reversed(prior) if p.dev_revision), None)
+    handoff = plan.current.handoff
+    base = handoff.baseline if handoff else next((p.dev_revision for p in reversed(prior) if p.dev_revision), None)
     if prior and not base:
         base = next((e.detail for e in prior[-1].evidence if e.kind == "local_baseline"), None)
     if base:
@@ -207,6 +213,12 @@ def check_delivery(plan, number, workspace, revision, files):
             checked.extend(checks)
     detail = "Checked tracked files" + (" changed since the brief" if base else " (no confirmed prior baseline)")
     detail += ": " + ", ".join(files)
+    if proof:
+        detail += ". " + CREDENTIAL.sub("[redacted]", proof)
+    if handoff:
+        handoff.next_poll = handoff.review = None
+        handoff.checked = revision
+        handoff.message = "Construction checked" + (f" at {revision[:12]}." if revision else " locally.")
     plan.transition(plan.current, "completed", Evidence(plan.version, number, "delivery_checked", detail, revision))
     plan.transition(plan.current, "running", Evidence(plan.version, number, "inspection_started"))
     return [detail, *checked]
@@ -281,7 +293,7 @@ def finish_phase(db, plan, number, outcome, verification, *, deployment=None, lo
         # A conditional integration push is unnecessary if the checked delivery
         # already satisfies the objective. Do not invent a deployment result.
         for pending in plan.phases:
-            if pending.status == "pending" and pending.kind == "deploy":
+            if pending.status == "pending" and pending.kind == "deploy" and phase.phase_id in pending.dependencies:
                 pending.status = "superseded"
                 for later in plan.phases:
                     if pending.phase_id in later.dependencies:

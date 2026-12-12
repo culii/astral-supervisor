@@ -6,7 +6,7 @@ from functools import wraps
 import os
 
 from .plans import Evidence, read_plan, save_plan
-from .storage import connect
+from .storage import connect, workspace_operation
 from .tasks import utc_now
 
 
@@ -21,6 +21,7 @@ def claim(task_id, number):
 
 
 def guarded_work(function):
+    @workspace_operation
     @wraps(function)
     def run(app, *args, **kwargs):
         token = _claim.set(None)

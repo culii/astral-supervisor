@@ -144,6 +144,8 @@ def task_result(attempt):
     next_check = _next_check(fields)
     if outcome == "running":
         return "Astral is working on this task."
+    if _field(attempt, "objective_stage") == "Savi verification":
+        return "Checked the construction on Spawn dev. Creator playtesting is still pending."
     if outcome == "handoff_recommended":
         goal = plain_excerpt(_field(attempt, "request_text"), 145, 1)
         first = "Prepared a Savi brief" + (" for: " + goal if goal else " for your requested change.")

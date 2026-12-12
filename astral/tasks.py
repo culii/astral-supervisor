@@ -18,7 +18,7 @@ from .runner import ProcessResult, run_codex
 from .codex_catalog import available_models
 from .effort import codex_effort, effort_reason
 from .quota import current_quota
-from .storage import TaskHistory, connect, read_history
+from .storage import TaskHistory, connect, read_history, workspace_operation
 
 
 PROMPT = "Reply with exactly ASTRAL_OK."
@@ -67,6 +67,7 @@ def run_edit(
     )
 
 
+@workspace_operation
 def new_task(
     app_root: Path,
     workspace: Path,
@@ -103,6 +104,7 @@ def new_task(
     return task_id, outcome
 
 
+@workspace_operation
 def retry(
     app_root: Path, task_id: str, timeout: float = 120, runner: Runner = EDIT_RUNNER,
     *, model: str | None = None,

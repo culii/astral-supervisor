@@ -31,6 +31,8 @@ STATUS = re.compile(
 DELIVERY = re.compile(
     r"\b(?:savi|handoff)\b.{0,70}\b(?:finished|done|built|complete[d]?|applied|pushed)\b"
     r"|\b(?:ran|completed|applied)\b.{0,45}\b(?:savi|handoff)\b", re.I)
+HANDOFF_ACTION = re.compile(r"(savi (?:has )?started|(?:i )?sent (?:the )?(?:savi )?handoff|"
+                            r"check dev(?: again)?|pause monitoring|resume monitoring)[.! ]*", re.I)
 IMPLEMENT = re.compile(r"\b(?:implement|apply|edit|fix|change|add|build|update|animate|integrate|modify|replace|adjust|wire|refactor)\b", re.I)
 
 # Deliberately narrow. A question naming a choice, larger scope or permission
@@ -93,6 +95,8 @@ def replay_barrier(history):
         return "Reconcile the saved local diff and Spawn dev revision before any further work. Do not repeat the edit."
     if phase and any(e.kind == "interrupted" for e in phase.evidence):
         return "Interrupted operation. Reconcile the working tree, dev and external effects before giving new instructions."
+    if phase and phase.handoff and phase.handoff.baseline and phase.handoff.started is not None:
+        return "Use Check dev again or Revise handoff in Your feedback."
     if phase and phase.status == "ready" and history.attempts[-1]["diff"] and phase.kind != "brief":
         return "An edit was saved before review. Check the preserved diff before giving new instructions."
     if phase and phase.worker == "creator":
