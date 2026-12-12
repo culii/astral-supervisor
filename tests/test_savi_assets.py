@@ -18,7 +18,8 @@ class SaviAssetTests(unittest.TestCase):
             app = Path(folder)
             screenshot = app / "game.png"
             screenshot.touch()
-            feedback = "The images do not match the theme. Keep the power icons."
+            feedback = ("Using the previously attached images of the current game, revise the handoff "
+                        "and generate new images for Savi that match the game's theme. Keep the power icons.")
 
             def writer(root, prompt, output, timeout, **kwargs):
                 plans = [{"prompt": name, "prompt_numbers": [1], "purpose": f"Guide the {name}."}

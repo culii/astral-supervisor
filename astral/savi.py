@@ -686,7 +686,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     refresh_visuals = bool(generated_inputs and user_feedback and re.search(
         r"\b(?:images?|references?|concepts?|screenshots?|visuals?|theme|style)\b", user_feedback, re.I
     ) and re.search(
-        r"\b(?:mismatch|regenerate|redo|replace|redesign|off.theme|wrong|doesn.t match|don.t match|"
+        r"\b(?:generate new|mismatch|regenerate|redo|replace|redesign|off.theme|wrong|doesn.t match|don.t match|"
         r"didn.t match|do not match|does not match|did not match|too (?:bright|dark|cartoony))\b", user_feedback, re.I
     ))
     drafted = result = None
