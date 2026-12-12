@@ -29,10 +29,10 @@ SUBSTANTIAL_BUILD = re.compile(
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
 PHASE_FORMAT = (
-    'For two prompts, a valid phase example is "phases": '
-    '[{"requires":[],"provides":["boss"],"verified_existing":[],"check_in_dev":[]},'
-    '{"requires":["boss"],"provides":[],"verified_existing":[],"check_in_dev":[]}]. '
-    'Replace these example IDs with the actual dependencies. For a single prompt, omit phases. '
+    'For example, "prompts": [{"phase":{"provides":["boss"]},"text":"Build the boss."},'
+    '{"phase":{"requires":["boss"]},"text":"Test boss pacing."}]. '
+    'Replace these example IDs with the actual dependencies. Every entry in a multipart brief '
+    'must include a phase object, even if it is empty. For a single prompt, the phase object is optional. '
 )
 SOURCE_FILE = re.compile(
     r"(?<![\w])(?:[\w./\\:-]+\.(?:md|markdown|txt|docx?|pdf|json|ya?ml|csv|tsv|rst|toml))\b", re.I,
@@ -257,7 +257,9 @@ def focused_brief(request):
 
 def validate_phase_order(phases, prompts, verified_dev):
     if not isinstance(phases, list) or len(phases) != len(prompts):
-        raise ValueError("Return one phase dependency record per prompt, in prompt order.")
+        count = len(phases) if isinstance(phases, list) else 0
+        raise ValueError(f"Return one phase dependency record per prompt, in prompt order. "
+                         f"Received {count} records for {len(prompts)} prompts.")
     plans = []
     for index, phase in enumerate(phases, 1):
         if not isinstance(phase, dict):
@@ -328,9 +330,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "Image filenames may identify images the creator will attach. "
         "Work in dev and leave publishing to the creator. Describe Player Mode checks for the dev build after "
         "the relevant changes reach it. Saved handoffs are plans and do not establish that a feature exists. "
-        "For multipart briefs, plan the phases before writing the prompts. Return phases before prompts in the JSON. "
+        "For multipart briefs, plan the phases before writing the prompts. Put each phase in its own prompt entry. "
         "For each phase, decide what Savi builds, what existing or earlier work it can rely on, and what can be "
-        "tested immediately after that phase. Use one object per prompt with arrays of matching feature IDs: "
+        "tested immediately after that phase. In the phase object, use arrays of matching feature IDs: "
         "requires, provides, verified_existing, and check_in_dev. Name provided features with readable IDs that "
         "match their names in the prompts. Include prerequisites for acceptance checks in requires. "
         "Earlier phases need their own playable stopping point defined by their completed work. "
@@ -353,8 +355,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "checks per prompt. Aim for at most 1600 characters per ordinary prompt. Treat mentions of past "
         "Lock-ins and complaints about previous prompts as history, not instructions to start one. "
         "Astral adds the /lock-in prefix when appropriate. Do not add it yourself. "
-        "Return strictly valid JSON with no trailing commas and keys prompts (array of 1-8 nonempty strings "
-        "directed to Savi), image_prompts, references, input_images, lock_in, and phases for multiple prompts. "
+        "Return strictly valid JSON with no trailing commas and keys prompts (array of 1-8 objects with "
+        "nonempty text directed to Savi), image_prompts, references, input_images, and lock_in. "
         + PHASE_FORMAT +
         "For requested images, or visual assets where a concept would materially help, describe up to 3 "
         "distinct compositions in image_prompts, an array of objects with string keys prompt, viewpoint "
@@ -428,11 +430,22 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if not isinstance(data, dict):
                         raise ValueError("The brief must be a JSON object.")
                     prompts = data.get("prompts")
+                    phases = data.get("phases")
+                    if isinstance(prompts, list) and prompts and all(isinstance(item, dict) for item in prompts):
+                        if "phases" in data:
+                            raise ValueError("Put phase objects inside prompt entries and omit the top-level phases key.")
+                        entries = prompts
+                        prompts = [item.get("text") for item in entries]
+                        if len(entries) > 1 or "phase" in entries[0]:
+                            for index, item in enumerate(entries, 1):
+                                if not isinstance(item.get("phase"), dict):
+                                    raise ValueError(f"Prompt {index} needs a phase object beside its text.")
+                            phases = [item["phase"] for item in entries]
                     if not isinstance(prompts, list) or not 1 <= len(prompts) <= 8 or any(
                         not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
                         or item.lstrip().lower().startswith("/lock-in") for item in prompts
                     ):
-                        raise ValueError("prompts must contain 1-8 nonempty strings of at most 6000 characters.")
+                        raise ValueError("prompts must contain 1-8 entries with nonempty text of at most 6000 characters.")
                     if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
                         raise ValueError("The brief still relies on source documents. Include their requirements inline.")
                     excluded = excluded_reference(prompts[0], exclusions)
@@ -441,7 +454,6 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if requires_later_prompt and len(prompts) < 2:
                         raise ValueError("Keep at least two prompts so the work excluded from prompt 1 remains in a later prompt.")
                     validate_assignments(data, len(prompts), sum(Path(path).is_file() for path in images))
-                    phases = data.get("phases")
                     if (len(prompts) > 1 and ("phases" in data or enforce_phases)) or phases not in (None, []):
                         validate_phase_order(phases, prompts, bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):
@@ -456,6 +468,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if revision == 0:
                         prompt = (original_prompt + "\n\nCorrect this validation problem: " + validation_error
                                   + "\nReturn the complete valid JSON response again, preserving the requested work. "
+                                  "For multiple prompts, put each phase object beside the text in its prompt entry. "
                                   + ("Keep the first prompt exclusion and put that work in a later prompt. " if requires_later_prompt else
                                      "If you cannot give one matching phase record per prompt, use a single ordered prompt with build steps before dependent checks. ")
                                   + "Keep any image assignments valid "

@@ -28,8 +28,10 @@ class SelfContainedBriefTests(unittest.TestCase):
                     calls.append(prompt)
                     if len(calls) == 2:
                         self.assertIn(f"'{feature}'", prompt)
-                    output.write_text(json.dumps({"prompts": [early if len(calls) == 1 else first, second],
-                                                  "phases": [{}, {"provides": [feature]}]}), encoding="utf-8")
+                    output.write_text(json.dumps({"prompts": [
+                        {"text": early if len(calls) == 1 else first, "phase": {}},
+                        {"text": second, "phase": {"provides": [feature]}},
+                    ]}), encoding="utf-8")
                     return ProcessResult(0)
 
                 draft, result = draft_handoff(writer, Path(folder), f"Overhaul progression and add {feature}",
@@ -38,19 +40,19 @@ class SelfContainedBriefTests(unittest.TestCase):
                 self.assertEqual(draft[0], [first, second])
                 self.assertEqual(len(calls), 2)
 
-    def test_missing_multipart_phases_can_recover_to_one_ordered_prompt(self):
+    def test_mismatched_multipart_phases_can_recover_to_one_ordered_prompt(self):
         calls = []
 
         def writer(root, prompt, output, timeout, **kwargs):
             calls.append(prompt)
-            self.assertIn("and phases for multiple prompts", prompt)
-            self.assertIn('"phases": [{"requires":[]', prompt)
+            self.assertIn("Every entry in a multipart brief must include a phase object", prompt)
             if len(calls) == 1:
-                response = {"prompts": ["Test boss pacing.", "Build the boss."]}
+                response = {"prompts": ["Test boss pacing.", "Build the boss."], "phases": [{}]}
             else:
                 self.assertIn("Return one phase dependency record per prompt", prompt)
+                self.assertIn("Received 1 records for 2 prompts.", prompt)
                 self.assertIn("use a single ordered prompt", prompt)
-                response = {"prompts": ["Build the boss, then test boss pacing and the lift unlock."]}
+                response = {"prompts": [{"text": "Build the boss, then test boss pacing and the lift unlock."}]}
             output.write_text(json.dumps(response), encoding="utf-8")
             return ProcessResult(0)
 
