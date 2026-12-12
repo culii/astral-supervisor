@@ -36,15 +36,18 @@ python -m astral ui
 
 ## Example requests
 
-Astral chooses a route from the scope of your request. You can assign the work explicitly.
+Describe the outcome in Overview. Astral can choose the worker, or you can name a worker for the whole task or for specific parts. Asking Astral to decide keeps all four routes open.
 
 | Route | Try this in Overview | What to expect |
 | --- | --- | --- |
-| **Direct** | Use Astral to change “Save” to “Publish” in button.py. | Astral edits and checks a bounded change. |
-| **Savi** | Prepare a Savi brief for a zen garden beside the lobby. Include a reference image. | Astral drafts instructions and prepares visual references for you to share. |
-| **Mixed** | Astral, inspect the checkpoint code, then have Savi build a parkour course around the existing checkpoints. | Astral checks its part first. If preparation succeeds, it drafts the construction brief under the same task. |
+| **Direct** | Fix the boss taking damage twice. | Astral inspects the existing logic and checks any bounded edit. |
+| **Savi** | Build a decorative garden beside the lobby. | Astral prepares a brief for you to share with Savi. |
+| **Mixed** | Build an arena and integrate custom combat mechanics. | Astral checks what the game already supports and separates construction from any integration that needs its own work. |
+| **Read-only** | Investigate the broken checkpoint without changing anything. | Astral reports findings without applying edits, preparing a handoff or deploying. |
 
-Automatic routing favours direct work for debugging, integration and verification. Substantial art, level design and engine construction favour Savi. The Savi preference breaks ties. You can see why a particular attempt took its route in **Agents** or **Tasks**.
+Straightforward requests use local rules. For uncertain objectives the existing inspection can revise the route before editing or drafting. For example, a moving platform might need a single setting enabled, a new scene built, or both geometry and custom movement logic. Astral checks the implementation and relevant project history. It favours one worker when possible. Savi breaks ties for construction.
+
+**Tasks → Attempt details** shows the reasoning, evidence and ordered responsibilities. When integration depends on new geometry, Astral waits for the delivered files before integrating. Model choice and reasoning effort are separate from worker assignments. Low allowance favours focused calls. A reported balance of zero Lock-ins still permits ordinary Savi prompts.
 
 ### Attach supporting material
 

@@ -1,8 +1,10 @@
 """Local execution intent and readable evidence of the active routing policy."""
 
-import re
 import json
-from dataclasses import asdict, dataclass
+import re
+
+from .workers import Need, Resources, WorkRoute, assign
+from .planned_edit import implementation_paused
 
 from .models import MODEL_PREFERENCES, edit_model, load_models, objective_route, pick_model
 from .providers import PROVIDERS, load_supervisor
@@ -38,83 +40,194 @@ def objective_model(stage, request, supervisor, everyday, catalog, *, shared_cou
     return provider, model, reason
 
 
-@dataclass(frozen=True)
-class WorkRoute:
-    mode: str
-    reason: str
-    direct_scope: str = ""
-    savi_scope: str = ""
+_QUOTES = re.compile(r"""\x60{3}[\s\S]*?\x60{3}|"[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)'[^'\n]*'(?!\w)|\x60[^\x60]*\x60|^>.*$""", re.M)
+_CHOICE = re.compile(r"\b(?:decide|choose|pick|determine|select)\b.*?\b(?:who|which|whether|worker|workers|astral|savi|codex|yourself)\b")
+_WORKER = r"(?:astral|codex|savi)"
+_COMMAND = re.compile(
+    rf"^(?:(?:please|now|also|then|can you|could you|i want|i need|i'd like|you to)\s+)*"
+    rf"(?:(?:use|ask|have|let|give|assign|delegate to|hand (?:it|this) to|send (?:it|this) to)\s+"
+    rf"(?P<target>{_WORKER})\b(?!\x27s\b)|(?P<subject>{_WORKER})\b[,: ]+\s*"
+    rf"(?:(?:please|should|must|to|can you|only)\s+)*(?P<verb>\w+))")
+_WRITE = set("do handle complete take work fix debug implement edit change update adjust add make build create "
+             "construct design generate produce redesign expand integrate inspect verify test check prepare "
+             "investigate review optimize develop finish replace refactor remove polish improve".split())
+_OWNER = rf"(?:(?:have|let|use|ask)\s+)?{_WORKER}\b"
+_CLAUSE = re.compile(
+    rf"(?<=[.!?])\s+|[;\n]+|,?\s*\bthen\b\s*|,\s*(?={_OWNER})|"
+    rf"\s+(?:and|but|while)\s+(?={_OWNER}|"
+    r"(?:build|construct|create|design|add|fix|debug|integrate|implement|inspect|prepare)\b)", re.I)
 
-    def saved(self):
-        return json.dumps(asdict(self))
+
+def _clauses(request):
+    # Exclude examples and historical narration from instruction parsing. Always send the original to inspection.
+    clean = _QUOTES.sub(lambda m: " " * len(m[0]), request).replace("’", "'")
+    start = 0
+    for boundary in [*_CLAUSE.finditer(clean), None]:
+        end = boundary.start() if boundary else len(request)
+        if boundary and boundary[0].strip().lower() in ("and", ",") and _CHOICE.search(clean[start:end].lower()):
+            continue
+        part = request[start:end].strip(" \t,-")
+        text = clean[start:end].strip(" \t,-").lower()
+        start = boundary.end() if boundary else end
+        if not text or text.startswith(("previously", "last time", "yesterday", "history:", "example:",
+                                        "earlier ", "in the past", "the previous ", "the last ", "i asked ", "prefer savi ")):
+            continue
+        yield part, text
 
 
 def delegated_split(request):
-    """Recognize a request to decide ownership before the work starts."""
-    opening = request.split("\n\n", 1)[0].lower()
-    return bool(re.search(r"\b(?:decide|choose|split|divide|assign)\b", opening)
-                and re.search(r"\bsavi\b", opening)
-                and re.search(r"\b(?:astral|codex|you|yourself)\b", opening))
+    return any(_CHOICE.search(text) for _, text in _clauses(request))
 
 
-def choose_work_route(request, context=None, *, bounded_edit=False):
-    """Choose the worker by capability, with explicit choices ahead of heuristics."""
-    text = request.lower().replace("’", "'")
-    text = re.sub(r'''"[^"]*"|(?<!\w)'[^'\n]*'(?!\w)|`[^`]*`''', "", text)
-    # A routing preference is not an instruction to assign every task to Savi.
-    text = re.sub(r"\bprefer savi\s+(?:most of the time|when possible|usually)\b", "", text)
-    if delegated_split(request):
-        return WorkRoute("mixed", "You asked Astral to decide how to split the work with Savi.", request)
-    if re.match(r"^\s*(?:(?:can|could|would) you\s+|please\s+)?(?:what|why|how|explain|describe|summarize|should i|which)\b", text):
-        return WorkRoute("direct", "Information request uses Astral's answer workflow.", request)
-    explicit_savi = bool(re.search(
-        r"\b(?:ask|give|send|hand|delegate|route|use)\b.{0,45}\bsavi\b|\b(?:using|with|via)\s+savi\b"
-        r"|\bsavi\s+(?:(?:should|must|will|to)\s+)?(?:build|create|design|implement|handle|fix|edit|do)\b"
-        r"|\bsavi\s+(?:briefs?|prompts?)\b|\b(?:briefs?|prompts?)(?:\s+\w+){0,3}\s+for\s+savi\b", text))
-    explicit_direct = direct_execution(request)
-    clauses = re.split(r"\s*(?:;|\n+|\bthen\b|,\s*(?=(?:astral|codex|savi)\b)|\b(?:and|but)\s+(?=(?:(?:have|let)\s+)?(?:astral|codex|savi|build|create|design|add|fix|debug|verify|test|inspect|check|integrate|prepare)\b))\s*", request, flags=re.I)
-    engineering = r"\b(?:bugs?|crash\w*|debug\w*|integrat\w*|verif\w*|validat\w*|tests?|inspect\w*|dependency|dependencies|api|refactor\w*|code|syntax|typos?|performance|optimi[sz]\w*|profil\w*|hud (?:label|indicator)|burst overlap)\b"
-    # Distinct assignments to both workers are an explicit split, not conflicting global overrides.
-    assigned_both = bool(re.search(r"\b(?:astral|codex)\b.{0,30}\b(?:inspect|verify|test|fix|edit|integrate|prepare|check|build|do)\b", text)
-                         and re.search(r"\bsavi\b.{0,30}\b(?:build|create|design|implement|handle)\b", text)
-                         and not re.search(r"\b(?:don't|do not|never|without|instead of|rather than)\b.{0,35}\bsavi\b", text))
-    if explicit_savi and not explicit_direct:
-        assigned_both = assigned_both or any(re.search(engineering, clause, re.I) and not re.search(r"\bsavi\b", clause, re.I)
-                                             for clause in clauses)
-    if explicit_savi and re.search(r"\bsavi\s+(?:for|to do|to handle)\s+(?:everything|all (?:of )?(?:this|the work)|the whole task)\b", text):
-        return WorkRoute("savi", "You asked for a Savi handoff.", savi_scope=request)
-    if explicit_direct and not assigned_both:
-        return WorkRoute("direct", "Explicit Astral/Codex choice overrides automatic routing.", request)
-    if explicit_savi and not assigned_both:
-        return WorkRoute("savi", "You asked for a Savi handoff.", savi_scope=request)
-    if bounded_edit:
-        return WorkRoute("direct", "An existing bounded verifier can handle this edit directly and efficiently.", request)
-    if re.match(r"^\s*(?:(?:can|could|would) you\s+|please\s+)?(?:what|why|how|explain|describe|summarize|join|play|publish|deploy|push)\b", text):
-        return WorkRoute("direct", "Answer, session, or deployment request uses Astral's direct workflow.", request)
-    # Split action clauses without splitting dots inside filenames or ordinary noun lists.
-    direct, savi, constraints = [], [], []
-    content = r"\b(?:game|world|parkour|terrain|level|environment|garden|flower|forest|island|quest|boss|character|props?|art|assets?|music|sprites?|textures?|voxel|engine|npc|lighting|arena|animation|buildings?)\w*\b"
-    for clause in filter(None, clauses):
-        local = clause.lower()
-        if assigned_both and re.search(r"\bsavi\b", local) and re.search(r"\b(?:build|create|design|implement|handle)\b", local):
-            savi.append(clause)
-        elif re.search(content, local) and re.search(r"\b(?:build|design|create|generate|overhaul|rebuild)\b", local) and not re.search(engineering, local):
-            savi.append(clause)
-        elif (re.search(engineering, local) or re.search(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|json|md|txt|css|html|ya?ml)\b", local)
-              or (assigned_both and re.search(r"\b(?:astral|codex)\b", local))):
-            direct.append(clause)
-        elif re.search(content, local):
-            savi.append(clause)
+def _instruction(text):
+    if _CHOICE.search(text):
+        return None
+    if re.search(r"\b(?:instead of|rather than|without|never|don't|do not|avoid)\s+"
+                 r"(?:(?:use|using|ask|asking|give|me|a|prompt|brief|for|to|delegate|send|it|this)\s+)*savi\b"
+                 r"|\bnot (?:a )?savi (?:brief|prompt|handoff)\b", text):
+        return "direct"
+    if re.search(r"\b(?:instead of|rather than|without|don't use|do not use) (?:using )?(?:astral|codex)\b", text):
+        return "savi"
+    if re.match(r"^(?:savi is (?:unavailable|offline)|i (?:can't|cannot) use savi)\b", text):
+        return "direct"
+    match = _COMMAND.match(text)
+    if match and (match["target"] or match["verb"] in _WRITE or match["verb"] == "for"):
+        if text[match.end():].lstrip().startswith(("has ", "was ", "is ", "from ", "had ")):
+            return None
+        return "savi" if (match["target"] or match["subject"]) == "savi" else "direct"
+    if re.match(r"^(?:please |i (?:want|need) (?:you to )?|using |can you )*"
+                r"(?:create|write|prepare|make|give|draft|send|hand|delegate|route|provide|generate|the next|supplied reference)", text):
+        if re.search(r"\bsavi (?:briefs?|prompts?|handoffs?)\b|\b(?:briefs?|prompts?|handoffs?) for savi\b"
+                     r"|^(?:give|send|hand|delegate|route)\b[^.!?]*\bto savi\b", text):
+            return "savi"
+    if re.match(r"^(?:please )?(?:do|build|construct|make|implement|handle|edit|fix|change|inspect|work on)\b", text):
+        if (re.search(r"\byourself(?:[.!? ]*$| and )", text)
+                and not re.search(r"\b(?:that|which|where|you|itself|your|sign|named|called)\b", text)):
+            return "direct"
+        via = re.search(r"\b(?:using|via|with) (astral|codex|savi)[.!? ]*$", text)
+        if via:
+            return "savi" if via[1] == "savi" else "direct"
+    return None
+
+
+def direct_execution(request):
+    return any(_instruction(text) == "direct" for _, text in _clauses(request))
+
+
+def _assignment(request, clauses):
+    parts = []
+    for part, text in clauses:
+        # A paired assignment can omit the second verb ("assign X to A and Y to B").
+        pair = re.match(rf"^(?:please )?assign (.+?) to ({_WORKER}) and (.+?) to ({_WORKER})[.!]?$", text)
+        if pair and pair[2] != pair[4]:
+            for scope, name in ((1, 2), (3, 4)):
+                parts.append((part[slice(*pair.span(scope))], "savi" if pair[name] == "savi" else "direct"))
         else:
-            constraints.append(clause)
-    if direct and savi:
-        return WorkRoute("mixed", "Astral handles preparation, code and verification; Savi receives only the construction portion.",
-                         "; ".join(direct + constraints), "; ".join(savi + constraints))
-    if savi:
-        return WorkRoute("savi", "Game content, art or engine construction is a better fit for Savi; no usage quota is applied.", savi_scope=request)
-    if not direct:
-        return WorkRoute("direct", "No scoped engineering or construction action identified; inspect before choosing a worker.", request)
-    return WorkRoute("direct", "Bounded engineering work or uncertain scope is handled directly; inspect first when needed.", request)
+            parts.append((part, _instruction(text)))
+    assigned = {worker for _, worker in parts if worker}
+    if not assigned:
+        return None
+    if len(assigned) == 2:
+        scopes = {"direct": [], "savi": []}
+        owner = next(worker for _, worker in parts if worker)
+        order = "savi_first" if owner == "savi" else "astral_first"
+        for part, worker in parts:
+            owner = worker or owner
+            scopes[owner].append(part)
+        return WorkRoute("mixed", "Separate assignments requested by the creator.",
+                         "\n".join(scopes["direct"]), "\n".join(scopes["savi"]), "explicit", order)
+    if "direct" in assigned:
+        return WorkRoute("direct", "Explicit Astral/Codex choice overrides automatic routing.", request, policy="explicit")
+    # An independent prerequisite before a scoped instruction is still part of the objective.
+    index = next(i for i, (_, worker) in enumerate(parts) if worker)
+    whole_task = re.search(r"\b(?:everything|entire task|whole task|all of it)\b", clauses[index][1])
+    if index and not whole_task and re.match(r"^(?:inspect|verify|fix|debug|integrate|prepare)\b", clauses[0][1]):
+        return WorkRoute("mixed", "Complete the requested prerequisite before Savi construction.",
+                         "\n".join(p for p, _ in parts[:index]), "\n".join(p for p, _ in parts[index:]),
+                         policy="prerequisite", order="astral_first")
+    return WorkRoute("savi", "You asked for a Savi handoff.", savi_scope=request, policy="explicit")
+
+
+# Short, unambiguous requests can be resolved locally. These are outcomes, not votes per noun.
+_BUILD = set("build construct design create generate redesign overhaul decorate expand place add lay make "
+             "rebuild paint model vary sculpt".split())
+_CONTENT = set("world game terrain level levels environment garden forest island arena map scenery "
+               "landmark art assets props lighting animations textures voxel visuals decorative parkour "
+               "quest prototype playable layout buildings character boss npc rooms area".split())
+_VISUAL = set("landmark decorative scenery art assets lighting textures voxel".split())
+_ENGINEERING = set("debug fix repair refactor optimize optimise profile integrate wire troubleshoot correct "
+                   "patch tune adjust increase decrease reduce".split())
+_SYSTEM = set("movement enemies bots pursuit physics controls camera waves timer spawns boss combat collision "
+              "pathfinding behaviour behavior restart".split())
+
+
+def _needs(clauses):
+    for part, text in clauses:
+        words = re.findall(r"[a-z]+", text)
+        if not words:
+            continue
+        terms = set(words)
+        # A noun such as "the last build" is background, not a construction request.
+        action = next((w for w in words if w in _BUILD | _ENGINEERING), "")
+        if action in _BUILD and words[0] in {"the", "this", "our", "current", "existing"}:
+            action = ""
+        if not action and text.startswith(("i want ", "i need ", "i'd like ")):
+            action = "create"
+        if action in {"integrate", "wire"}:
+            yield Need("integration", part, "Custom behavior needs integration with existing systems")
+        elif action in _ENGINEERING or terms & {"typo", "bug", "crash", "performance", "latency", "regression"}:
+            yield Need("engineering", part, "Existing behavior needs a focused fix or adjustment")
+        elif (terms & {"code", "api", "integration", "multiplier", "cooldown", "function", "script"}
+              or (terms & {"custom", "implement"} and terms & {"mechanics", "logic", "systems"})):
+            yield Need("engineering", part, "Code or mechanics need implementation")
+        elif terms & _SYSTEM and terms & {"across", "between", "either", "wherever", "through", "pursue"}:
+            yield Need("integration", part, "Existing gameplay must work across connected spaces")
+        elif "polish" in terms and terms & (_VISUAL | _CONTENT):
+            yield Need("polish", part, "The request is visual polish")
+        elif "prototype" in terms or {"first", "playable"} <= terms:
+            yield Need("prototype", part, "A cohesive first playable needs construction")
+        elif (action or words[0] == "use") and terms & _VISUAL:
+            yield Need("visual", part, "A visual or spatial deliverable needs construction")
+        elif action and terms & _CONTENT:
+            yield Need("construction", part, "The requested layout or visual content needs building")
+        elif re.search(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|json|md|txt|css|html|ya?ml)\b", text):
+            yield Need("bounded", part, "A named file bounds the change")
+
+
+def choose_work_route(request, context=None, *, bounded_edit=False, resources=None):
+    """Classify the goal first. Only imperative worker instructions bind inspection."""
+    resources = resources or Resources()
+    clauses = list(_clauses(request))
+    # Asking for a choice is not itself the desired outcome.
+    actions = [t for _, t in clauses if not _CHOICE.search(t)]
+    text = " ".join(actions or [t for _, t in clauses])
+    question = re.match(r"^(?:please |(?:can|could|would) you |tell me )*(?:what|why|how|where|when|which|"
+                        r"explain|describe|summarize|should i|can i|is there|does|did)\b", text)
+    if question and not any(re.match(r"^(?:please )?(?:fix|build|create|change|implement|add|edit)\b", t)
+                            for t in actions[1:]):
+        return WorkRoute("read_only", "Answer the question without making changes.", request, action="answer")
+    restrictions = " ".join(t for _, t in clauses)
+    if implementation_paused(restrictions):
+        return WorkRoute("read_only", "The creator requested a review before edits.", request, action="review")
+    if re.search(r"\b(?:without (?:changing|editing|modifying|making (?:any )?changes)|"
+                 r"read[- ]only|no (?:edits|changes))\b", restrictions):
+        return WorkRoute("read_only", "The creator limited this to investigation.", request, action="inspect")
+    explicit = _assignment(request, clauses)
+    if explicit:
+        return explicit
+    if verification_request(text) and re.match(r"^(?:please )?(?:verify|validate|test|check)\b", text):
+        return WorkRoute("read_only", "Verify the existing result without edits.", request, action="verify")
+    if (re.match(r"^(?:please )?(?:investigate|diagnose|research|analyze|analyse|review|inspect)\b", text)
+            and not set(re.findall(r"[a-z]+", text)) & (_WRITE - {"review", "inspect", "investigate", "verify", "check", "test"})):
+        return WorkRoute("read_only", "Investigate the current implementation.", request, action="inspect")
+    if bounded_edit or re.match(r"^(?:join|play|publish|deploy|push|append|replace|rename)\b", text):
+        return WorkRoute("direct", "Existing bounded operation or direct session workflow.", request, policy="bounded")
+    needs = list(_needs(clauses))
+    # A change to an existing scene can be wiring, a prefab, or new geometry.
+    complex_scope = (len(text.split()) > 60 or
+                     bool(set(text.split()) & {"existing", "moving", "working", "interactive"}) or
+                     (text.startswith("add ") and any(n.capability == "construction" for n in needs)))
+    return assign(request, needs, resources, inspect=complex_scope)
 
 
 def project_work_route(app, project, request, context=None):
@@ -129,9 +242,10 @@ def project_work_route(app, project, request, context=None):
 def work_route_label(raw):
     try:
         value = json.loads(raw or "null")
-        if not isinstance(value, dict) or value.get("mode") not in ("direct", "savi", "mixed"):
+        if not isinstance(value, dict) or value.get("mode") not in ("direct", "savi", "mixed", "read_only"):
             return "Unreported"
-        return f"{value['mode'].title()} · {value['reason']}"
+        label = value["mode"].replace("_", "-").title()
+        return f"{label} · {value['reason']}"
     except (ValueError, KeyError, TypeError):
         return "Unreported"
 
@@ -162,21 +276,6 @@ def feedback_question(feedback):
         for clause in clauses)
 
 
-def direct_execution(request):
-    if delegated_split(request):
-        return False
-    text = re.sub(r'''"[^"]*"|(?<!\w)'[^'\n]*'(?!\w)|`[^`]*`''', "", request.lower().replace("’", "'"))
-    return bool(re.search(
-        r"\b(?:use|with|via)\s+codex\b|\buse astral to (?:edit|build|implement|fix|change)\b"
-        r"|\b(?:do|build|implement|edit|fix|change|handle|work on|make)\b"
-        r"(?![^!?\n]{0,160}\b(?:brief|prompts?|handoff)\b)[^!?\n]{0,160}\b(?:yourself|itself)\b"
-        r"|\b(?:astral|codex)[,:\s]+(?:(?:please|should|must|to|can|will)\s+)*(?:do|build|implement|edit|fix|change|handle)\b"
-        r"|\b(?:want|need|ask(?:ing)?)\s+(?:astral|codex)\s+to\s+(?:do|build|implement|edit|fix|change|handle)\b"
-        r"|\b(?:instead of|rather than|without)\s+(?:using\s+)?savi\b"
-        r"|\b(?:don't|do not|never|avoid|stop)\s+(?:\w+\s+){0,6}savi\b"
-        r"|\bnot\s+(?:a\s+)?savi\s+(?:brief|prompt|handoff)\b", text))
-
-
 def route_report(app, catalog=()):
     """No discovery or inference. Resolve saved preferences against cached evidence."""
     supervisor = load_supervisor(app)
@@ -187,6 +286,7 @@ def route_report(app, catalog=()):
     rows = [
         "ACTIVE ROUTING · local rules",
         DIRECT_RULE, SAVI_RULE,
+        "Choosing a worker leaves all routes open. Inspection can revise provisional ownership using current implementation evidence. Read-only requests cannot trigger edits or briefs.",
         "Direct work starts with inspection when scope is uncertain. Focused inspections use the everyday worker unless a supervisor model is explicitly set. Independently verifiable literal edits can run directly.",
         "Inspection is read-only. A validated single-file inspection patch moves to an Edit worker with workspace-write permissions. Explicit review-only requests and real clarification questions wait for Your feedback.",
         f"Supervisor · Inspect / Review\n{PROVIDERS[supervisor.provider].label} · {supervisor.selected_model(catalog)}",

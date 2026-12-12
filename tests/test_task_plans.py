@@ -249,7 +249,7 @@ class PlanTests(unittest.TestCase):
         self.deploy.assert_called_once()
 
     def test_direct_feedback_expands_to_mixed_without_rewriting_prior_attempt(self):
-        task = objective(self.app, self.repo, "Inspect scoring code", runner=self.worker)
+        task = objective(self.app, self.repo, "Improve scoring code", runner=self.worker)
         first = get_task(self.app, task)
         self.assertEqual(first.plan.route, "direct")
         continue_task(self.app, task, self.mixed, expected_attempt=1, runner=self.worker, savi_writer=self.writer)

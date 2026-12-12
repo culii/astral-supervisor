@@ -1,6 +1,7 @@
 """Adapt Astral's existing serial objective, handoff and deployment paths to task plans."""
 
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 import re
 
@@ -17,6 +18,9 @@ from .storage import connect
 def _route(plan, route):
     plan.route, plan.routing_reason = route.mode, route.reason[:500]
     plan.direct_scope, plan.savi_scope = route.direct_scope, route.savi_scope
+    plan.routing_order, plan.routing_policy = route.order, route.policy
+    plan.routing_action = route.action
+    plan.routing_evidence = list(route.evidence)
 
 
 def _expects_deployment(plan):
@@ -27,7 +31,8 @@ def _handoff(plan, checks=(), *, already_drafted=False):
     if not already_drafted:
         plan.append("brief", "astral", "Prepare a scoped Savi brief", "Copyable instructions for " + plan.savi_scope)
     plan.append("build", "savi", plan.savi_scope, "Inspect the delivered files against the brief")
-    plan.append("verify", "astral", "Verify the result and integrate applicable changes",
+    deferred = plan.direct_scope if plan.routing_order == "savi_first" else ""
+    plan.append("verify", "astral", deferred or "Verify the result and integrate applicable changes",
                 "Inspect the checkout and check any integration edits")
     if _expects_deployment(plan):
         plan.append("deploy", "astral", "Deploy verified integration to dev", "Confirm the remote revision")
@@ -38,10 +43,10 @@ def _handoff(plan, checks=(), *, already_drafted=False):
 def _start_scope(plan, route, stage, request, checks=()):
     _route(plan, route)
     if stage != "Savi handoff":
-        if route.mode == "mixed":
-            plan.append("prepare", "astral", route.direct_scope or request, "Check preparation before delegation")
+        if route.mode in ("mixed", "savi"):
+            plan.append("prepare", "astral", _preparation(route), "Check preparation before delegation")
         else:
-            check = "Return an answer" if stage == "Answer" else "Verify the requested change against the working tree"
+            check = "Return an answer" if stage == "Answer" or route.mode == "read_only" else "Verify the requested change against the working tree"
             plan.append("work", "astral", request, check)
     if route.savi_scope:
         _handoff(plan, checks)
@@ -81,8 +86,7 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
             if feedback and not plan.effective_objective.endswith("\nUpdated scope: " + feedback):
                 plan.effective_objective += "\nUpdated scope: " + feedback
             if brief and feedback and feedback not in route.savi_scope:
-                route = WorkRoute(route.mode, route.reason, route.direct_scope,
-                                  route.savi_scope + "\nCorrection: " + feedback)
+                route = replace(route, savi_scope=route.savi_scope + "\nCorrection: " + feedback)
             _start_scope(plan, route, stage, request, checks)
         elif current.kind == "build":
             raise ValueError("Report Savi's result before continuing integration.")
@@ -101,28 +105,44 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
     return plan
 
 
+def _preparation(route):
+    if route.mode == "savi" or route.order == "savi_first":
+        return "Inspect dependencies for the construction brief"
+    return route.direct_scope
+
+
 def refine_scope(plan, route, post_checks):
-    """Use the existing inspection's split and checks, without a planning call."""
-    if route.mode != "mixed" or not route.savi_scope:
-        return
+    """Reconcile only the running inspection and its unstarted dependents."""
     phase = plan.current
     if phase.kind not in ("work", "prepare"):
         return
-    phase.kind = "prepare"
-    phase.deliverable = route.direct_scope
-    phase.checks = ["Check preparation before delegation"]
     _route(plan, route)
     future = {p.kind: p for p in plan.phases if p.status == "pending"}
+    if not route.savi_scope:
+        phase.kind = "work"
+        phase.deliverable = route.direct_scope
+        phase.checks = ["Return findings" if route.mode == "read_only" else "Verify the requested change"]
+        for dependent in future.values():
+            dependent.status = "superseded"
+        return
+    phase.kind = "prepare"
+    phase.deliverable = _preparation(route)
+    phase.checks = ["Check preparation before delegation"]
     if "build" not in future:
         _handoff(plan, post_checks)
-    else:
-        future["brief"].checks = ["Copyable instructions for " + route.savi_scope]
-        future["build"].deliverable = route.savi_scope
-        if _expects_deployment(plan) and "deploy" not in future:
-            plan.insert_after(future["verify"], "deploy", "astral", "Deploy verified integration to dev",
-                              "Confirm the remote revision")
-        if post_checks:
-            future["playtest"].checks = list(dict.fromkeys(post_checks))
+        return
+    future["brief"].checks = ["Copyable instructions for " + route.savi_scope]
+    future["build"].deliverable = route.savi_scope
+    future["verify"].deliverable = (route.direct_scope if route.order == "savi_first"
+                                     else "Verify the result and integrate applicable changes")
+    if _expects_deployment(plan) and "deploy" not in future:
+        plan.insert_after(future["verify"], "deploy", "astral", "Deploy verified integration to dev",
+                          "Confirm the remote revision")
+    elif "deploy" in future and not _expects_deployment(plan):
+        future["deploy"].status = "superseded"
+        future["playtest"].dependencies = [future["verify"].phase_id]
+    if post_checks:
+        future["playtest"].checks = list(dict.fromkeys(post_checks))
 
 
 def brief_baseline(app, project, world):

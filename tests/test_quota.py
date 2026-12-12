@@ -78,6 +78,7 @@ class QuotaTests(unittest.TestCase):
             self.assertEqual(selected, [("gpt-6-luna", "medium")])
             self.assertIn("Reasoning effort: Medium", get_task(root, task).attempts[0]["model_reason"])
             self.assertIn("allowance is low", get_task(root, task).attempts[0]["model_reason"])
+            self.assertIn("Model allowance remaining 35%", get_task(root, task).plan.routing_evidence)
 
     def test_official_windows_keep_zero_and_reset_time(self):
         result = parse_quota({

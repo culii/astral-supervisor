@@ -17,8 +17,8 @@ class WorkRouteTests(unittest.TestCase):
         matrix = [
             ('Fix the burst overlap in fxs.js', 'direct'),
             ('Debug the login crash', 'direct'),
-            ('Verify the result Savi built', 'direct'),
-            ('How do I use Savi for game design?', 'direct'),
+            ('Verify the result Savi built', 'read_only'),
+            ('How do I use Savi for game design?', 'read_only'),
             ('Integrate the API and test the code', 'direct'),
             ('Build a forest level with terrain and game art', 'savi'),
             ('Design an elaborate boss arena', 'savi'),

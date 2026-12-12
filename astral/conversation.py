@@ -65,7 +65,7 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     if background:
         notify(f"Using saved context for {world or 'this project'}.")
     route = project_work_route(app, project, request, world)
-    inherit_handoff = route.reason.startswith("No scoped")
+    inherit_handoff = route.policy == "uncertain"
     if (follow_up and not task_id and previous and previous["objective_stage"] == "Savi handoff"
             and (route.mode == "savi" or inherit_handoff)):
         prior_images = previous["savi_references"]

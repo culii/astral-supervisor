@@ -80,6 +80,10 @@ class TaskPlan:
     version: int = 1
     reason: str = "Initial objective"
     phases: list[Phase] = field(default_factory=list)
+    routing_evidence: list[str] = field(default_factory=list)
+    routing_order: str = ""
+    routing_policy: str = "auto"
+    routing_action: str = ""
 
     @property
     def current(self):
@@ -235,8 +239,14 @@ def get_plan(app, task_id, version=None):
 
 
 def describe_plan(plan, attempt):
-    lines = [f"Current plan v{plan.version} · {plan.route} · {plan.routing_reason}",
+    mode = plan.route.replace("_", "-")
+    lines = [f"Current plan v{plan.version} · {mode} · {plan.routing_reason}",
              plan.effective_objective, plan.reason]
+    if plan.routing_order:
+        lines.append("Dependency order · " + plan.routing_order.replace("_", " "))
+    if plan.routing_evidence:
+        lines.append("Routing evidence")
+        lines.extend(plan.routing_evidence)
     for phase in plan.phases:
         link = " · includes selected attempt" if attempt in phase.attempts else ""
         revision = f" · dev {phase.dev_revision}" if phase.dev_revision else ""

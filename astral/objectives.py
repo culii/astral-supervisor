@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import closing
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -15,7 +16,8 @@ from .codex_catalog import available_models
 from .providers import PROVIDERS
 from .settings import load_execution
 from .references import reference_context
-from .savi import record_handoff
+from .savi import lock_in_balance, record_handoff
+from .workers import Resources, inspected_route, inspection_policy
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
 from .spawn_workspace import dev_world, discover_worlds, open_world, refresh_world, send_to_dev
@@ -61,9 +63,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         if target_world:
             connection_context = target_world[0]
     if not task_id:
-        notify(f"Work route: {work_route.mode.title()} · {work_route.reason}")
-        if work_route.mode == "savi":
-            return record_handoff(app, project, request, work_route.reason, connection_context, notify, images=images,
+        notify(f"Work route: {work_route.label} · {work_route.reason}")
+        inspectable = project or connection_context or WORLD.search(request)
+        if ((work_route.mode == "savi" and (work_route.policy != "inspect" or not inspectable))
+                or (work_route.policy == "explicit" and work_route.order == "savi_first")):
+            return record_handoff(app, project, work_route.savi_scope, work_route.reason, connection_context, notify,
+                                  images=images, original_request=original_request,
                                   writer=savi_writer, references=references, conversation=conversation,
                                   documents=documents, on_started=on_started, work_route=work_route)
     first = 1
@@ -104,7 +109,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             pass
         plan = history.plan
         if plan and plan.current:
-            work_route = WorkRoute(plan.route, plan.routing_reason, plan.direct_scope, plan.savi_scope)
+            work_route = WorkRoute.from_plan(plan)
             connection_context = plan.world or connection_context
             if plan.current.kind == "build" and (reattempt or resume) and review_feedback is None:
                 handoff_return = True
@@ -137,7 +142,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         guidance = feedback_question(review_feedback or "")
         if guidance:
             request = "Explain the answer to the creator's question using the saved results. Creator feedback: " + review_feedback
-            work_route = WorkRoute("direct", "Answer a question about the saved task.", request)
+            work_route = WorkRoute("read_only", "Answer a question about the saved task.", request, action="answer")
             for row in reversed(history.attempts):
                 if row["objective_stage"] == "Savi handoff":
                     break
@@ -160,22 +165,26 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if not connection_context or not WORLD.search(connection_context):
                     raise ValueError("Select a target world for result verification first.")
                 project, connection_context = open_world(app, WORLD.search(connection_context)[0])
-        elif delegated_split(review_feedback) or (not after_build and delegated_split(original_request)
-                                                  and work_route.mode == "direct" and not direct_execution(review_feedback)):
-            work_route = WorkRoute("mixed", "Reassess the requested split with the creator's latest feedback.", request)
-        elif feedback_route.mode == "mixed" and feedback_route.savi_scope and work_route.mode != "mixed":
-            work_route = WorkRoute("mixed", "Feedback adds a construction and engineering split.",
-                                   feedback_route.direct_scope, feedback_route.savi_scope)
-        elif direct_execution(review_feedback):
-            work_route = WorkRoute("direct", "Explicit Astral/Codex choice in task feedback overrides the saved route.", request)
-        elif feedback_route.mode == "savi" and feedback_route.reason == "You asked for a Savi handoff.":
-            work_route = WorkRoute("savi", "Explicit Savi choice in task feedback overrides the saved route.", savi_scope=review_feedback)
+        elif feedback_route.mode == "read_only":
+            # Questions and investigations must not supersede an outstanding delivery.
+            guidance = bool(plan and plan.current and plan.current.kind == "build")
+            work_route = replace(feedback_route, direct_scope=request)
+        elif feedback_route.mode == "mixed" and (feedback_route.policy == "explicit" or work_route.mode != "mixed"):
+            work_route = feedback_route
+        elif feedback_route.policy == "explicit" and feedback_route.mode == "direct":
+            work_route = replace(feedback_route, direct_scope=request)
+        elif feedback_route.policy == "explicit" and feedback_route.mode == "savi":
+            work_route = feedback_route
             return record_handoff(app, project, review_feedback, work_route.reason, connection_context, notify,
                                   images=images, writer=savi_writer, task_id=task_id, documents=documents,
                                   conversation=conversation, on_started=on_started, work_route=work_route,
                                   continuation_attempt=expected_attempt, user_feedback=review_feedback)
+        elif delegated_split(review_feedback):
+            work_route = WorkRoute("direct", "Reassess ownership using the latest scope.", request, policy="inspect")
+        elif work_route.mode == "read_only" and not feedback_is_approval:
+            work_route = WorkRoute("direct", "Inspect the revised objective.", request)
         elif work_route.mode == "direct":
-            work_route = WorkRoute("direct", "Scope updated from your feedback on this task.", request)
+            work_route = replace(work_route, direct_scope=request)
         elif work_route.mode == "mixed" and not feedback_is_approval:
             replace_scope = bool(re.search(r"\b(?:instead|replace|drop the previous|forget the previous)\b",
                                            review_feedback, re.I))
@@ -186,13 +195,13 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             if feedback_route.mode in ("savi", "mixed"):
                 addition = feedback_route.savi_scope or review_feedback
                 savi_scope = addition if replace_scope else savi_scope + "\nAdditional scope: " + addition
-            work_route = WorkRoute("mixed", "Mixed scope updated from your feedback on this task.",
-                                   direct_scope, savi_scope)
+            work_route = replace(work_route, direct_scope=direct_scope, savi_scope=savi_scope)
     else:
         guidance = False
+    full_scope = request
     if work_route.mode == "mixed":
         request = work_route.direct_scope + (f"\nCurrent instruction: {review_feedback}" if feedback_is_approval else "")
-    answer = bool(re.match(r"^(explain|what|why|how|describe|summarize)\b", request, re.I))
+    answer = work_route.action == "answer"
     pair = PAIR.search(request)
     append = APPEND.fullmatch(request)
     files = FILE.findall(request)
@@ -218,7 +227,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     linked_world = dev_world(app, workspace) if managed_world else None
     preflight_error = None
     workspace_evidence = None
-    if linked_world and not guidance:
+    if linked_world and not guidance and work_route.mode != "read_only":
         notify("Checking editor access and refreshing the selected Spawn dev working copy…")
         try:
             workspace_evidence = refresh_world(app, workspace)
@@ -245,7 +254,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             stage = "Edit"
     if answer:
         stage = "Answer"
-    elif stage != "Edit" and not implementation_paused(request) and (append or (
+    elif stage != "Edit" and work_route.mode == "direct" and not implementation_paused(request) and (append or (
             relative and pair and request.lower().startswith(("replace ", "rename ", "change "))
             and not re.search(r"\b(?:also|across|investigate|refactor)\b", request, re.I))):
         stage = "Edit"
@@ -261,7 +270,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     trail_request = managed_world and (workspace / "trail.yml").is_file() and bool(
         re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
     )
-    local_spacing = (stage == "Inspect" and not handoff_return and trail_request and not implementation_paused(request) and
+    local_spacing = (stage == "Inspect" and work_route.mode == "direct" and not handoff_return
+                     and trail_request and not implementation_paused(request) and
                      re.search(r"\b(?:gaps?|spacing|distance)\b", request, re.I) and
                      all((workspace / name).is_file() for name in ("walk.js", "match.yml")))
     if local_spacing:
@@ -270,8 +280,16 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     supervisor = supervisor if not local_spacing else None
     catalog = available_models() if runner is run_codex and not local_spacing and not preflight_error else ()
     quota = current_quota() if runner is run_codex and not local_spacing and not preflight_error else None
-    if quota and quota.ordinary_usage_allowed is False:
-        preflight_error = "Codex reports that ordinary subscription usage is unavailable. Wait for an allowance reset or choose an available provider."
+    target = WORLD.search(linked_world or "") or WORLD.search(original_request) or WORLD.search(connection_context or "")
+    balance = lock_in_balance(app, target[0][1:].split("/")[0].lower()) if target and stage == "Inspect" else None
+    resources = Resources(allowance=allowance_remaining(quota), lock_ins=balance.remaining if balance else None)
+    if stage == "Inspect":
+        facts = [*work_route.evidence, *resources.describe()]
+        if conversation:
+            facts.append("Scoped project context supplied for inspection")
+        work_route = replace(work_route, evidence=tuple(dict.fromkeys(facts)))
+    can_refine = (not handoff_return and not after_build and work_route.mode != "read_only"
+                  and work_route.policy not in ("explicit", "bounded"))
     reference = None
     last_stage = first + 2 if resume or reattempt or review_feedback is not None else 3
     consumers = set()
@@ -288,6 +306,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 images=bool(images and number == first), limited=limited, local_spacing=local_spacing,
             )
             active_provider = PROVIDERS[provider]
+            if provider == "codex" and quota and quota.ordinary_usage_allowed is False:
+                preflight_error = ("Codex reports that ordinary subscription usage is unavailable. "
+                                   "Wait for an allowance reset or choose an available provider.")
             stage_runner = runner if provider == "codex" else active_provider.run
             effort_options = {}
             if stage_runner is run_codex and not local_spacing and not preflight_error:
@@ -376,31 +397,29 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if prior_deployment:
                         prompt += "\n" + prior_deployment
                 if stage == "Inspect":
-                    prompt += "\n" + PLAN_FORMAT
+                    if work_route.mode != "read_only" or work_route.action == "review":
+                        prompt += "\n" + PLAN_FORMAT
                     if handoff_return:
                         prompt += ("\nList delivered tracked paths in delivery_files and integration targets in affected_files. "
                                    "Check the brief against the checkout before proposing integration. Return "
                                    "delivery_ready:false if any construction prerequisite is missing. "
                                    "Outstanding plan checks: " + json.dumps(plan.outstanding_checks))
-                    if work_route.mode == "direct" and (verify_handoff_only or
-                                                        (not handoff_return and verification_request(request))):
+                    if verify_handoff_only or work_route.action == "verify":
                         prompt += ("\nThis request is result verification. Inspect the actual result and identify affected files "
                                    "and outstanding acceptance checks. Do not edit files or delegate verification to Savi. "
                                    "A prepared handoff or a creator's report is not evidence that the build passed its checks.")
-                    if not handoff_return and (work_route.mode == "mixed" or (
-                            not direct_execution(original_request) and not re.search(r"\bsavi\b", original_request, re.I))):
-                        prompt += ("\nUse inspection evidence to refine an ambiguous route without an extra planning call. "
-                                   "For genuinely mixed code/integration and substantial game construction, you may return "
-                                   "work_split with nonempty direct_scope, savi_scope and reason strings. Keep bounded debugging "
-                                   "and verification with Astral. Savi preference is a tie-breaker, never a quota. "
-                                   "If preparation is already complete, set preparation_ready:true and list pending post_build_checks. "
-                                   "If Savi must build a prerequisite before Astral can integrate it, use work_split to scope "
-                                   "only that first Savi build. Set preparation_ready:true once local planning is complete, "
-                                   "keep remaining_work empty, and describe deferred integration in post_build_checks. "
-                                   "Do not put copyable Savi instructions in remaining_work. Ask a clarification question only "
-                                   "if a real creator decision is needed to make safe progress.")
-                    if work_route.mode == "mixed" and work_route.savi_scope:
-                        prompt += ("\nMixed task: your scope is ONLY Astral preparation and verification: " + work_route.direct_scope +
+                    if work_route.mode == "read_only":
+                        prompt += "\nRead-only objective. Report findings only. Do not propose edits or a handoff."
+                    if can_refine:
+                        prompt += inspection_policy(work_route, resources)
+                        if work_route.mode == "mixed":
+                            prompt += "\nFull creator objective for choosing responsibilities: " + full_scope
+                    if work_route.order == "savi_first":
+                        prompt += ("\nSavi scope: " + work_route.savi_scope +
+                                   "\nSavi construction is required before Astral can act. Inspect dependencies only. "
+                                   "Defer all integration edits until delivery. Report preparation_ready:true if ready.")
+                    if work_route.mode == "mixed" and work_route.order != "savi_first":
+                        prompt += ("\nIf the split remains appropriate, your scope is ONLY Astral preparation and verification: " + work_route.direct_scope +
                                    "\nSavi's later scope (do not build this portion): " + work_route.savi_scope +
                                    "\nPerform applicable local preparation/checks. If preparation needs a code change, return edit_plan. "
                                    "If no edit is needed and preparation is finished, return preparation_ready:true and remaining_work:[]. "
@@ -503,32 +522,23 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if not isinstance(data.get(key), list) or not all(isinstance(v, str) for v in data[key]):
                         raise ValueError(f"Worker field {key} requires review.")
                 findings = data["findings"]
-                if (stage == "Inspect" and not handoff_return and data.get("work_split") is not None and
-                        (work_route.mode == "mixed" or (not direct_execution(original_request)
-                                                        and not re.search(r"\bsavi\b", original_request, re.I)))):
-                    split = data["work_split"]
-                    if not isinstance(split, dict) or any(
-                            not isinstance(split.get(key), str) or not split[key].strip() or len(split[key]) > 8000
-                            for key in ("direct_scope", "savi_scope", "reason")):
-                        raise ValueError("The inspected work split requires two clear scopes and a short reason.")
-                    work_route = WorkRoute("mixed", "Inspection refined routing: " + split["reason"],
-                                           split["direct_scope"], split["savi_scope"])
-                    with db:
-                        db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",
-                                   (work_route.saved(), task_id, number))
-                    notify(f"Work route changed to Mixed · {work_route.reason}")
-                    request = work_route.direct_scope
-                    pair = PAIR.search(request)
-                    append = APPEND.fullmatch(request)
-                    scoped_files = FILE.findall(request)
-                    relative = scoped_files[0] if len(scoped_files) == 1 else None
-                if work_route.mode == "mixed" and stage == "Inspect":
+                if stage == "Inspect" and not handoff_return and not data.get("clarification_question"):
+                    proposed = inspected_route(work_route, data, full_scope, resources) if can_refine else work_route
                     future_checks = data.get("post_build_checks", [])
                     if not isinstance(future_checks, list) or len(future_checks) > 20 or any(
                             not isinstance(item, str) or len(item) > 2000 for item in future_checks):
                         raise ValueError("Post-build verification checks could not be read.")
                     post_build_checks = future_checks
-                    refine_scope(plan, work_route, post_build_checks)
+                    if proposed != work_route:
+                        work_route = proposed
+                        notify(f"Inspection chose {work_route.label} · {work_route.reason}")
+                        request = work_route.direct_scope if work_route.mode == "mixed" else full_scope
+                        pair = PAIR.search(request)
+                        append = APPEND.fullmatch(request)
+                        scoped_files = FILE.findall(request)
+                        relative = scoped_files[0] if len(scoped_files) == 1 else None
+                    if not guidance and (work_route.savi_scope or proposed.policy == "inspected"):
+                        refine_scope(plan, work_route, post_build_checks)
                 if stage == "Inspect":
                     outstanding = data["proposed_checks"] + data["remaining_work"]
                 if handoff_return and stage == "Inspect" and not data.get("clarification_question"):
@@ -540,7 +550,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if stage == "Answer":
                     outcome = "answered"
                 elif stage == "Inspect":
-                    if implementation_paused(request) or (not review_feedback and implementation_paused(original_request)):
+                    if work_route.action == "review" or implementation_paused(request) or (
+                            not review_feedback and implementation_paused(original_request)):
                         outcome = "needs_clarification"
                         checks.append("Read-only review requested. Use Your feedback to answer or authorize implementation.")
                     elif data.get("clarification_question"):
@@ -549,20 +560,28 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             raise ValueError("The inspection clarification question could not be read.")
                         outcome = "needs_clarification"
                         checks.append(question)
-                    elif not verify_handoff_only and trail_request and data.get("layout_edits"):
+                    elif work_route.mode == "read_only" and work_route.action != "verify":
+                        outcome = "answered"
+                        outstanding = []
+                    elif work_route.mode == "savi" or work_route.order == "savi_first":
+                        if (data.get("preparation_ready") is False or data["remaining_work"] or status(workspace)
+                                or data.get("edit_plan") or data.get("layout_edits")):
+                            raise ValueError("Resolve outstanding prerequisites before drafting the construction brief.")
+                        outcome = "preparation_complete"
+                        verified = "Inspected prerequisites only. Construction and integration are pending."
+                    elif work_route.action != "verify" and not verify_handoff_only and trail_request and data.get("layout_edits"):
                         diff = spawn_layout.apply_layout(workspace, data["layout_edits"])
                         verified = "local layout checks passed; playtest pending"
                         checks.append("Applied the bounded horizontal trail edits. Protected pad approaches and landings stayed intact.")
                         deploy_file = "trail.yml"
-                    elif not verify_handoff_only and pair and len(data["affected_files"]) == 1:
+                    elif work_route.action != "verify" and not verify_handoff_only and pair and len(data["affected_files"]) == 1:
                         candidate = data["affected_files"][0]
                         if relative and candidate != relative:
                             raise ValueError("Inspection identified a different file. Review the scope.")
                         relative = candidate
                         next_stage, reason = "Edit", "Inspection narrowed the objective to one literal change. Using the everyday route."
-                    elif work_route.mode == "direct" and (verify_handoff_only or
-                                                          (handoff_return and not data.get("edit_plan") and not data["remaining_work"]) or
-                                                          (not handoff_return and verification_request(request))):
+                    elif (work_route.action == "verify" or verify_handoff_only or
+                          (handoff_return and not data.get("edit_plan") and not data["remaining_work"])):
                         for name in data["affected_files"]:
                             candidate = target_file(workspace, name)
                             if candidate.is_file() and candidate.stat().st_size <= 512000:
@@ -614,7 +633,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 elif stage == "Edit":
                     verified = "failed"
                     remaining_work = data["remaining_work"]
-                    if work_route.mode == "mixed" or handoff_return or delegated_split(original_request):
+                    if ((work_route.mode == "mixed" or handoff_return)
+                            and plan.routing_policy != "explicit"):
                         followup = data.get("savi_followup") or "\n".join(
                             SAVI_FOLLOWUP.sub("", item) for item in remaining_work if SAVI_FOLLOWUP.match(item))
                         if not isinstance(followup, str) or len(followup) > 8000:
@@ -735,7 +755,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                            (utc_now(), outcome, result.exit_code if result else None, final, diagnostic,
                             verified, diff, result.actual_model if result else None,
                             json.dumps(result.usage) if result and result.usage else None, task_id, number))
-                if handoff_ready and next_savi_scope:
+                if stage == "Inspect" or (handoff_ready and next_savi_scope):
                     db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",
                                (work_route.saved(), task_id, number))
                 finish_phase(db, plan, number, outcome, verified, deployment=deployment,
@@ -746,15 +766,16 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                     "diagnostic": diagnostic, "diff": diff, "verification": verified,
                                     "request_text": request, "savi_references": None,
                                     "workspace": workspace, "savi_world": world[0] if world else None}))
-                if (handoff_ready and work_route.mode == "mixed" and work_route.savi_scope
+                if (handoff_ready and work_route.mode in ("mixed", "savi") and work_route.savi_scope
                         and plan.current and plan.current.kind == "brief" and plan.current.status == "ready"):
-                    preparation = (conversation + "\n\nAstral preparation for this mixed task:\n" +
-                                   json.dumps({"scope": work_route.direct_scope or request, "findings": findings,
+                    preparation = (conversation + "\n\nAstral inspection before handoff:\n" +
+                                   json.dumps({"creator_objective": plan.effective_objective,
+                                               "astral_scope": work_route.direct_scope, "findings": findings,
                                                "checks": checks, "verification": verified,
                                                "post_build_checks": post_build_checks,
                                                "not_completed": "Savi construction and post-build validation remain outstanding."}))
                     return record_handoff(app, workspace, work_route.savi_scope, work_route.reason,
-                                          connection_context, notify, images=images, writer=savi_writer, task_id=task_id,
+                                          plan.world or connection_context, notify, images=images, writer=savi_writer, task_id=task_id,
                                           documents=documents, conversation=preparation, on_started=on_started,
                                           work_route=work_route, preparation_attempt=number)
                 return task_id

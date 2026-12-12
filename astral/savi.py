@@ -315,7 +315,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
     exclusions = first_prompt_exclusions(feedback) | set(saved_exclusions)
     focused = focused_brief(request) and not exclusions
     requires_later_prompt = bool(excluded_reference(request, exclusions))
-    prior_by_path = {item["path"]: item["prompt_numbers"] for item in prior_assignments}
+    prior_by_path = {Path(item["path"]): item["prompt_numbers"] for item in prior_assignments}
     input_paths = tuple(Path(path) for path in images if Path(path).is_file())
     count_match = EXACT_REFERENCE_COUNT.search(feedback or "") if refresh_visuals else None
     required_images = {"one": 1, "two": 2, "three": 3, "1": 1, "2": 2, "3": 3}
@@ -620,7 +620,7 @@ def handoff_image_paths(attempt):
 def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
                    references=(), task_id=None, documents="", conversation="", on_started=None, selection=None,
                    work_route=None, preparation_attempt=None, continuation_attempt=None, user_feedback=None,
-                   inherit_image_assignments=False):
+                   inherit_image_assignments=False, original_request=None):
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or ""))
               or (saved_worlds() if project is None else set()))
@@ -659,6 +659,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             desired = "high"
         effort = codex_effort(model, desired, quota)
         selection = ModelSelection(model, selection.reason + effort_reason(effort))
+    if work_route and not preparation_attempt:
+        from .workers import Resources
+        resources = Resources(allowance=allowance_remaining(quota), lock_ins=balance.remaining if balance else None)
+        work_route = replace(work_route, evidence=tuple(dict.fromkeys([*work_route.evidence, *resources.describe()])))
     documents = documents or reference_context(references)
     prior_assignments = []
     prior_prompt_count = 0
@@ -671,9 +675,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             recoverable = latest is not None and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked" and not latest["diff"]
             prepared = (latest is not None and preparation_attempt == latest["number"]
                         and latest["outcome"] in ("preparation_complete", "success", "needs_review") and work_route is not None
-                        and work_route.mode == "mixed")
+                        and work_route.mode in ("mixed", "savi"))
             redirected = (latest is not None and continuation_attempt == latest["number"]
-                          and latest["outcome"] in ("needs_review", "needs_clarification")
+                          and latest["outcome"] in ("needs_review", "needs_clarification", "answered")
                           and bool(user_feedback) and work_route is not None and work_route.mode == "savi")
             if latest and latest["objective_stage"] != "Savi handoff" and inherit_image_assignments and user_feedback:
                 plan = read_plan(db, task_id)
@@ -704,7 +708,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         else:
             number = 1
             db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
-                       (task_id, str(Path(project or app).resolve()), request))
+                       (task_id, str(Path(project or app).resolve()),
+                        CREDENTIAL.sub("[redacted]", original_request) if original_request else request))
         start_attempt(db, task_id, number, selection)
         if work_route is not None:
             db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",

@@ -8,11 +8,11 @@ import re
 from .models import retry_model
 from .objectives import can_resume_spawn, objective
 from .runner import run_codex
-from .savi import record_handoff, savi_route
+from .savi import record_handoff
 from .storage import connect, read_history
 from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_block_reason, start_attempt
 from .spawn import CREDENTIAL
-from .routing import WorkRoute, direct_execution, feedback_question
+from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
 
 
@@ -99,20 +99,26 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     images = tuple(dict.fromkeys((*saved_images, *new_images)))
     route = read_work_route(latest)
     waiting = history.plan and history.plan.current and history.plan.current.kind == "build"
+    correction = choose_work_route(feedback)
     handoff_return = ((waiting or (latest["objective_stage"] == "Savi handoff"
                                    and latest["outcome"] == "handoff_recommended"))
-                      and not feedback_question(feedback)
+                      and not feedback_question(feedback) and correction.mode != "read_only"
                       and not re.search(r"\b(?:not|never|hasn't|didn't|hasn’t|didn’t|incomplete)\b", feedback, re.I)
                       and bool(re.search(r"\b(?:savi|handoff)\b.{0,70}\b(?:finished|done|built|complete[d]?|applied|pushed)\b"
                                          r"|\b(?:ran|completed|applied)\b.{0,45}\b(?:savi|handoff)\b", feedback, re.I)))
     if ((latest["objective_stage"] == "Savi handoff" or waiting) and not handoff_return
-            and not feedback_question(feedback) and not direct_execution(feedback)):
+            and not feedback_question(feedback) and not delegated_split(feedback)
+            and correction.mode != "read_only" and not (
+                correction.policy == "explicit" and correction.mode in ("direct", "mixed"))):
         source = latest
         if waiting:
             source = next((row for row in reversed(history.attempts)
                            if row["objective_stage"] == "Savi handoff"), latest)
             route = read_work_route(source)
         scope = source["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
+        if correction.mode == "savi" and correction.policy == "explicit" and route and route.mode == "mixed":
+            route = correction
+            scope = history.task["prompt"]
         brief_context = ("\n\nOriginal creator request for context on this revision:\n"
                          + json.dumps(history.task["prompt"]) + context)
         return record_handoff(
@@ -170,11 +176,12 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
         return record_handoff(app, task["workspace"], plan.savi_scope, plan.routing_reason, plan.world, notify,
                               writer=savi_writer, task_id=task_id, documents=latest["reference_context"] or "",
                               conversation=latest["conversation_context"] or "", on_started=on_started,
-                              work_route=WorkRoute(plan.route, plan.routing_reason, plan.direct_scope, plan.savi_scope),
+                              work_route=WorkRoute.from_plan(plan),
                               preparation_attempt=latest["number"])
-    recover_handoff = (not plan and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked"
-                       and not latest["diff"]
-                       and savi_route(task["prompt"], context) == "You asked for a Savi handoff.")
+    recover_handoff = False
+    if not plan and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked" and not latest["diff"]:
+        original = choose_work_route(task["prompt"], context)
+        recover_handoff = original.mode == "savi" and original.policy == "explicit"
     if latest["objective_stage"] == "Savi handoff" or recover_handoff:
         saved_route = read_work_route(latest)
         try:
@@ -211,5 +218,5 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
         app, task["workspace"], task["prompt"], objective_runner, notify, task_id, context,
         resume=resume, reattempt=not resume, on_started=on_started,
         documents=latest["reference_context"] or "", conversation=latest["conversation_context"] or "",
-        review_feedback=note, expected_attempt=latest["number"] if note else None,
+        review_feedback=note, expected_attempt=latest["number"] if note else None, savi_writer=savi_writer,
     )
