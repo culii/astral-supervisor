@@ -1,5 +1,7 @@
 from contextlib import closing
+import base64
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -290,6 +292,49 @@ class DesktopTests(unittest.TestCase):
         usage.selection_changed()
         self.assertIn('Work route: Mixed', usage.detail.get())
 
+    @unittest.skipUnless(os.name == "nt", "Windows preview decoder")
+    def test_slow_preview_allows_navigation_and_reuses_cached_thumbnail(self):
+        self.open_window(self.fail)
+        page = self.window.spawn_page
+        paths = [self.app / "slow.png", self.app / "next.png"]
+        for path, color in zip(paths, ("#ee2222", "#2244ee")):
+            image = tk.PhotoImage(master=self.root, width=20, height=20)
+            image.put(color, to=(0, 0, 20, 20))
+            image.write(str(path), format="png")
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id,workspace,prompt) VALUES ('art',?,'Build a scene')", (str(self.app),))
+            db.execute("""INSERT INTO attempts(task_id,number,started_at,outcome,objective_stage,
+                          final_answer,savi_world,savi_references)
+                          VALUES ('art',1,'2026-01-01','handoff_recommended','Savi handoff',
+                                  'Build a scene','@example/art',?)""", (json.dumps(list(map(str, paths))),))
+
+        release = Event()
+        started = Event()
+
+        def decode(path, *_):
+            if path == paths[0]:
+                started.set()
+                release.wait(5)
+            return base64.b64encode(path.read_bytes())
+
+        with patch("astral.spawn_panel.windows_image", side_effect=decode) as resize:
+            try:
+                self.window.show_page(page)
+                self.assertTrue(started.wait(1))
+                self.assertIsNone(page.preview_photo)
+                self.window.show_page(self.window.command)
+                self.window.show_page(page)
+                page.references.selection_set("1")
+                page.show_preview()
+            finally:
+                release.set()
+            self.pump_until(lambda: page.preview_photo is not None)
+            self.assertEqual(page.preview_photo.get(0, 0), (34, 68, 238))
+            self.window.show_page(self.window.command)
+            self.window.show_page(page)
+            self.assertEqual(page.preview_photo.get(0, 0), (34, 68, 238))
+            self.assertEqual(resize.call_count, 2)
+
     def test_reference_pixels_selection_and_history_links(self):
         self.open_window(self.fail)
         paths = [self.app / "red.png", self.app / "blue.png"]
@@ -312,9 +357,11 @@ class DesktopTests(unittest.TestCase):
             ))
         page = self.window.spawn_page
         self.window.show_page(page)
+        self.pump_until(lambda: page.preview_photo is not None)
         self.assertEqual(page.preview_photo.get(20, 20), (238, 34, 34))
         page.references.selection_set("1")
         page.show_preview()
+        self.pump_until(lambda: page.preview_photo is not None)
         self.assertEqual(page.preview_photo.get(20, 20), (34, 68, 238))
         self.assertEqual(page.references.set("1", "prompts"), "Prompt 2")
         page.references.selection_set("0")
@@ -472,6 +519,7 @@ class DesktopTests(unittest.TestCase):
                 page.show_preview()
                 page.references.selection_set("1")
                 page.show_preview()
+                self.pump_until(lambda: page.preview_photo is not None)
                 self.assertIsNotNone(page.preview_photo)
                 larger = page.open_preview()
                 self.assertGreater(larger.winfo_children()[0].image.width(), page.preview_photo.width())

@@ -1,14 +1,18 @@
 """Offline Spawn connections and saved Savi handoffs."""
 
+from collections import OrderedDict
 import json
+import os
 from pathlib import Path
+from queue import Empty, Queue
 import sqlite3
 import subprocess
+from threading import Thread
 import tkinter as tk
 from tkinter import ttk
 
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, saved_handoffs
-from .image_clipboard import copy_image, open_image_preview, preview_image
+from .image_clipboard import copy_image, open_image_preview, preview_image, windows_image
 from .spawn import CREDENTIAL, saved_links
 from .savi_assets import image_assignment, image_prompt_numbers
 
@@ -90,6 +94,12 @@ class SpawnPanel(ttk.Frame):
         self.preview.bind("<Double-1>", self.open_preview)
         self.preview_photo = None
         self.preview_path = None
+        self.preview_key = None
+        self.preview_loading = None
+        self.preview_cache = OrderedDict()
+        self.preview_results = Queue()
+        self.preview_job = None
+        self.bind("<Destroy>", self.cancel_preview_poll, add="+")
         files = ttk.Frame(file_list)
         files.pack(side="left", fill="x", expand=True)
         self.references = ttk.Treeview(files, columns=("file", "status", "prompts"), show="headings",
@@ -210,20 +220,74 @@ class SpawnPanel(ttk.Frame):
 
     def show_preview(self, _event=None):
         path = self.selected_path()
-        self.preview_photo = None
-        self.preview_path = None
-        message = "Select an image"
-        if path and path.is_file():
+        try:
+            info = path.stat() if path and path.is_file() else None
+        except OSError:
+            info = None
+        self.preview_path = path if info else None
+        self.copy_image.configure(state="normal" if info else "disabled")
+        if info is None:
+            self.preview_key = None
+            if path:
+                self.references.set(self.references.selection()[0], "status", "Missing")
+            self.set_preview(None, "Image missing" if path else "Select an image")
+            return
+        key = self.preview_key = (path, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if key in self.preview_cache:
+            self.preview_cache.move_to_end(key)
+            self.set_preview(self.preview_cache[key])
+        elif os.name == "nt":
+            self.set_preview(None, "Loading preview…")
+            self.load_preview()
+        else:
             try:
-                self.preview_photo = preview_image(self, path, 104, 74)
-                self.preview_path = path
-            except (tk.TclError, OSError, subprocess.SubprocessError):
-                message = "Preview unavailable"
-        elif path:
-            self.references.set(self.references.selection()[0], "status", "Missing")
-            message = "Image missing"
-        self.preview.configure(image=self.preview_photo or "", text="" if self.preview_photo else message)
-        self.copy_image.configure(state="normal" if path and path.is_file() else "disabled")
+                self.set_preview(preview_image(self, path, 104, 74))
+            except (tk.TclError, OSError):
+                self.set_preview(None)
+
+    def set_preview(self, photo, message="Preview unavailable"):
+        self.preview_photo = photo
+        self.preview.configure(image=photo or "", text="" if photo else message)
+
+    def load_preview(self):
+        if self.preview_key is None or self.preview_loading is not None:
+            return
+        key = self.preview_loading = self.preview_key
+        results = self.preview_results
+
+        def decode():
+            try:
+                data = windows_image(key[0], "preview", 104, 74)
+            except (OSError, subprocess.SubprocessError):
+                data = None
+            results.put((key, data))
+
+        Thread(target=decode, daemon=True).start()
+        self.preview_job = self.after(25, self.poll_preview)
+
+    def poll_preview(self):
+        try:
+            key, data = self.preview_results.get_nowait()
+        except Empty:
+            self.preview_job = self.after(25, self.poll_preview)
+            return
+        self.preview_job = self.preview_loading = None
+        if data:
+            try:
+                self.preview_cache[key] = tk.PhotoImage(master=self, data=data, format="png")
+            except tk.TclError:
+                pass
+            if len(self.preview_cache) > 8:
+                self.preview_cache.popitem(last=False)
+        if key == self.preview_key:
+            self.set_preview(self.preview_cache.get(key))
+        elif self.preview_key is not None and self.preview_key not in self.preview_cache:
+            self.load_preview()
+
+    def cancel_preview_poll(self, event):
+        if event.widget is self and self.preview_job is not None:
+            self.after_cancel(self.preview_job)
+            self.preview_job = None
 
     def open_preview(self, event=None):
         if event and event.widget is self.references:
