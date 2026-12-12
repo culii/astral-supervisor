@@ -107,10 +107,12 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
                            if row["objective_stage"] == "Savi handoff"), latest)
             route = read_work_route(source)
         scope = source["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
+        brief_context = ("\n\nOriginal creator request for context on this revision:\n"
+                         + json.dumps(history.task["prompt"]) + context)
         return record_handoff(
             app, history.task["workspace"], scope, "Revising a Savi handoff with creator feedback.",
             latest["savi_world"], notify, images=images, writer=savi_writer, task_id=task_id,
-            documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
+            documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", brief_context),
             on_started=on_started, work_route=route, continuation_attempt=expected_attempt,
             user_feedback=feedback, inherit_image_assignments=True,
         )

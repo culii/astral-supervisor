@@ -318,6 +318,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
     focused = focused_brief(request) and not exclusions
     requires_later_prompt = bool(excluded_reference(request, exclusions))
     prior_by_path = {item["path"]: item["prompt_numbers"] for item in prior_assignments}
+    input_paths = tuple(Path(path) for path in images if Path(path).is_file())
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
@@ -358,6 +359,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "Return strictly valid JSON with no trailing commas and keys prompts (array of 1-8 objects with "
         "nonempty text directed to Savi), image_prompts, references, input_images, and lock_in. "
         + PHASE_FORMAT +
+        "When the creator requests visual references to attach to Savi, Astral generates them before the handoff. "
+        "Put those requests in image_prompts and tell Savi how to use the references to implement the changes. "
+        "Ask Savi to create art only when the creator assigns Savi an in-game art deliverable. "
         "For requested images, or visual assets where a concept would materially help, describe up to 3 "
         "distinct compositions in image_prompts, an array of objects with string keys prompt, viewpoint "
         "and orientation. Every image also needs prompt_numbers (a nonempty array of 1-based prompt numbers) "
@@ -381,7 +385,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "-4 to 4 and z from 0 to 10. Use [] when images are unnecessary. Choose a recognizable silhouette "
         "and style suited to the objective. Attached images, if any, are visual context. "
         "input_images maps existing images to prompts using image_index, prompt_numbers and purpose. "
-        "Use the input-image manifest to choose image_index and preserve previous prompt assignments when still applicable. "
+        "Use only image_index values in the input-image manifest, with one entry per input and all applicable "
+        "prompt_numbers on that entry. Return input_images: [] when the manifest is empty. "
+        "Preserve previous prompt assignments when still applicable. "
         "If prompt order changes, map the images to their new prompt numbers. Leave an input image unassigned if it is only "
         "background context for Astral. Offline references also need prompt_numbers and purpose. "
         "For follow-ups that only change execution intensity or wording, keep prior assets and set "
@@ -391,8 +397,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                       "brief_size": "one focused prompt" if focused else "as few prompts as distinct build phases require",
                       "input_image_manifest": [{"image_index": index, "filename": Path(path).name,
                                                 "previous_prompt_numbers": prior_by_path.get(path, [])}
-                                               for index, path in enumerate(
-                                                   (path for path in images if Path(path).is_file()), start=1)]})
+                                               for index, path in enumerate(input_paths, start=1)]})
         + ("\nScope boundary: Astral already handled or owns the following work. Do not ask Savi to redo it: "
            + scope_guard + ". Implement only the objective above. Carry pending post-build checks as acceptance criteria, not completed results."
            if scope_guard else "")
@@ -416,7 +421,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
             for revision in range(2):
                 answer.unlink(missing_ok=True)
                 result = writer(dev_snapshot[0] if dev_snapshot else app, prompt, answer, 300, sandbox="read-only", model=model,
-                                images=tuple(Path(path) for path in images if Path(path).is_file()),
+                                images=input_paths,
                                 **({"effort": effort} if effort else {}))
                 for name, count in (result.usage or {}).items():
                     usage[name] = usage.get(name, 0) + count
@@ -453,7 +458,10 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                         raise ValueError(f"Prompt 1 must omit '{excluded}', including compound labels and checks. Rewrite prompt 1 and keep that work in later prompts.")
                     if requires_later_prompt and len(prompts) < 2:
                         raise ValueError("Keep at least two prompts so the work excluded from prompt 1 remains in a later prompt.")
-                    validate_assignments(data, len(prompts), sum(Path(path).is_file() for path in images))
+                    if not input_paths:
+                        # There is nothing to attach, including images mentioned only in task history.
+                        data["input_images"] = []
+                    validate_assignments(data, len(prompts), len(input_paths))
                     if (len(prompts) > 1 and ("phases" in data or enforce_phases)) or phases not in (None, []):
                         validate_phase_order(phases, prompts, bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):

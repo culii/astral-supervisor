@@ -12,6 +12,34 @@ from astral.tasks import get_task
 
 
 class SaviAssetTests(unittest.TestCase):
+    def test_missing_screenshot_does_not_block_generated_reference(self):
+        def writer(root, prompt, output, timeout, **kwargs):
+            self.assertEqual(kwargs["images"], ())
+            self.assertIn('"input_image_manifest": []', prompt)
+            self.assertIn("Astral generates them before the handoff", prompt)
+            output.write_text(json.dumps({
+                "prompts": ["Redesign the Workshop using the concept."],
+                "image_prompts": [{"prompt": "Workshop layout", "prompt_numbers": [1],
+                                   "purpose": "Use the layout to group the controls."}],
+                "input_images": [{"image_index": 1, "prompt_numbers": [1],
+                                  "purpose": "Use the original screenshot."}],
+            }))
+            return ProcessResult(0)
+
+        def generate(path, prompt):
+            write_flower_reference(path)
+            return True
+
+        with tempfile.TemporaryDirectory() as folder, patch("astral.savi.generate_reference", side_effect=generate):
+            app = Path(folder)
+            task = record_handoff(app, None, "Redesign the Workshop and create a visual reference.",
+                                  "Fixture", "@example/mutant", lambda _: None,
+                                  writer=writer, images=(app / "missing.png",))
+            saved = get_task(app, task).attempts[-1]
+            self.assertEqual(saved["outcome"], "handoff_recommended")
+            self.assertIn("Attach savi-reference-1.png", saved["final_answer"])
+            self.assertEqual(len(json.loads(saved["savi_attachments"])), 1)
+
     def test_four_stage_brief_assigns_each_image_only_to_the_steps_using_it(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)

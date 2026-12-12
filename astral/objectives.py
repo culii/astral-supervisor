@@ -413,7 +413,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     prompt += (" In remaining_work, list only unfinished implementation assigned to Astral. "
                                "Put manual and Player Mode checks in proposed_checks. If the agreed mixed workflow "
                                "needs a subsequent Savi build, use savi_followup as a concise string describing "
-                               "that scope. Keep it out of remaining_work.")
+                               "that scope. Keep it out of remaining_work. Preserve visual references the creator "
+                               "asked Astral to generate as assets for the handoff. Describe the work Savi should "
+                               "implement with those assets.")
                 if connection_context:
                     prompt += f"\nVerified Spawn connection context: {connection_context}"
                 if connection_context or managed_world:
