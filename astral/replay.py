@@ -56,7 +56,7 @@ def save_task_feedback(app, task_id, number, feedback):
             raise ValueError("Select a finished attempt before saving feedback.")
 
 
-def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
+def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner=run_codex,
                   notify=lambda message: None, on_started=None, savi_writer=None):
     """Resume the selected saved objective with explicit feedback, never new-task routing."""
     history = get_task(app, task_id)
@@ -67,7 +67,12 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     if latest["number"] != expected_attempt:
         raise ValueError("This task has a newer attempt. Refresh it before continuing.")
     feedback = clean_feedback(feedback)
+    new_images = tuple(Path(path).resolve() for path in images)
+    if any(not path.is_file() for path in new_images):
+        raise ValueError("One or more feedback images are no longer available. Reattach the image files.")
     if re.match(r"sign off checks\b", feedback, re.I):
+        if new_images:
+            raise ValueError("Check sign-off records text observations. To have Astral review images, submit regular feedback.")
         header, *notes = feedback.splitlines()
         match = re.fullmatch(r"sign off checks(?: at ([a-f0-9]{7,64}))?", header.strip(), re.I)
         phase = history.plan.current if history.plan else None
@@ -88,9 +93,10 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
                "\n\nSaved results of this same task for review continuation:\n" + json.dumps(evidence))
     try:
         paths = json.loads(latest["savi_references"] or "[]")
-        images = tuple(Path(path) for path in paths if isinstance(path, str) and Path(path).is_file())
+        saved_images = tuple(Path(path).resolve() for path in paths if isinstance(path, str) and Path(path).is_file())
     except (ValueError, TypeError):
-        images = ()
+        saved_images = ()
+    images = tuple(dict.fromkeys((*saved_images, *new_images)))
     route = read_work_route(latest)
     waiting = history.plan and history.plan.current and history.plan.current.kind == "build"
     handoff_return = ((waiting or (latest["objective_stage"] == "Savi handoff"

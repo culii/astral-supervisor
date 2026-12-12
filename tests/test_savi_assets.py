@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from astral.replay import continue_task
 from astral.runner import ProcessResult
 from astral.savi import PROMPT_SEPARATOR, record_handoff
 from astral.savi_assets import image_assignment
@@ -12,6 +13,43 @@ from astral.tasks import get_task
 
 
 class SaviAssetTests(unittest.TestCase):
+    def test_visual_revision_generates_from_screenshot_and_keeps_approved_icon(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            screenshot = app / "game.png"
+            screenshot.touch()
+            feedback = "The images do not match the theme. Keep the power icons."
+
+            def writer(root, prompt, output, timeout, **kwargs):
+                plans = [{"prompt": name, "prompt_numbers": [1], "purpose": f"Guide the {name}."}
+                         for name in ("Workshop", "icons")]
+                response = {"prompts": ["Update the Workshop."], "image_prompts": plans}
+                if feedback in prompt:
+                    self.assertIn("This is a visual revision", prompt)
+                    response["image_prompts"] = plans[:1]
+                    response["input_images"] = [{"image_index": 2, "prompt_numbers": [1],
+                                                 "purpose": "Keep the approved power icons."}]
+                output.write_text(json.dumps(response), encoding="utf-8")
+                return ProcessResult(0)
+
+            def generate(path, prompt, *, images=()):
+                if feedback in prompt:
+                    self.assertEqual(images, (screenshot.resolve(),))
+                write_flower_reference(path)
+                return True
+
+            with patch("astral.savi.generate_reference", side_effect=generate) as generator:
+                task = record_handoff(app, None, "Redesign the Workshop", "Fixture", "@example/mutant",
+                                      lambda _: None, writer=writer)
+                continue_task(app, task, feedback, images=(screenshot,), expected_attempt=1, savi_writer=writer)
+                self.assertEqual(generator.call_count, 3)
+            first, revised = get_task(app, task).attempts
+            self.assertEqual(revised["outcome"], "handoff_recommended")
+            self.assertIn("savi-revised-2-1.png", revised["final_answer"])
+            self.assertIn("savi-reference-2.png", revised["final_answer"])
+            self.assertNotIn("savi-reference-1.png", revised["final_answer"])
+            self.assertTrue(all(Path(path).is_file() for path in json.loads(first["savi_references"])))
+
     def test_missing_screenshot_does_not_block_generated_reference(self):
         def writer(root, prompt, output, timeout, **kwargs):
             self.assertEqual(kwargs["images"], ())
@@ -59,7 +97,8 @@ class SaviAssetTests(unittest.TestCase):
                                       "purpose": "Preserve M-01's existing eyes and palette."}],
                 }))
                 return ProcessResult(0)
-            def generate(path, prompt):
+            def generate(path, prompt, *, images):
+                self.assertEqual(images, (screenshot.resolve(),))
                 write_flower_reference(path)
                 return True
             with patch("astral.savi.generate_reference", side_effect=generate):

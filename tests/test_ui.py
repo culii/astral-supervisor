@@ -261,6 +261,12 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(self.window.active)
         feedback = 'Change "Example" to "Ready" in README.md.'
         self.window.feedback_input.insert("1.0", feedback)
+        screenshot = self.app / "feedback.png"
+        screenshot.touch()
+        with patch("astral.ui.filedialog.askopenfilenames", return_value=(str(screenshot),)):
+            self.window.attach_feedback_button.invoke()
+        self.assertIn("1 image", self.window.feedback_image_status["text"])
+        self.assertEqual(self.window.images, ())
         self.window.show_page(self.window.command)
         self.window.show_page(self.window.history_page)
         self.assertEqual(self.window.feedback_input.get("1.0", "end-1c"), feedback)
@@ -275,6 +281,8 @@ class DesktopTests(unittest.TestCase):
         def worker(root, prompt, output, timeout, **kwargs):
             calls.append(prompt.split()[0])
             self.assertIn(feedback, prompt)
+            if calls[-1] == "Inspect":
+                self.assertEqual(kwargs["images"], (screenshot.resolve(),))
             if calls[-1] == "Edit":
                 self.target.write_text("# Ready\n")
             output.write_text(json.dumps(dict(findings="Title updated", affected_files=["README.md"], remaining_work=[], proposed_checks=[])))
@@ -290,6 +298,7 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(self.window.pending_objective)
         self.assertEqual(self.window.tasks.selection(), ("review",))
         self.assertEqual(len(get_task(self.app, "review").attempts), 3)
+        self.assertEqual(self.window.feedback_image_status["text"], "")
         self.destroy()
         self.open_window(self.fail)
         self.window.open_saved_attempt("review", 2)

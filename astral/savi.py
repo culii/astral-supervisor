@@ -313,7 +313,7 @@ def excluded_reference(text, exclusions):
 
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
                   prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False,
-                  saved_exclusions=(), effort=None):
+                  saved_exclusions=(), effort=None, refresh_visuals=False, generated_inputs=()):
     exclusions = first_prompt_exclusions(feedback) | set(saved_exclusions)
     focused = focused_brief(request) and not exclusions
     requires_later_prompt = bool(excluded_reference(request, exclusions))
@@ -393,9 +393,16 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "For follow-ups that only change execution intensity or wording, keep prior assets and set "
         "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
+        + ("This is a visual revision. Treat creator screenshots as the source of truth for the game's style. "
+           "Return at least one new image_prompts entry to replace the criticized concepts. "
+           "Only assign an earlier Astral-generated concept in input_images if the creator explicitly liked "
+           "or asked to retain that particular concept. Use its purpose to limit it to the approved element. "
+           "Leave rejected concepts unassigned.\n\n" if refresh_visuals else "")
         + json.dumps({"target": target, "objective": request, "reported_lock_ins": balance.remaining if balance else None,
                       "brief_size": "one focused prompt" if focused else "as few prompts as distinct build phases require",
                       "input_image_manifest": [{"image_index": index, "filename": Path(path).name,
+                                                "source": "earlier Astral concept" if path.resolve() in generated_inputs
+                                                else "creator attachment",
                                                 "previous_prompt_numbers": prior_by_path.get(path, [])}
                                                for index, path in enumerate(input_paths, start=1)]})
         + ("\nScope boundary: Astral already handled or owns the following work. Do not ask Savi to redo it: "
@@ -462,6 +469,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                         # There is nothing to attach, including images mentioned only in task history.
                         data["input_images"] = []
                     validate_assignments(data, len(prompts), len(input_paths))
+                    if refresh_visuals and not data.get("image_prompts"):
+                        raise ValueError("Provide new image_prompts for the requested visual revision.")
                     if (len(prompts) > 1 and ("phases" in data or enforce_phases)) or phases not in (None, []):
                         validate_phase_order(phases, prompts, bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):
@@ -670,6 +679,16 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if on_started:
         on_started(task_id)
     artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"
+    reference_root = Path(app).resolve() / ".astral" / "references" / task_id
+    generated_inputs = {Path(path).resolve() for path in images if Path(path).resolve().is_relative_to(reference_root)}
+    visual_inputs = tuple(Path(path).resolve() for path in images
+                          if Path(path).is_file() and Path(path).resolve() not in generated_inputs)
+    refresh_visuals = bool(generated_inputs and user_feedback and re.search(
+        r"\b(?:images?|references?|concepts?|screenshots?|visuals?|theme|style)\b", user_feedback, re.I
+    ) and re.search(
+        r"\b(?:mismatch|regenerate|redo|replace|redesign|off.theme|wrong|doesn.t match|don.t match|"
+        r"didn.t match|do not match|does not match|did not match|too (?:bright|dark|cartoony))\b", user_feedback, re.I
+    ))
     drafted = result = None
     dev_snapshot = None
     if writer and not quota_blocked:
@@ -681,7 +700,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                                         work_route.direct_scope if work_route and work_route.mode == "mixed" else "",
                                         prior_assignments, feedback=user_feedback, dev_snapshot=dev_snapshot,
                                         enforce_phases=writer is run_codex, saved_exclusions=saved_exclusions,
-                                        effort=effort)
+                                        effort=effort, refresh_visuals=refresh_visuals, generated_inputs=generated_inputs)
     elif quota_blocked:
         result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
     reference_note = ""
@@ -692,7 +711,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         available_images = [path for path in images if Path(path).is_file()]
         for plan in drafted[4] or []:
             bindings.append(assignment(available_images[plan["image_index"] - 1], plan))
-        if drafted[4] is None and len(drafted[0]) == prior_prompt_count:
+        if not refresh_visuals and drafted[4] is None and len(drafted[0]) == prior_prompt_count:
             bindings.extend(item for item in prior_assignments if item["path"] in available_images)
     image_prompts = drafted[1] if drafted else None
     if isinstance(image_prompts, list):
@@ -703,10 +722,13 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                 continue
             composition = [CREDENTIAL.sub("[redacted]", value.strip()) if isinstance(value, str) else ""
                            for value in (fields.get("viewpoint"), fields.get("orientation"))]
-            path = Path(app).resolve() / ".astral" / "references" / artifact_id / f"savi-reference-{index}.png"
+            filename = f"savi-revised-{number}-{index}.png" if refresh_visuals else f"savi-reference-{index}.png"
+            path = Path(app).resolve() / ".astral" / "references" / artifact_id / filename
             prompt = reference_prompt(CREDENTIAL.sub("[redacted]", draft), request, *composition)
+            if refresh_visuals:
+                prompt += "\n\nCreator's visual correction:\n" + CREDENTIAL.sub("[redacted]", user_feedback)
             notify(f"Generating Savi reference {index} through signed-in Codex…")
-            generated = generate_reference(path, prompt)
+            generated = generate_reference(path, prompt, images=visual_inputs) if visual_inputs else generate_reference(path, prompt)
             if isinstance(generated, ImageResult):
                 image_details.append({"file": path.name, "prompt_numbers": fields["prompt_numbers"],
                                       "purpose": fields["purpose"], **asdict(generated)})
@@ -786,6 +808,13 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             failure = f"Codex exited with code {result.exit_code} while drafting."
         diagnostic = "Savi brief generation failed. " + failure
         brief = diagnostic
+    elif refresh_visuals and not concepts:
+        outcome = "brief_failed"
+        diagnostic = "Savi visual revision failed. " + reference_note
+        brief = diagnostic
+    elif refresh_visuals:
+        attached = {Path(binding["path"]).resolve() for binding in bindings}
+        images = tuple(path for path in images if Path(path).resolve() not in generated_inputs - attached)
     with closing(connect(app, create=True)) as db, db:
         db.execute("""UPDATE attempts SET objective_stage='Savi handoff', finished_at=?,
                    outcome=?, final_answer=?, diagnostic=?, verification='not run',

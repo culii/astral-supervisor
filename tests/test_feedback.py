@@ -213,14 +213,19 @@ class SaviCorrectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder).resolve()
             world = "@creator/arena"
+            original_image = app / "original.png"
+            feedback_image = app / "feedback.webp"
+            original_image.touch()
+            feedback_image.touch()
             save_lock_in_balance(app, "creator", 0)
             task_id = record_handoff(app, None, "Overhaul boss progression and distinct mutation stages", "Test",
-                                     world, lambda _: None)
+                                     world, lambda _: None, images=(original_image,))
             original = get_task(app, task_id).attempts[0]["final_answer"]
             correction = "Build the boss before testing boss pacing or lift unlock."
             calls = []
 
             def writer(root, prompt, output, timeout, **kwargs):
+                self.assertEqual(kwargs["images"], (original_image, feedback_image))
                 self.assertIn(correction, prompt)
                 self.assertIn("Current Spawn dev state is unconfirmed", prompt)
                 calls.append(prompt)
@@ -236,11 +241,13 @@ class SaviCorrectionTests(unittest.TestCase):
                 return ProcessResult(0)
 
             self.assertEqual(continue_task(app, task_id, correction, expected_attempt=1,
-                                           runner=self.fail, savi_writer=writer), task_id)
+                                           images=(original_image, feedback_image), runner=self.fail,
+                                           savi_writer=writer), task_id)
             first, updated = get_task(app, task_id).attempts
             self.assertEqual(first["final_answer"], original)
             self.assertEqual(updated["user_feedback"], correction)
             self.assertEqual(updated["outcome"], "handoff_recommended")
+            self.assertEqual(json.loads(updated["savi_references"]), [str(original_image), str(feedback_image)])
             self.assertEqual(len(calls), 2)
             self.assertIn("Build the boss, then test pacing", updated["final_answer"].split(PROMPT_SEPARATOR)[1])
             self.assertIn(correction, select_evidence(app, None, world, "Tune boss progression",

@@ -26,7 +26,7 @@ class ImageResult:
         return self.success
 
 
-def generate_reference(path, prompt, *, runner=None):
+def generate_reference(path, prompt, *, images=(), runner=None):
     runner = runner or run_codex
     model = pick_model(available_models() if runner is run_codex else cached_models(), "visual")
     quota = current_quota() if runner is run_codex else None
@@ -46,9 +46,12 @@ def generate_reference(path, prompt, *, runner=None):
                 "Return only JSON with image_path containing the absolute path of the PNG saved by the tool. "
                 "If image_gen is unavailable, return JSON with error and stop. "
                 "Do not call an API endpoint, ask for an API key, or substitute a code drawing.\n\n"
+                + ("Use the attached creator screenshots as the visual source for the game's palette, "
+                   "materials, typography and rendering style. Apply the requested layout changes.\n\n" if images else "")
                 + prompt
             )
             result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model,
+                            **({"images": images} if images else {}),
                             **({"effort": effort} if effort else {}))
             if result.timed_out:
                 return ImageResult(False, "Signed-in Codex image generation reached its 10-minute timeout.",

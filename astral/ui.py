@@ -139,6 +139,7 @@ class AstralWindow:
         self.retry_override = tk.StringVar(root)
         self.retry_info = tk.StringVar(root)
         self.feedback_drafts = {}
+        self.feedback_images = {}
         self.feedback_task = None
         self.feedback_info = tk.StringVar(root)
 
@@ -449,9 +450,16 @@ class AstralWindow:
         feedback_note = ttk.Label(self.feedback_tab, textvariable=self.feedback_info, justify="left")
         feedback_note.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.feedback_tab.bind("<Configure>", lambda event: feedback_note.configure(wraplength=max(1, event.width - 20)))
-        ttk.Label(self.feedback_tab, text="Your feedback").grid(row=1, column=0, sticky="w")
         feedback_frame, self.feedback_input = text_area(self.feedback_tab, height=3)
-        feedback_frame.grid(row=2, column=0, sticky="nsew", pady=(5, 7))
+        feedback_frame.grid(row=2, column=0, sticky="nsew", pady=(2, 4))
+        attachments = ttk.Frame(self.feedback_tab)
+        attachments.grid(row=1, column=0, sticky="ew")
+        self.attach_feedback_button = ttk.Button(attachments, text="Attach images…", command=self.attach_feedback_images)
+        self.attach_feedback_button.pack(side="left")
+        self.clear_feedback_images_button = ttk.Button(attachments, text="Clear images", command=self.clear_feedback_images)
+        self.clear_feedback_images_button.pack(side="left", padx=5)
+        self.feedback_image_status = ttk.Label(attachments)
+        self.feedback_image_status.pack(side="left")
         feedback_actions = ttk.Frame(self.feedback_tab)
         feedback_actions.grid(row=3, column=0, sticky="ew")
         self.continue_button = ttk.Button(feedback_actions, text="Continue task", style="Submit.TButton",
@@ -492,10 +500,29 @@ class AstralWindow:
         state = "normal" if not self.active and not blocked else "disabled"
         self.feedback_input.configure(state="normal" if can_save else "disabled")
         self.continue_button.configure(state=state, text="Revise handoff" if revise_only else "Continue task")
+        self.attach_feedback_button.configure(state=state)
+        self.update_feedback_images()
         self.save_feedback_button.configure(state="normal" if can_save else "disabled")
         self.feedback_button.configure(state="normal" if can_save else "disabled",
                                        text="Revise handoff…" if revise_only else "Give feedback…" if blocked else "Continue task with feedback…")
         self.feedback_button.grid()
+
+    def update_feedback_images(self):
+        images = self.feedback_images.get(self.feedback_task, ())
+        self.feedback_image_status.configure(text=f"{len(images)} image(s) for next continuation" if images else "")
+        self.clear_feedback_images_button.configure(state="normal" if images and not self.active else "disabled")
+
+    def attach_feedback_images(self):
+        if self.active or continue_block_reason(self.history):
+            return
+        if images := self.select_images():
+            current = self.feedback_images.get(self.feedback_task, ())
+            self.feedback_images[self.feedback_task] = tuple(dict.fromkeys((*current, *images)))
+            self.update_feedback_images()
+
+    def clear_feedback_images(self):
+        self.feedback_images.pop(self.feedback_task, None)
+        self.update_feedback_images()
 
     def save_feedback(self):
         if self.history is None or self.active:
@@ -525,13 +552,14 @@ class AstralWindow:
             self.status.set("Keep review feedback within 12,000 characters.")
             return
         self.start_worker("Continuing the selected task with your feedback…", self.run_feedback,
-                          self.history.task["task_id"], self.history.attempts[-1]["number"], feedback)
+                          self.history.task["task_id"], self.history.attempts[-1]["number"], feedback,
+                          self.feedback_images.get(self.feedback_task, ()))
 
-    def run_feedback(self, task_id, number, feedback):
+    def run_feedback(self, task_id, number, feedback, images):
         def started(saved_id):
             self.events.put(("feedback_saved", saved_id))
             self.started(saved_id)
-        result = continue_task(self.app_root, task_id, feedback, expected_attempt=number,
+        result = continue_task(self.app_root, task_id, feedback, expected_attempt=number, images=images,
                                runner=self.objective_runner, on_started=started, savi_writer=self.savi_writer,
                                notify=lambda message: self.events.put(("stage", message)))
         latest = get_task(self.app_root, task_id).attempts[-1]
@@ -607,6 +635,11 @@ class AstralWindow:
     def attach_images(self):
         if self.active:
             return
+        if images := self.select_images():
+            self.images = tuple(dict.fromkeys((*self.images, *images)))
+            self.update_attachment_status()
+
+    def select_images(self):
         paths = filedialog.askopenfilenames(parent=self.root, title="Select image references",
                                             filetypes=[("Images", "*.png *.jpg *.jpeg *.webp")])
         if not paths:
@@ -616,8 +649,7 @@ class AstralWindow:
                for path in images):
             self.status.set("Select PNG, JPEG, or WebP image files.")
             return
-        self.images = tuple(dict.fromkeys((*self.images, *images)))
-        self.update_attachment_status()
+        return images
 
     def attach_references(self):
         if self.active:
@@ -829,7 +861,9 @@ class AstralWindow:
                     if self.pending_objective == value:
                         self.pending_objective = None
                     self.feedback_drafts.pop(value, None)
+                    self.feedback_images.pop(value, None)
                     if self.feedback_task == value:
+                        self.update_feedback_images()
                         self.feedback_input.configure(state="normal")
                         self.feedback_input.delete("1.0", "end")
                         self.feedback_input.configure(state="disabled" if self.active else "normal")
