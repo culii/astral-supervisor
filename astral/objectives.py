@@ -318,6 +318,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             deploy_file = None
             try:
                 prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}{conversation}"
+                if managed_world or world:
+                    prompt += ("\nSpawn Player Mode runs on the remote dev build. The local checkout cannot be playtested. "
+                               "Local edits, syntax checks, a refreshed checkout, and prepared Savi prompts do not prove "
+                               "the relevant changes reached dev. List Player Mode checks as pending until the relevant "
+                               "dev deployment is confirmed. If deployment is unconfirmed, tell the creator to verify dev first.")
                 if guidance:
                     prompt += ("\nUse the saved evidence and read-only local inspection if helpful. The checkout may contain "
                                "unpublished changes. Do not edit, synchronize or deploy. Explain what is confirmed and the "
@@ -662,7 +667,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             if not next_stage:
                 notify(task_result({"outcome": outcome, "objective_stage": stage, "final_answer": final,
                                     "diagnostic": diagnostic, "diff": diff, "verification": verified,
-                                    "request_text": request, "savi_references": None}))
+                                    "request_text": request, "savi_references": None,
+                                    "workspace": workspace, "savi_world": world[0] if world else None}))
                 if handoff_ready and work_route.mode == "mixed" and work_route.savi_scope:
                     preparation = (conversation + "\n\nAstral preparation for this mixed task:\n" +
                                    json.dumps({"scope": work_route.direct_scope or request, "findings": findings,
@@ -694,7 +700,7 @@ def finish_spacing(db, app, workspace, task_id, number, notify, deploy_base):
         verification = "local layout checks passed; playtest pending"
         message = (f"Staggered {len(edits)} grass blocks. The revised jumps fit the walking-jump model "
                    f"with a further {margin:.2f} m minimum margin beyond the built-in reserve. "
-                   "A normal-speed playtest is pending.")
+                   "A normal-speed Player Mode playtest requires a confirmed Spawn dev deployment.")
     except (ValueError, OSError) as error:
         outcome, verification, message = "blocked", "not run", str(error)
     if deploy_base and diff:

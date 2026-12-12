@@ -12,6 +12,30 @@ def attempt(outcome, answer=None, *, diff=None, diagnostic="", references=None, 
 
 
 class PresentationTests(unittest.TestCase):
+    def test_local_spawn_edit_does_not_offer_player_mode_before_dev_push(self):
+        saved = attempt("needs_review", json.dumps({
+            "findings": "Changed both gates.", "proposed_checks": ["Playtest both gates in Player Mode."],
+        }), diff="+change", verification="local checks passed",
+            diagnostic="Spawn dev verified for @example/game: 1234567. Working copy was already current.")
+        text = task_result(saved)
+        self.assertIn("deployment is unconfirmed", text)
+        self.assertIn("Confirm the changes are on Spawn dev", text)
+        self.assertNotIn("Playtest both gates", text)
+
+    def test_saved_spawn_guidance_requires_dev_even_with_savi_handoff(self):
+        saved = attempt("answered", json.dumps({
+            "user_summary": "Finish the crusher, then playtest both gates.",
+            "findings": "The local edit passed syntax checks.",
+            "remaining_work": ["Have Savi add the crusher.", "Playtest both gates in Player Mode."],
+        }), stage="Answer")
+        saved["savi_world"] = "@example/game"
+        answer = final_answer_text(saved)
+        self.assertTrue(answer.startswith("Confirm the changes are on Spawn dev"))
+        self.assertIn("Playtest both gates", answer)
+        self.assertIn("Next: Confirm the changes are on Spawn dev", task_result(saved))
+        saved["diagnostic"] = "Spawn dev updated to abcdef123456. https://www.spawn.co/@example/game@dev"
+        self.assertTrue(final_answer_text(saved).startswith("Next steps"))
+
     def test_guidance_puts_next_actions_before_long_findings(self):
         saved = attempt("answered", json.dumps({
             "user_summary": "Have Savi finish the crusher before the Player Mode test.",

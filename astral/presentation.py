@@ -7,6 +7,12 @@ import re
 FILE = re.compile(r"(?<!\w)[\w./\\-]+\.(?:py|js|jsx|ts|tsx|json|md|txt|html|css|ya?ml|png|jpe?g|webp)\b", re.I)
 PATH = re.compile(r"\b[A-Za-z]:\\[^\s,;]+")
 CODE = re.compile(r"`[^`]*`|\{[^{}]*\}|\[[^][]*\]")
+DEV_CONFIRMATION = re.compile(
+    r"(?:^|\. |\n)Spawn dev updated to ([0-9a-f]{7,40})\."
+    r"(?: (https://www\.spawn\.co/@[a-z0-9_-]+/[a-z0-9_-]+@dev))?\s*$", re.I,
+)
+PLAYTEST = re.compile(r"\b(?:Player Mode|play[ -]?test\w*|play through|in.game)\b", re.I)
+DEV_FIRST = "Confirm the changes are on Spawn dev before testing them in Player Mode."
 
 
 def _field(attempt, name, default=None):
@@ -61,6 +67,31 @@ def _next_check(fields):
     return ""
 
 
+def spawn_result(attempt):
+    if (_field(attempt, "savi_world") or _field(attempt, "objective_stage") in ("Trail spacing", "Spawn dev")):
+        return True
+    workspace = str(_field(attempt, "workspace") or "").replace("\\", "/").lower()
+    return "/.astral/worlds/" in workspace or "spawn dev" in (_field(attempt, "diagnostic") or "").lower()
+
+
+def dev_confirmed(attempt):
+    return bool(DEV_CONFIRMATION.search(_field(attempt, "diagnostic") or ""))
+
+
+def playtest_pending(attempt):
+    verification = (_field(attempt, "verification") or "").lower()
+    diagnostic = (_field(attempt, "diagnostic") or "").lower()
+    return ("playtest pending" in verification
+            or bool(PLAYTEST.search(diagnostic.partition("checks requiring review: ")[2]))
+            or (_field(attempt, "outcome") in ("needs_review", "dev_push_failed")
+                and bool(_field(attempt, "diff"))
+                and bool(_next_check(_worker_fields(attempt)))))
+
+
+def _wait_for_dev(attempt, advice):
+    return spawn_result(attempt) and not dev_confirmed(attempt) and PLAYTEST.search(advice)
+
+
 def _remaining_work(fields):
     items = fields.get("remaining_work", [])
     if not isinstance(items, list):
@@ -78,7 +109,9 @@ def final_answer_text(attempt):
     steps = list(dict.fromkeys(step for item in items if (step := plain_excerpt(item, 300, 2))))
     if not steps:
         return task_result(attempt)
-    result = "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+    advice = "\n".join([*steps, plain_excerpt(fields.get("user_summary"))])
+    guard = DEV_FIRST + "\n\n" if _wait_for_dev(attempt, advice) else ""
+    result = guard + "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
     findings = plain_excerpt(fields.get("findings"), 450, 3)
     if findings:
         result += "\n\nWhat Astral found\n" + findings
@@ -96,7 +129,8 @@ def task_result(attempt):
     diagnostic = _field(attempt, "diagnostic") or ""
     verification = (_field(attempt, "verification") or "").lower()
     changed = bool(_field(attempt, "diff"))
-    in_dev = "Spawn dev updated to " in diagnostic
+    in_dev = dev_confirmed(attempt)
+    spawn = spawn_result(attempt)
     next_check = _next_check(fields)
     if outcome == "running":
         return "Astral is working on this task."
@@ -120,8 +154,10 @@ def task_result(attempt):
             return finding + "Astral could not use the workspace because execution or approval was blocked. No completed change was confirmed.\nNext: Resolve the execution blocker, then retry."
         if "timeout" in cause:
             return finding + "Astral ran out of time before confirming a result. The workspace was preserved.\nNext: Retry when the worker can finish."
-        if "working tree must be clean" in cause:
-            return finding + "Astral found existing workspace changes and left them untouched.\nNext: Inspect those changes before continuing."
+        if "working tree must be clean" in cause or "working tree has local changes" in cause:
+            action = ("Review the unpublished changes in Tasks before deploying them to Spawn dev."
+                      if spawn else "Inspect those changes before continuing.")
+            return finding + "Astral found existing workspace changes and left them untouched.\nNext: " + action
         return finding + "Astral stopped before confirming the requested change. The workspace was preserved.\nNext: Resolve the saved blocker, then retry."
     if outcome == "needs_clarification":
         question = plain_sentence(fields.get("clarification_question"), 180)
@@ -138,8 +174,11 @@ def task_result(attempt):
         return (f"Found: {detail}\n" if detail else "") + "Astral finished this step and is continuing the task."
     if outcome == "answered":
         action = _remaining_work(fields)
+        advice = plain_sentence(fields.get("user_summary"), 195) or action or detail
+        if _wait_for_dev(attempt, advice + " " + raw):
+            return "Next: " + DEV_FIRST
         if action:
-            return "Next: " + (plain_sentence(fields.get("user_summary"), 195) or action)
+            return "Next: " + advice
         return detail or "Astral answered the question, but no readable explanation was saved."
     if outcome == "success":
         if raw.strip() == "ASTRAL_OK":
@@ -151,6 +190,8 @@ def task_result(attempt):
             result += "Checked: The saved change was verified by Astral."
         if in_dev:
             result += " The change reached the Spawn dev world."
+        elif spawn and changed:
+            result += "\nNext: " + DEV_FIRST
         return result.strip()
     if outcome == "needs_review":
         if changed:
@@ -159,6 +200,8 @@ def task_result(attempt):
                      "Local verification was recorded" if verification and verification != "not run" else
                      "Local verification has not been confirmed")
             result += f"Checked: {local}. "
+            if spawn and not in_dev:
+                return result + "Spawn dev deployment is unconfirmed.\nNext: " + DEV_FIRST
             result += ("The change reached Spawn dev." if in_dev else "Final behavior remains unconfirmed.")
             return result + "\nNext: " + (next_check or "Review the changed behavior before accepting it.")
         result = f"Found: {detail}\n" if detail else "Astral did not confirm a change.\n"

@@ -29,7 +29,7 @@ from .settings_panel import SettingsPanel
 from .conversation import converse
 from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
-from .presentation import final_answer_text, task_result
+from .presentation import DEV_CONFIRMATION, dev_confirmed, final_answer_text, playtest_pending, task_result
 from .memory_panel import MemoryPanel
 
 
@@ -41,12 +41,6 @@ TEXT = "#edf2fa"
 MUTED = "#a9b9cf"
 ACCENT = "#b9a9ff"
 BORDER = "#36455d"
-DEV_CONFIRMATION = re.compile(
-    r"(?:^|\. |\n)Spawn dev updated to ([0-9a-f]{7,40})\."
-    r"(?: (https://www\.spawn\.co/@[a-z0-9_-]+/[a-z0-9_-]+@dev))?\s*$", re.I,
-)
-
-
 def set_text(widget: tk.Text, value: str) -> None:
     widget.configure(state="normal")
     widget.delete("1.0", "end")
@@ -1106,13 +1100,11 @@ class AstralWindow:
                 lines.append("Spawn dev: Deployment failed or could not be confirmed")
             else:
                 lines.append("Spawn dev: No confirmation recorded")
-            pending = next((
-                attempt for attempt in reversed(attempts)
-                if "playtest pending" in (attempt["verification"] or "").lower()
-                or "player mode" in (attempt["diagnostic"] or "").lower().partition("checks requiring review: ")[2]
-            ), None)
+            pending = next((attempt for attempt in reversed(attempts) if playtest_pending(attempt)), None)
             if pending:
-                lines.append(f"Player Mode: Playtest pending (attempt {pending['number']})")
+                state = ("Playtest pending in Spawn dev" if dev_confirmed(pending)
+                         else "Waiting for confirmed Spawn dev deployment")
+                lines.append(f"Player Mode: {state} (attempt {pending['number']})")
         elif latest["verification"]:
             lines.append(f"Verification: {latest['verification']}")
         self.latest_result.set("\n".join(lines))

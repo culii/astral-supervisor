@@ -1499,6 +1499,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 5}}))
         self.assertIn("Verification: unavailable", older)
         self.assertIn("Finished (UTC): unavailable", older)
         self.assertIn("Model selection reason: unknown", older)
+        with closing(connect(self.app)) as connection, connection:
+            connection.execute("DELETE FROM attempts WHERE task_id='parkour' AND number=2")
+        self.window.refresh_history("parkour")
+        result = self.window.latest_result.get()
+        self.assertIn("Player Mode: Waiting for confirmed Spawn dev deployment", result)
+        self.assertIsNone(self.window.dev_url)
 
     def test_retry_override_and_active_attempt_reason(self):
         calls = []
