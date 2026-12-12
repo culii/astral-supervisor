@@ -12,7 +12,8 @@ from .savi import record_handoff, savi_route
 from .storage import connect, read_history
 from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_block_reason, start_attempt
 from .spawn import CREDENTIAL
-from .routing import WorkRoute, feedback_question
+from .routing import WorkRoute, direct_execution, feedback_question
+from .plan_workflow import record_checks
 
 
 def continue_block_reason(history):
@@ -22,6 +23,9 @@ def continue_block_reason(history):
         return "Another attempt for this task is already running."
     latest = history.attempts[-1]
     if latest["objective_stage"] == "Savi handoff":
+        return None
+    if (history.plan and history.plan.current and history.plan.current.worker == "creator"
+            and history.plan.current.status == "awaiting_creator_input"):
         return None
     if (history.task["expect_file"] is not None
             or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing", "Spawn dev")):
@@ -63,6 +67,18 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     if latest["number"] != expected_attempt:
         raise ValueError("This task has a newer attempt. Refresh it before continuing.")
     feedback = clean_feedback(feedback)
+    if re.match(r"sign off checks\b", feedback, re.I):
+        header, *notes = feedback.splitlines()
+        match = re.fullmatch(r"sign off checks(?: at ([a-f0-9]{7,64}))?", header.strip(), re.I)
+        phase = history.plan.current if history.plan else None
+        if not match or not phase or len(notes) != len(phase.checks):
+            raise ValueError("Use the sign-off line in Attempt details and one passing observation per check.")
+        record_checks(app, task_id, phase.phase_id, dict(zip(phase.checks, notes)),
+                      expected_attempt=expected_attempt, dev_revision=match[1])
+        if on_started:
+            on_started(task_id)
+        notify("Creator sign-off saved with the checked result.")
+        return task_id
     evidence = [{"attempt": row["number"], "stage": row["objective_stage"], "outcome": row["outcome"],
                  "result": (row["final_answer"] or row["diagnostic"] or "")[:10000],
                  "diagnostic": (row["diagnostic"] or "")[:2400],
@@ -76,13 +92,21 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     except (ValueError, TypeError):
         images = ()
     route = read_work_route(latest)
-    handoff_return = (latest["objective_stage"] == "Savi handoff"
-                      and latest["outcome"] == "handoff_recommended"
-                      and route is not None and route.mode == "mixed"
+    waiting = history.plan and history.plan.current and history.plan.current.kind == "build"
+    handoff_return = ((waiting or (latest["objective_stage"] == "Savi handoff"
+                                   and latest["outcome"] == "handoff_recommended"))
+                      and not feedback_question(feedback)
+                      and not re.search(r"\b(?:not|never|hasn't|didn't|hasn’t|didn’t|incomplete)\b", feedback, re.I)
                       and bool(re.search(r"\b(?:savi|handoff)\b.{0,70}\b(?:finished|done|built|complete[d]?|applied|pushed)\b"
                                          r"|\b(?:ran|completed|applied)\b.{0,45}\b(?:savi|handoff)\b", feedback, re.I)))
-    if latest["objective_stage"] == "Savi handoff" and not handoff_return and not feedback_question(feedback):
-        scope = latest["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
+    if ((latest["objective_stage"] == "Savi handoff" or waiting) and not handoff_return
+            and not feedback_question(feedback) and not direct_execution(feedback)):
+        source = latest
+        if waiting:
+            source = next((row for row in reversed(history.attempts)
+                           if row["objective_stage"] == "Savi handoff"), latest)
+            route = read_work_route(source)
+        scope = source["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
         return record_handoff(
             app, history.task["workspace"], scope, "Revising a Savi handoff with creator feedback.",
             latest["savi_world"], notify, images=images, writer=savi_writer, task_id=task_id,
@@ -132,7 +156,15 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
         return task_id
     selection = retry_model(override, latest["requested_model"], latest["number"])
     context = latest["savi_world"]
-    recover_handoff = (latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked"
+    plan = history.plan
+    if plan and plan.current and plan.current.kind == "brief" and plan.current.status == "ready":
+        # Interruption between successful preparation and the separate drafting attempt.
+        return record_handoff(app, task["workspace"], plan.savi_scope, plan.routing_reason, plan.world, notify,
+                              writer=savi_writer, task_id=task_id, documents=latest["reference_context"] or "",
+                              conversation=latest["conversation_context"] or "", on_started=on_started,
+                              work_route=WorkRoute(plan.route, plan.routing_reason, plan.direct_scope, plan.savi_scope),
+                              preparation_attempt=latest["number"])
+    recover_handoff = (not plan and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked"
                        and not latest["diff"]
                        and savi_route(task["prompt"], context) == "You asked for a Savi handoff.")
     if latest["objective_stage"] == "Savi handoff" or recover_handoff:

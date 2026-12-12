@@ -4,6 +4,10 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .plans import TaskPlan
 
 
 DATABASE = Path(".astral") / "tasks.sqlite3"
@@ -90,18 +94,41 @@ def connect(workspace: Path, *, create: bool = False) -> sqlite3.Connection | No
     return connection
 
 
+PLAN_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS task_plans (
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        version INTEGER NOT NULL CHECK(version >= 1),
+        created_at TEXT NOT NULL, reason TEXT NOT NULL, metadata TEXT NOT NULL,
+        PRIMARY KEY(task_id, version))""",
+    """CREATE TABLE IF NOT EXISTS plan_phases (
+        task_id TEXT NOT NULL, version INTEGER NOT NULL, phase_id TEXT NOT NULL,
+        position INTEGER NOT NULL, definition TEXT NOT NULL,
+        PRIMARY KEY(task_id, version, phase_id),
+        FOREIGN KEY(task_id, version) REFERENCES task_plans(task_id, version))""",
+    """CREATE TABLE IF NOT EXISTS phase_evidence (
+        task_id TEXT NOT NULL, version INTEGER NOT NULL, phase_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, dev_revision TEXT,
+        PRIMARY KEY(task_id, version, phase_id, attempt, kind),
+        FOREIGN KEY(task_id, version, phase_id) REFERENCES plan_phases(task_id, version, phase_id),
+        FOREIGN KEY(task_id, attempt) REFERENCES attempts(task_id, number))""",
+)
+
+
 def migrate(connection: sqlite3.Connection) -> None:
-    if set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection)):
+    if (set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection))
+            and connection.execute("SELECT 1 FROM sqlite_master WHERE name='phase_evidence'").fetchone()):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         columns = attempt_columns(connection)
         if not columns:
             create_attempt_history(connection)
-            return
-        for column in ATTEMPT_COLUMNS:
-            if column not in columns:
-                connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} TEXT")
+        else:
+            for column in ATTEMPT_COLUMNS:
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} TEXT")
+        for statement in PLAN_SCHEMA:
+            connection.execute(statement)
 
 
 def attempt_columns(connection: sqlite3.Connection) -> set[str]:
@@ -149,6 +176,7 @@ def create_attempt_history(connection: sqlite3.Connection) -> None:
 class TaskHistory:
     task: sqlite3.Row
     attempts: list[sqlite3.Row]
+    plan: "TaskPlan | None" = None
 
 
 def read_history(connection: sqlite3.Connection, task_id: str) -> TaskHistory | None:
@@ -158,7 +186,8 @@ def read_history(connection: sqlite3.Connection, task_id: str) -> TaskHistory | 
     attempts = connection.execute(
         "SELECT * FROM attempts WHERE task_id = ? ORDER BY number", (task_id,)
     ).fetchall()
-    return TaskHistory(task, attempts)
+    from .plans import read_plan
+    return TaskHistory(task, attempts, read_plan(connection, task_id))
 
 
 def list_tasks(workspace: Path) -> list[sqlite3.Row]:

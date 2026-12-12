@@ -334,4 +334,5 @@ def get_task(workspace: Path, task_id: str) -> TaskHistory | None:
     if connection is None:
         return None
     with closing(connection):
+        connection.execute("BEGIN")
         return read_history(connection, task_id)

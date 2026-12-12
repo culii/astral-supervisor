@@ -111,7 +111,27 @@ Open **Tasks**, select the saved task and choose the action that matches your in
 
 For example, to fix a sequence, write *“Build the rooms in prompt one. Create the guardian in prompt two and test the full route only after it exists.”*
 
-Earlier attempts remain available. Select one to inspect **Attempt details**, **Worker output**, checks and diffs. Feedback alone does not confirm a deployment or pass a check.
+Earlier attempts remain available. Select one to inspect **Attempt details**, **Worker output**, checks and diffs. Ordinary feedback cannot confirm a deployment or pass a check.
+
+### Execution plans
+
+**Tasks** shows the next action and who owns it. **Attempt details** includes the current plan, the phases linked to the selected attempt and outstanding checks. A bounded edit can use one phase across several worker calls. Mixed work can include preparation, a brief, Savi construction, inspection and integration, dev deployment and creator playtesting. Astral uses the existing route and inspection results to plan this work. Opening a plan makes no model calls.
+
+After Savi finishes, use **Continue task** and describe the result, for example *“Savi finished the gate and added the scoring lane.”* Astral records the report separately from the brief and checks the delivered files before integration. A known baseline lets Astral compare the files with the earlier checkout. Without a baseline it can check the current files but cannot establish when they changed. A checked checkout does not establish that a push succeeded or that gameplay works.
+
+When the plan is waiting for creator checks, run them first. If all pass, copy the **Sign off checks** line from **Attempt details** into **Your feedback**, followed by one passing observation per check, in order. Choose **Continue task**. For example, a two-check playtest on a confirmed dev revision might read
+
+```text
+Sign off checks at abcdef123456
+The gate opens only after both switches are active.
+Crossing twice awards the point only once.
+```
+
+Use the revision shown for your task. This records creator sign-off against the checked attempt without launching another worker. If a check fails, describe the problem instead. Material corrections create a new plan version while retaining completed phases, earlier attempts and the reason for the change. **Save feedback** alone stores a note.
+
+On startup Astral marks work from a known exited process as blocked. If the process might still be active, the attempt stays running. Inspect the working tree, the dev revision and any external effects before manually retrying interrupted work. Opening the app never resumes edits, pushes or handoffs automatically.
+
+The local SQLite migration adds `task_plans`, `plan_phases` and `phase_evidence`. Existing history remains available without synthetic phases or verification. Python callers can use `get_task(app, task_id).plan` or `astral.plans.get_plan(app, task_id, version=None)`. These return `None` for tasks without a stored plan. The task's numbered attempts remain the source of worker output, checks and diffs.
 
 ## Memory
 

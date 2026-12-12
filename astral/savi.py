@@ -16,6 +16,9 @@ from .tasks import start_attempt, utc_now
 from .references import reference_context
 from .savi_assets import annotate_prompts, assignment, validate_assignments
 from .spawn_workspace import inspect_dev_checkout
+from .plan_workflow import begin_phase, brief_baseline, finish_brief
+from .plan_recovery import guarded_work
+from .plans import read_plan
 
 
 SUBSTANTIAL_BUILD = re.compile(
@@ -541,6 +544,7 @@ def available_prompt(app, prompt):
     return prompt
 
 
+@guarded_work
 def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
                    references=(), task_id=None, documents="", conversation="", on_started=None, selection=None,
                    work_route=None, preparation_attempt=None, continuation_attempt=None, user_feedback=None,
@@ -586,6 +590,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     documents = documents or reference_context(references)
     prior_assignments = []
     prior_prompt_count = 0
+    baseline = brief_baseline(app, project, target if WORLD.fullmatch(target) else None)
     saved_exclusions = set()
     with closing(connect(app, create=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -598,6 +603,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             redirected = (latest is not None and continuation_attempt == latest["number"]
                           and latest["outcome"] in ("needs_review", "needs_clarification")
                           and bool(user_feedback) and work_route is not None and work_route.mode == "savi")
+            if latest and latest["objective_stage"] != "Savi handoff" and inherit_image_assignments and user_feedback:
+                plan = read_plan(db, task_id)
+                redirected = redirected or bool(plan and plan.current and plan.current.kind == "build")
             if latest is None or (latest["objective_stage"] != "Savi handoff" and not recoverable and not prepared and not redirected):
                 raise ValueError("The saved Savi brief could not be resumed.")
             if latest["outcome"] == "running":
@@ -609,9 +617,12 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                 for correction in row:
                     saved_exclusions.update(first_prompt_exclusions(correction))
             if inherit_image_assignments:
-                prior_prompt_count = len((latest["final_answer"] or "").split(PROMPT_SEPARATOR))
+                previous = db.execute("""SELECT final_answer,savi_attachments FROM attempts WHERE task_id=?
+                                         AND objective_stage='Savi handoff' ORDER BY number DESC LIMIT 1""",
+                                      (task_id,)).fetchone() or latest
+                prior_prompt_count = len((previous["final_answer"] or "").split(PROMPT_SEPARATOR))
                 try:
-                    saved = json.loads(latest["savi_attachments"] or "[]")
+                    saved = json.loads(previous["savi_attachments"] or "[]")
                     prior_assignments = [item for item in saved if isinstance(item, dict) and item.get("path") in images]
                     validate_assignments({"input_images": [dict(item, image_index=index)
                                                           for index, item in enumerate(prior_assignments, 1)]},
@@ -634,6 +645,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                       WHERE task_id=? AND number=?""",
                    ("Codex" if writer else None, documents or None, request, conversation or None,
                     target if WORLD.fullmatch(target) else None, task_id, number))
+        begin_phase(db, task_id, number, work_route, feedback=user_feedback, prepared=bool(preparation_attempt))
     if on_started:
         on_started(task_id)
     artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"
@@ -764,6 +776,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                     json.dumps(result.usage) if result and result.usage else None,
                     result.exit_code if result else None, json.dumps(image_details) if image_details else None,
                     json.dumps(bindings), task_id, number))
+        finish_brief(db, task_id, number, outcome, dev_snapshot, baseline)
     if outcome == "brief_failed":
         from .presentation import task_result
         notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,

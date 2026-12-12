@@ -31,6 +31,8 @@ from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
 from .presentation import DEV_CONFIRMATION, dev_confirmed, final_answer_text, playtest_pending, task_result
 from .memory_panel import MemoryPanel
+from .plan_recovery import recover_interrupted
+from .plans import describe_plan
 
 
 BACKGROUND = "#0e1424"
@@ -113,6 +115,7 @@ class AstralWindow:
                  *, savi_writer=None):
         self.root = root
         self.app_root = app_root
+        recover_interrupted(app_root)
         self.runner = runner
         self.objective_runner = objective_runner
         self.savi_writer = savi_writer
@@ -474,7 +477,8 @@ class AstralWindow:
         can_save = bool(latest and latest["outcome"] != "running" and not self.active)
         revise = bool(latest and latest["objective_stage"] == "Savi handoff")
         saved_route = read_work_route(latest) if revise else None
-        mixed_handoff = bool(saved_route and saved_route.mode == "mixed")
+        mixed_handoff = bool(revise and (latest["outcome"] == "handoff_recommended"
+                                         or saved_route and saved_route.mode == "mixed"))
         revise_only = revise and not mixed_handoff
         if blocked:
             self.feedback_info.set("Save feedback for future work. Saving does not start a run." if can_save else blocked)
@@ -1071,6 +1075,9 @@ class AstralWindow:
         lines = [task_result(latest), f"{status} · Attempt {latest['number']}"]
         if latest["work_route"]:
             lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
+        if self.history.plan:
+            owner, action = self.history.plan.next_action
+            lines.append(f"Plan v{self.history.plan.version} · " + (f"{owner.title()} · " if owner else "") + action[:160])
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
         if latest["outcome"] in ("needs_review", "needs_clarification", "blocked") and continue_block_reason(self.history) is None:
@@ -1101,7 +1108,9 @@ class AstralWindow:
             else:
                 lines.append("Spawn dev: No confirmation recorded")
             pending = next((attempt for attempt in reversed(attempts) if playtest_pending(attempt)), None)
-            if pending:
+            if self.history.plan and not self.history.plan.current and self.history.plan.phases[-1].kind == "playtest":
+                lines.append("Player Mode · Creator sign-off recorded")
+            elif pending:
                 state = ("Playtest pending in Spawn dev" if dev_confirmed(pending)
                          else "Waiting for confirmed Spawn dev deployment")
                 lines.append(f"Player Mode: {state} (attempt {pending['number']})")
@@ -1178,6 +1187,8 @@ class AstralWindow:
             f"{attempt['conversation_context'] or ''}"
             f"\nImage generation: {attempt['image_details'] or 'unreported'}"
         )
+        if self.history.plan:
+            summary += "\n\n" + describe_plan(self.history.plan, attempt["number"])
         set_text(self.summary, summary)
         self.link_context_sources(summary, attempt["conversation_context"])
         answer = attempt["final_answer"]
