@@ -394,6 +394,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
         "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
         + ("This is a visual revision. Treat creator screenshots as the source of truth for the game's style. "
+           "Use those screenshots as context for generation only. Leave them out of input_images and "
+           "do not tell Savi to attach or consult them. Describe the relevant visual traits in the brief. "
            "Return at least one new image_prompts entry to replace the criticized concepts. "
            "Only assign an earlier Astral-generated concept in input_images if the creator explicitly liked "
            "or asked to retain that particular concept. Use its purpose to limit it to the approved element. "
@@ -710,7 +712,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if drafted:
         available_images = [path for path in images if Path(path).is_file()]
         for plan in drafted[4] or []:
-            bindings.append(assignment(available_images[plan["image_index"] - 1], plan))
+            path = available_images[plan["image_index"] - 1]
+            if not refresh_visuals or Path(path).resolve() in generated_inputs:
+                bindings.append(assignment(path, plan))
         if not refresh_visuals and drafted[4] is None and len(drafted[0]) == prior_prompt_count:
             bindings.extend(item for item in prior_assignments if item["path"] in available_images)
     image_prompts = drafted[1] if drafted else None

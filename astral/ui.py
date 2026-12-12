@@ -20,7 +20,7 @@ from .usage import UsageTab
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
 from .replay import continue_block_reason, continue_task, read_work_route, replay_block_reason, replay_task, save_task_feedback
-from .savi_assets import image_assignment
+from .savi_assets import image_assignment, image_prompt_numbers
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
@@ -564,7 +564,7 @@ class AstralWindow:
                                notify=lambda message: self.events.put(("stage", message)))
         latest = get_task(self.app_root, task_id).attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"])))
+            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"], latest["savi_attachments"])))
         return result
 
     def browse(self):
@@ -811,7 +811,7 @@ class AstralWindow:
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"])))
+            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"], latest["savi_attachments"])))
         pending = task_id if latest["outcome"] == "needs_clarification" else ""
         self.events.put(("clarification", pending))
         return task_id
@@ -827,7 +827,7 @@ class AstralWindow:
         )
         latest = get_task(self.app_root, task_id).attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"])))
+            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"], latest["savi_attachments"])))
         return result
 
     def run_in_worker(self, operation, *args):
@@ -868,8 +868,9 @@ class AstralWindow:
                         self.feedback_input.delete("1.0", "end")
                         self.feedback_input.configure(state="disabled" if self.active else "normal")
                 elif event == "savi_brief":
-                    self.savi_brief, references = value
-                    self.savi_images = tuple(json.loads(references or "[]"))
+                    self.savi_brief, references, assignments = value
+                    self.savi_images = tuple(path for path in json.loads(references or "[]")
+                                             if image_prompt_numbers(assignments, path) != [])
                     count = len(self.savi_brief.split(PROMPT_SEPARATOR))
                     self.copy_brief.configure(text=f"Copy Savi prompt 1 of {count}" if count > 1 else "Copy Savi brief")
                     self.copy_brief.pack(anchor="w", pady=(4, 0))
@@ -877,6 +878,8 @@ class AstralWindow:
                         self.copy_references.configure(text="View reference images" if len(self.savi_images) > 1
                                                        else "Copy reference image")
                         self.copy_references.pack(anchor="w", pady=(4, 0))
+                    else:
+                        self.copy_references.pack_forget()
                 elif event == "image_copied":
                     self.image_copy_active = False
                     self.spawn_page.set_copying_image(False)

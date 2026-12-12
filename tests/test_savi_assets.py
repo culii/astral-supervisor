@@ -28,8 +28,10 @@ class SaviAssetTests(unittest.TestCase):
                 if feedback in prompt:
                     self.assertIn("This is a visual revision", prompt)
                     response["image_prompts"] = plans[:1]
-                    response["input_images"] = [{"image_index": 2, "prompt_numbers": [1],
-                                                 "purpose": "Keep the approved power icons."}]
+                    response["input_images"] = [
+                        {"image_index": 2, "prompt_numbers": [1], "purpose": "Keep the approved power icons."},
+                        {"image_index": 3, "prompt_numbers": [1], "purpose": "Use the current game screenshot."},
+                    ]
                 output.write_text(json.dumps(response), encoding="utf-8")
                 return ProcessResult(0)
 
@@ -49,6 +51,9 @@ class SaviAssetTests(unittest.TestCase):
             self.assertIn("savi-revised-2-1.png", revised["final_answer"])
             self.assertIn("savi-reference-2.png", revised["final_answer"])
             self.assertNotIn("savi-reference-1.png", revised["final_answer"])
+            self.assertNotIn("game.png", revised["final_answer"])
+            self.assertIn(str(screenshot.resolve()), json.loads(revised["savi_references"]))
+            self.assertEqual(image_assignment(revised["savi_attachments"], screenshot), "Context only")
             self.assertTrue(all(Path(path).is_file() for path in json.loads(first["savi_references"])))
 
     def test_missing_screenshot_does_not_block_generated_reference(self):

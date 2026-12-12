@@ -47,7 +47,9 @@ def generate_reference(path, prompt, *, images=(), runner=None):
                 "If image_gen is unavailable, return JSON with error and stop. "
                 "Do not call an API endpoint, ask for an API key, or substitute a code drawing.\n\n"
                 + ("Use the attached creator screenshots as the visual source for the game's palette, "
-                   "materials, typography and rendering style. Apply the requested layout changes.\n\n" if images else "")
+                   "materials, typography and rendering style. Produce a new concept that visibly shows "
+                   "the requested design changes. Never return or recreate a screenshot as the deliverable.\n\n"
+                   if images else "")
                 + prompt
             )
             result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model,
