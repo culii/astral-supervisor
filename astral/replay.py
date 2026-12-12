@@ -3,9 +3,10 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 
 from .models import retry_model
-from .objectives import can_resume_spawn, objective
+from .objectives import NEXT_STEPS, can_resume_spawn, objective
 from .runner import run_codex
 from .savi import record_handoff, savi_route
 from .storage import connect, read_history
@@ -25,7 +26,7 @@ def continue_block_reason(history):
     if (history.task["expect_file"] is not None
             or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing")):
         return "This saved workflow supports re-attempting, but cannot continue with review feedback."
-    if latest["outcome"] not in ("needs_review", "needs_clarification"):
+    if latest["outcome"] not in ("needs_review", "needs_clarification", "blocked", "answered"):
         return "This task is not awaiting review or clarification."
     return None
 
@@ -73,8 +74,13 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
         images = tuple(Path(path) for path in paths if isinstance(path, str) and Path(path).is_file())
     except (ValueError, TypeError):
         images = ()
-    if latest["objective_stage"] == "Savi handoff":
-        route = read_work_route(latest)
+    route = read_work_route(latest)
+    handoff_return = (latest["objective_stage"] == "Savi handoff"
+                      and latest["outcome"] == "handoff_recommended"
+                      and route is not None and route.mode == "mixed"
+                      and bool(re.search(r"\b(?:savi|handoff)\b.{0,70}\b(?:finished|done|built|complete[d]?|applied|pushed)\b"
+                                         r"|\b(?:ran|completed|applied)\b.{0,45}\b(?:savi|handoff)\b", feedback, re.I)))
+    if latest["objective_stage"] == "Savi handoff" and not handoff_return and not NEXT_STEPS.search(feedback):
         scope = latest["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
         return record_handoff(
             app, history.task["workspace"], scope, "Revising a Savi handoff with creator feedback.",
@@ -86,7 +92,8 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     return objective(app, history.task["workspace"], history.task["prompt"], runner, notify,
                      task_id, latest["savi_world"], images=images, on_started=on_started,
                      documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
-                     review_feedback=feedback, expected_attempt=expected_attempt, savi_writer=savi_writer)
+                     review_feedback=feedback, expected_attempt=expected_attempt, savi_writer=savi_writer,
+                     handoff_return=handoff_return)
 
 
 def replay_block_reason(history):

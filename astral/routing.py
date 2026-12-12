@@ -49,12 +49,22 @@ class WorkRoute:
         return json.dumps(asdict(self))
 
 
+def delegated_split(request):
+    """Recognize a request to decide ownership before the work starts."""
+    opening = request.split("\n\n", 1)[0].lower()
+    return bool(re.search(r"\b(?:decide|choose|split|divide|assign)\b", opening)
+                and re.search(r"\bsavi\b", opening)
+                and re.search(r"\b(?:astral|codex|you|yourself)\b", opening))
+
+
 def choose_work_route(request, context=None, *, bounded_edit=False):
     """Choose the worker by capability, with explicit choices ahead of heuristics."""
     text = request.lower().replace("’", "'")
     text = re.sub(r'''"[^"]*"|(?<!\w)'[^'\n]*'(?!\w)|`[^`]*`''', "", text)
     # A routing preference is not an instruction to assign every task to Savi.
     text = re.sub(r"\bprefer savi\s+(?:most of the time|when possible|usually)\b", "", text)
+    if delegated_split(request):
+        return WorkRoute("mixed", "You asked Astral to decide how to split the work with Savi.", request)
     if re.match(r"^\s*(?:(?:can|could|would) you\s+|please\s+)?(?:what|why|how|explain|describe|summarize|should i|which)\b", text):
         return WorkRoute("direct", "Information request uses Astral's answer workflow.", request)
     explicit_savi = bool(re.search(
@@ -133,6 +143,8 @@ def verification_request(request):
 
 
 def direct_execution(request):
+    if delegated_split(request):
+        return False
     text = re.sub(r'''"[^"]*"|(?<!\w)'[^'\n]*'(?!\w)|`[^`]*`''', "", request.lower().replace("’", "'"))
     return bool(re.search(
         r"\b(?:use|with|via)\s+codex\b|\buse astral to (?:edit|build|implement|fix|change)\b"

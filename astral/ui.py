@@ -19,7 +19,7 @@ from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
 from .usage import UsageTab
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
-from .replay import continue_block_reason, continue_task, replay_block_reason, replay_task, save_task_feedback
+from .replay import continue_block_reason, continue_task, read_work_route, replay_block_reason, replay_task, save_task_feedback
 from .savi_assets import image_assignment
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
@@ -476,6 +476,9 @@ class AstralWindow:
         latest = self.history.attempts[-1] if self.history else None
         can_save = bool(latest and latest["outcome"] != "running" and not self.active)
         revise = bool(latest and latest["objective_stage"] == "Savi handoff")
+        saved_route = read_work_route(latest) if revise else None
+        mixed_handoff = bool(saved_route and saved_route.mode == "mixed")
+        revise_only = revise and not mixed_handoff
         if blocked:
             self.feedback_info.set("Save feedback for future work. Saving does not start a run." if can_save else blocked)
         else:
@@ -483,12 +486,14 @@ class AstralWindow:
             self.feedback_info.set(f"Describe what to correct in handoff {number}. Astral keeps the earlier brief." if revise else
                                    f"Reply to the latest saved result (attempt {number}). Your feedback continues this "
                                    "task under the same ID and preserves its earlier attempts. Opening this page makes no model call.")
+            if mixed_handoff:
+                self.feedback_info.set("Describe a correction to the handoff, or tell Astral when Savi finished and what changed so it can verify dev and continue.")
         state = "normal" if not self.active and not blocked else "disabled"
         self.feedback_input.configure(state="normal" if can_save else "disabled")
-        self.continue_button.configure(state=state, text="Revise handoff" if revise else "Continue task")
+        self.continue_button.configure(state=state, text="Revise handoff" if revise_only else "Continue task")
         self.save_feedback_button.configure(state="normal" if can_save else "disabled")
         self.feedback_button.configure(state="normal" if can_save else "disabled",
-                                       text="Revise handoff…" if revise else "Give feedback…" if blocked else "Continue task with feedback…")
+                                       text="Revise handoff…" if revise_only else "Give feedback…" if blocked else "Continue task with feedback…")
         self.feedback_button.grid()
 
     def save_feedback(self):
@@ -848,9 +853,52 @@ class AstralWindow:
                         self.workflow.set(value)
                     else:
                         self.refresh_after_worker(value)
+                        if event == "finished":
+                            self.notify_finished(value)
         except Empty:
             pass
         self.poll_job = self.root.after(70, self.poll_events)
+
+    def notify_finished(self, task_id):
+        history = get_task(self.app_root, task_id)
+        if not history:
+            return
+        attempt = history.attempts[-1]
+        previous = getattr(self, "finish_notification", None)
+        if previous is not None and previous.winfo_exists():
+            previous.destroy()
+        notification = tk.Toplevel(self.root)
+        self.finish_notification = notification
+        notification.title("Astral")
+        notification.attributes("-topmost", True)
+        content = ttk.Frame(notification, padding=14)
+        content.pack(fill="both", expand=True)
+        title = {"handoff_recommended": "Savi handoff ready to copy",
+                 "needs_review": "Task ready for review",
+                 "needs_clarification": "Task needs your input",
+                 "blocked": "Task blocked",
+                 "brief_failed": "Savi brief generation failed",
+                 "dev_push_failed": "Dev deployment failed"}.get(attempt["outcome"], "Task finished")
+        ttk.Label(content, text=title, style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(content, text=task_result(attempt), wraplength=440, justify="left").pack(anchor="w", pady=(6, 10))
+
+        def open_result():
+            notification.destroy()
+            self.root.deiconify()
+            self.root.lift()
+            self.open_saved_attempt(task_id, attempt["number"])
+
+        ttk.Button(content, text="Open attempt", command=open_result).pack(side="left")
+        if attempt["outcome"] == "handoff_recommended" and attempt["savi_world"] == self.spawn_context:
+            def open_handoff():
+                notification.destroy()
+                self.root.deiconify()
+                self.root.lift()
+                self.show_page(self.spawn_page)
+
+            ttk.Button(content, text="Open Spawn & Savi", command=open_handoff).pack(side="left", padx=6)
+        ttk.Button(content, text="Dismiss", command=notification.destroy).pack(side="right")
+        self.root.bell()
 
     def refresh_after_worker(self, task_id):
         if self.current_page == self.memory_page:

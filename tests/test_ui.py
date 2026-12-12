@@ -78,6 +78,24 @@ class DesktopTests(unittest.TestCase):
         self.root.update()
         return self.window.usage_tab
 
+    def test_finished_event_offers_exact_attempt(self):
+        def worker(root, prompt, output, timeout):
+            output.write_text("ASTRAL_OK", encoding="utf-8")
+            return ProcessResult(0)
+
+        task_id, _ = smoke(self.app, 10, runner=worker)
+        self.open_window(worker)
+        self.window.active = True
+        self.window.events.put(("finished", task_id))
+        self.pump_until(lambda: hasattr(self.window, "finish_notification"))
+        notification = self.window.finish_notification
+        button = next(child for child in notification.winfo_children()[0].winfo_children()
+                      if child.winfo_class() == "TButton" and child.cget("text") == "Open attempt")
+        with patch.object(self.window, "open_saved_attempt") as open_attempt:
+            button.invoke()
+        open_attempt.assert_called_once_with(task_id, 1)
+        self.assertFalse(notification.winfo_exists())
+
     def test_memory_search_reopens_exact_spawn_attempt_and_refreshes(self):
         from astral.storage import active_world
 

@@ -592,7 +592,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             latest = db.execute("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,)).fetchone()
             recoverable = latest is not None and latest["objective_stage"] == "Inspect" and latest["outcome"] == "blocked" and not latest["diff"]
             prepared = (latest is not None and preparation_attempt == latest["number"]
-                        and latest["outcome"] in ("preparation_complete", "success") and work_route is not None
+                        and latest["outcome"] in ("preparation_complete", "success", "needs_review") and work_route is not None
                         and work_route.mode == "mixed")
             redirected = (latest is not None and continuation_attempt == latest["number"]
                           and latest["outcome"] in ("needs_review", "needs_clarification")
