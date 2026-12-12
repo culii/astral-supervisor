@@ -18,9 +18,9 @@ from .storage import active_world, list_tasks, requested_model_label
 from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
 from .usage import UsageTab
 from .runner import run_codex
-from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, save_lock_in_balance
+from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_in_balance, save_lock_in_balance
 from .replay import continue_block_reason, continue_task, read_work_route, replay_block_reason, replay_task, save_task_feedback
-from .savi_assets import image_assignment, image_prompt_numbers
+from .savi_assets import image_assignment
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
@@ -233,6 +233,8 @@ class AstralWindow:
         set_text(message_text, self.workflow.get())
         self.workflow.trace_add("write", lambda *_: set_text(message_text, self.workflow.get()))
         self.savi_brief = ""
+        self.savi_brief_world = None
+        self.savi_brief_feedback = None
         self.savi_prompt_index = 0
         self.copy_brief = ttk.Button(workflow, text="Copy Savi brief", command=self.copy_savi_brief)
         self.copy_references = ttk.Button(workflow, text="Copy reference image",
@@ -496,7 +498,7 @@ class AstralWindow:
                                    f"Reply to the latest saved result (attempt {number}). Your feedback continues this "
                                    "task under the same ID and preserves its earlier attempts. Opening this page makes no model call.")
             if mixed_handoff:
-                self.feedback_info.set("Describe a correction to the handoff, or tell Astral when Savi finished and what changed so it can verify dev and continue.")
+                self.feedback_info.set("This draft is ready to revise or copy. If you later send it to Savi and Savi finishes, report what changed so Astral can verify dev.")
         state = "normal" if not self.active and not blocked else "disabled"
         self.feedback_input.configure(state="normal" if can_save else "disabled")
         self.continue_button.configure(state=state, text="Revise handoff" if revise_only else "Continue task")
@@ -564,7 +566,7 @@ class AstralWindow:
                                notify=lambda message: self.events.put(("stage", message)))
         latest = get_task(self.app_root, task_id).attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"], latest["savi_attachments"])))
+            self.events.put(("savi_brief", latest))
         return result
 
     def browse(self):
@@ -726,7 +728,8 @@ class AstralWindow:
         if self.savi_brief:
             prompts = self.savi_brief.split(PROMPT_SEPARATOR)
             index = self.savi_prompt_index
-            if not self.copy_to_clipboard(available_prompt(self.app_root, prompts[index]),
+            if not self.copy_to_clipboard(available_prompt(self.app_root, prompts[index], self.savi_brief_world,
+                                                            self.savi_brief_feedback),
                                           f"Savi prompt {index + 1} of {len(prompts)} copied."):
                 return
             self.savi_prompt_index = (index + 1) % len(prompts)
@@ -811,7 +814,7 @@ class AstralWindow:
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"], latest["savi_attachments"])))
+            self.events.put(("savi_brief", latest))
         pending = task_id if latest["outcome"] == "needs_clarification" else ""
         self.events.put(("clarification", pending))
         return task_id
@@ -827,7 +830,7 @@ class AstralWindow:
         )
         latest = get_task(self.app_root, task_id).attempts[-1]
         if latest["outcome"] == "handoff_recommended":
-            self.events.put(("savi_brief", (latest["final_answer"], latest["savi_references"], latest["savi_attachments"])))
+            self.events.put(("savi_brief", latest))
         return result
 
     def run_in_worker(self, operation, *args):
@@ -868,9 +871,11 @@ class AstralWindow:
                         self.feedback_input.delete("1.0", "end")
                         self.feedback_input.configure(state="disabled" if self.active else "normal")
                 elif event == "savi_brief":
-                    self.savi_brief, references, assignments = value
-                    self.savi_images = tuple(path for path in json.loads(references or "[]")
-                                             if image_prompt_numbers(assignments, path) != [])
+                    self.savi_brief = value["final_answer"]
+                    self.savi_brief_world = value["savi_world"]
+                    self.savi_brief_feedback = value["user_feedback"]
+                    self.savi_images = handoff_image_paths(value)
+                    self.savi_prompt_index = 0
                     count = len(self.savi_brief.split(PROMPT_SEPARATOR))
                     self.copy_brief.configure(text=f"Copy Savi prompt 1 of {count}" if count > 1 else "Copy Savi brief")
                     self.copy_brief.pack(anchor="w", pady=(4, 0))
@@ -1234,7 +1239,9 @@ class AstralWindow:
         set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")
-        self.show_image_links(attempt["savi_references"], attempt["savi_attachments"])
+        references = (json.dumps(handoff_image_paths(attempt, include_context=True))
+                      if attempt["outcome"] == "handoff_recommended" else attempt["savi_references"])
+        self.show_image_links(references, attempt["savi_attachments"])
 
     def link_context_sources(self, summary, context):
         for tag in self.summary.tag_names():

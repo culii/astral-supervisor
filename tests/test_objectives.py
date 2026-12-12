@@ -126,7 +126,7 @@ class ObjectiveTests(unittest.TestCase):
             attempt = get_task(app, task_id).attempts[0]
             self.assertEqual(attempt["outcome"], "handoff_recommended")
             self.assertIsNone(attempt["requested_model"])
-            self.assertIn("@example/park", attempt["final_answer"])
+            self.assertEqual(attempt["savi_world"], "@example/park")
             self.assertIn("cooperative quest for two players", attempt["final_answer"])
             self.assertIn("Savi brief is ready to copy", updates[-1])
 
@@ -135,8 +135,10 @@ class ObjectiveTests(unittest.TestCase):
             app = Path(temp)
             task_id = objective(app, None, "Ask Savi to redesign the spawn area in @example/new",
                                 runner=self.fail, connection_context="@example/old")
-            brief = get_task(app, task_id).attempts[0]["final_answer"]
-            self.assertIn("Target world: @example/new", brief)
+            attempt = get_task(app, task_id).attempts[0]
+            brief = attempt["final_answer"]
+            self.assertEqual(attempt["savi_world"], "@example/new")
+            self.assertNotIn("Target world:", brief)
             self.assertNotIn("@example/old", brief)
 
     def test_linked_spawn_code_edit_stays_on_codex(self):
@@ -166,7 +168,8 @@ class ObjectiveTests(unittest.TestCase):
                 attempt = get_task(app, task_id).attempts[0]
                 first, second = attempt["final_answer"].split(PROMPT_SEPARATOR)
                 self.assertEqual(first.startswith("/lock-in "), remaining > 0)
-                self.assertIn("layout.png", first)
+                self.assertNotIn("layout.png", first)
+                self.assertIn("layout.png", attempt["savi_attachments"])
                 self.assertNotIn(str(app), attempt["final_answer"])
                 self.assertIn("first pass", second)
                 self.assertIn(f"reported {remaining}", attempt["diagnostic"])
@@ -187,7 +190,8 @@ class ObjectiveTests(unittest.TestCase):
             self.assertIn("edge of the waiting area", brief)
             self.assertIn("Player Mode checks", brief)
             path, = map(Path, json.loads(attempt["savi_references"]))
-            self.assertIn(path.name, brief)
+            self.assertNotIn(path.name, brief)
+            self.assertIn(path.name, attempt["savi_attachments"])
             self.assertEqual(path.parent.name, task_id)
             data = path.read_bytes()
             self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))

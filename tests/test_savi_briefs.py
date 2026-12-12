@@ -82,11 +82,11 @@ class SelfContainedBriefTests(unittest.TestCase):
             app = Path(folder)
             prompt = "/lock-in Target world: @example/mutant\nSavi, build the encounter."
             save_lock_in_balance(app, "example", 1)
-            self.assertEqual(available_prompt(app, prompt), prompt)
+            self.assertEqual(available_prompt(app, prompt), "/lock-in Savi, build the encounter.")
             save_lock_in_balance(app, "example", 0)
-            self.assertEqual(available_prompt(app, prompt), prompt.removeprefix("/lock-in "))
+            self.assertEqual(available_prompt(app, prompt), "Savi, build the encounter.")
             other = prompt.replace("@example/mutant", "@other/world")
-            self.assertEqual(available_prompt(app, other), other)
+            self.assertEqual(available_prompt(app, other), "/lock-in Savi, build the encounter.")
     def test_drafting_launch_failure_is_saved_as_failure_without_echoing_request(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)

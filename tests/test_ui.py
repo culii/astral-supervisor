@@ -560,7 +560,8 @@ class DesktopTests(unittest.TestCase):
                        (json.dumps(assignments), task_id))
         record_handoff(self.app, None, "Refine the arena", "Older workflow", other, lambda _: None)
         with closing(connect(self.app)) as db, db:
-            db.execute("UPDATE attempts SET savi_world=NULL, savi_references=NULL WHERE task_id<>?", (task_id,))
+            db.execute("UPDATE attempts SET savi_world=NULL, savi_references=NULL, final_answer=? WHERE task_id<>?",
+                       (f"Target world: {other}\n\nRefine the arena.", task_id))
         with patch("astral.spawn.spawn_directory", return_value=directory), patch(
             "astral.spawn.OfficialClient.identity", side_effect=AssertionError("Offline screen made a live check"),
         ):
@@ -584,7 +585,7 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("Source: Creator report", page.balance.get())
             self.assertIn(lock_in_balance(self.app, "creator").checked_at[:19].replace("T", " "), page.balance.get())
             self.assertIn(request, page.objective.get("1.0", "end"))
-            self.assertEqual(page.brief_status.get(), "Ready to copy")
+            self.assertEqual(page.brief_status.get(), "Draft ready to copy · Delivery unconfirmed")
             self.assertEqual(len(page.prompts), 2)
             self.assertFalse(page.prompts[0].startswith("/lock-in"))
             page.prompt_picker.current(1)
@@ -599,7 +600,7 @@ class DesktopTests(unittest.TestCase):
                 page.copy_prompt.invoke()
                 page.copy_prompt.invoke()
                 self.assertEqual([call.args[0] for call in copy.call_args_list], [page.prompts[1]] * 2)
-                self.assertEqual(page.brief_status.get(), "Ready to copy")
+                self.assertEqual(page.brief_status.get(), "Draft ready to copy · Delivery unconfirmed")
                 page.references.selection_set("0")
                 page.show_preview()
                 page.references.selection_set("1")

@@ -36,18 +36,6 @@ def assignment(path, plan):
             "purpose": CREDENTIAL.sub("[redacted]", plan["purpose"].strip())}
 
 
-def annotate_prompts(prompts, bindings):
-    prompts = list(prompts)
-    for binding in bindings:
-        filename = Path(binding["path"]).name
-        for number in binding["prompt_numbers"]:
-            prompts[number - 1] += (
-                f"\n\nAttach {filename} with prompt {number}. "
-                f"{binding['purpose']}"
-            )
-    return prompts
-
-
 def image_prompt_numbers(raw, path):
     if raw is None:
         return None

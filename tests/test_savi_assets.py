@@ -6,20 +6,54 @@ from unittest.mock import patch
 
 from astral.replay import continue_task
 from astral.runner import ProcessResult
-from astral.savi import PROMPT_SEPARATOR, record_handoff
+from astral.savi import PROMPT_SEPARATOR, handoff_image_paths, record_handoff
 from astral.savi_assets import image_assignment
 from astral.savi_image import ImageResult, write_flower_reference
 from astral.tasks import get_task
 
 
 class SaviAssetTests(unittest.TestCase):
+    def test_exactly_three_new_references_replace_the_previous_attachment_set(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            screenshot = app / "game.png"
+            screenshot.touch()
+            feedback = "Revise the Savi handoff. Generate exactly three new references."
+
+            def writer(root, prompt, output, timeout, **kwargs):
+                names = ("Workshop", "picker", "icons") if feedback in prompt else ("old Workshop",)
+                output.write_text(json.dumps({
+                    "prompts": ["Target world: @example/art\n\nUpdate the UI.\n\nAttach old.png with prompt 1. Old reference."],
+                    "image_prompts": [{"prompt": name, "prompt_numbers": [1], "purpose": f"Guide the {name}."}
+                                      for name in names],
+                    "input_images": [{"image_index": index, "prompt_numbers": [1], "purpose": "Prior reference."}
+                                     for index in range(1, len(kwargs["images"]) + 1)],
+                }), encoding="utf-8")
+                return ProcessResult(0)
+
+            with patch("astral.savi.generate_reference", return_value=True):
+                task = record_handoff(app, None, "Redesign the Workshop", "Fixture", "@example/art",
+                                      lambda _: None, writer=writer, images=(screenshot,))
+                # The image generator normally persists the PNG before returning success.
+                first = get_task(app, task).attempts[0]
+                for path in map(Path, handoff_image_paths(first)):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                continue_task(app, task, feedback, expected_attempt=1, savi_writer=writer)
+
+            revised = get_task(app, task).attempts[-1]
+            self.assertEqual(revised["final_answer"], "Update the UI.")
+            self.assertEqual([Path(path).name for path in handoff_image_paths(revised)],
+                             [f"savi-revised-2-{n}.png" for n in (1, 2, 3)])
+            self.assertEqual(image_assignment(revised["savi_attachments"], screenshot), "Context only")
+
     def test_visual_revision_generates_from_screenshot_and_keeps_approved_icon(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)
             screenshot = app / "game.png"
             screenshot.touch()
             feedback = ("Using the previously attached images of the current game, revise the handoff "
-                        "and generate new images for Savi that match the game's theme. Keep the power icons.")
+                        "because the concepts do not match the game’s theme. Keep the power icons.")
 
             def writer(root, prompt, output, timeout, **kwargs):
                 plans = [{"prompt": name, "prompt_numbers": [1], "purpose": f"Guide the {name}."}
@@ -48,10 +82,9 @@ class SaviAssetTests(unittest.TestCase):
                 self.assertEqual(generator.call_count, 3)
             first, revised = get_task(app, task).attempts
             self.assertEqual(revised["outcome"], "handoff_recommended")
-            self.assertIn("savi-revised-2-1.png", revised["final_answer"])
-            self.assertIn("savi-reference-2.png", revised["final_answer"])
-            self.assertNotIn("savi-reference-1.png", revised["final_answer"])
-            self.assertNotIn("game.png", revised["final_answer"])
+            self.assertEqual(revised["final_answer"], "Update the Workshop.")
+            self.assertEqual([Path(path).name for path in handoff_image_paths(revised)],
+                             ["savi-reference-2.png", "savi-revised-2-1.png"])
             self.assertIn(str(screenshot.resolve()), json.loads(revised["savi_references"]))
             self.assertEqual(image_assignment(revised["savi_attachments"], screenshot), "Context only")
             self.assertTrue(all(Path(path).is_file() for path in json.loads(first["savi_references"])))
@@ -81,7 +114,7 @@ class SaviAssetTests(unittest.TestCase):
                                   writer=writer, images=(app / "missing.png",))
             saved = get_task(app, task).attempts[-1]
             self.assertEqual(saved["outcome"], "handoff_recommended")
-            self.assertIn("Attach savi-reference-1.png", saved["final_answer"])
+            self.assertEqual(saved["final_answer"], "Redesign the Workshop using the concept.")
             self.assertEqual(len(json.loads(saved["savi_attachments"])), 1)
 
     def test_four_stage_brief_assigns_each_image_only_to_the_steps_using_it(self):
@@ -116,13 +149,9 @@ class SaviAssetTests(unittest.TestCase):
             self.assertEqual(len(prompts), 4)
             self.assertNotIn("Attach", prompts[0])
             self.assertNotIn("Attach", prompts[1])
-            self.assertIn("savi-reference-1.png with prompt 3", prompts[2])
-            self.assertNotIn("savi-reference-2.png", prompts[2])
-            self.assertIn("wider body", prompts[2])
-            self.assertIn("savi-reference-2.png with prompt 4", prompts[3])
-            self.assertNotIn("savi-reference-1.png", prompts[3])
-            self.assertIn("current-game.png with prompt 3", prompts[2])
-            self.assertIn("current-game.png with prompt 4", prompts[3])
+            self.assertEqual(prompts[2:], ["Build the persistent Stage 2 body.", "Upgrade Claw and Venom attacks."])
+            assignments = json.loads(saved["savi_attachments"])
+            self.assertEqual([item["prompt_numbers"] for item in assignments], [[3, 4], [3], [4]])
             self.assertEqual(image_assignment(saved["savi_attachments"], screenshot), "Prompt 3, 4")
             self.assertEqual(len(json.loads(saved["savi_attachments"])), 3)
 

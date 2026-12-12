@@ -14,7 +14,7 @@ from .spawn import CREDENTIAL, WORLD, saved_worlds
 from .storage import connect
 from .tasks import start_attempt, utc_now
 from .references import reference_context
-from .savi_assets import annotate_prompts, assignment, validate_assignments
+from .savi_assets import assignment, image_prompt_numbers, validate_assignments
 from .spawn_workspace import inspect_dev_checkout
 from .plan_workflow import begin_phase, brief_baseline, finish_brief
 from .plan_recovery import guarded_work
@@ -28,6 +28,8 @@ SUBSTANTIAL_BUILD = re.compile(
 
 
 PROMPT_SEPARATOR = "\n\n--- Next Savi prompt ---\n\n"
+FRESH_REFERENCES = re.compile(r"\bgenerate\s+(?:exactly\s+)?(?:(?:[1-3]|one|two|three)\s+)?new\b", re.I)
+EXACT_REFERENCE_COUNT = re.compile(r"\bgenerate exactly ([1-3]|one|two|three) new\b", re.I)
 PHASE_FORMAT = (
     'For example, "prompts": [{"phase":{"provides":["boss"]},"text":"Build the boss."},'
     '{"phase":{"requires":["boss"]},"text":"Test boss pacing."}]. '
@@ -186,7 +188,7 @@ def savi_route(request, connection_context, *, use_saved_world=False, project=No
     return route.reason if route.mode == "savi" else None
 
 
-def make_prompts(request, target, images, balance):
+def make_prompts(request, images, balance):
     request, _ = build_scope(request)
     domains = sum(bool(re.search(pattern, request, re.I)) for pattern in (
         r"\b(?:terrain|level design|map|lighting|art|assets|visuals)\b",
@@ -210,11 +212,7 @@ def make_prompts(request, target, images, balance):
         advice = (f"Consider one Lock In for this larger build. @{balance.account} last reported "
                   f"{balance.remaining} remaining. Confirm availability in Spawn before starting.")
 
-    references = ""
-    if images:
-        names = ", ".join(CREDENTIAL.sub("[redacted]", Path(image).name) for image in images)
-        references = (f"\n\nImage references to attach in chat: {names}. "
-                      "Use them to guide the requested visual changes and preserve the rest of the current world.")
+    references = "\n\nUse the supplied visual references to guide the changes." if images else ""
     if voxel_flower(request):
         location = "waiting area" if re.search(r"\bwaiting area\b", request, re.I) else None
         placement = ("Place it at the edge of the waiting area where it can be seen without narrowing the walkway."
@@ -224,12 +222,12 @@ def make_prompts(request, target, images, balance):
             "with two leaves, and a compact cluster of petals around a contrasting centre. Match the world's "
             f"existing voxel scale, palette and materials. {placement} Leave existing gameplay and props intact."
         )
-        objective = (f"Target world: {target}\n\nBuild\n{flower}\n\nPlacement and constraints from the creator\n"
+        objective = (f"Build\n{flower}\n\nPlacement and constraints from the creator\n"
                      f"{request}\n\nPlayer Mode checks\nWalk through the area along the usual route. Confirm the "
                      "flower is visible, has no floating blocks, and leaves movement and spawn paths clear. "
                      "Report where it was placed and what to inspect before publishing.")
         return (objective + references,), advice
-    objective = (f"Target world: {target}\n\nBuild objective\n{request or 'Confirm the desired build with the creator.'}"
+    objective = (f"Build objective\n{request or 'Confirm the desired build with the creator.'}"
                  "\n\nScope\nInspect the current dev build and matching assets. Implement the smallest change "
                  "that satisfies the objective and reuse established materials and mechanics.")
     if phased:
@@ -319,6 +317,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
     requires_later_prompt = bool(excluded_reference(request, exclusions))
     prior_by_path = {item["path"]: item["prompt_numbers"] for item in prior_assignments}
     input_paths = tuple(Path(path) for path in images if Path(path).is_file())
+    count_match = EXACT_REFERENCE_COUNT.search(feedback or "") if refresh_visuals else None
+    required_images = {"one": 1, "two": 2, "three": 3, "1": 1, "2": 2, "3": 3}
+    requested_total = required_images[count_match[1].lower()] if count_match else 0
     prompt = (
         "Write a ready-to-paste implementation brief addressed to Savi, the Spawn world builder. "
         "Do not edit files, call Spawn, or execute the objective. Turn the request into concrete deliverables, "
@@ -328,7 +329,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "the brief itself. Never ask Savi to read, follow, look up or update those documents, and omit their "
         "filenames, including design.md. State relevant gameplay numbers directly when they are known. "
         "If a value is unknown, mark it provisional or ask Savi to check the dev build. "
-        "Image filenames may identify images the creator will attach. "
+        "Write implementation instructions only. Omit target-world headers and image attachment instructions. "
+        "Earlier drafts are saved for context. Do not assume the creator sent them or that Savi acted on them. "
         "Work in dev and leave publishing to the creator. Describe Player Mode checks for the dev build after "
         "the relevant changes reach it. Saved handoffs are plans and do not establish that a feature exists. "
         "For multipart briefs, plan the phases before writing the prompts. Put each phase in its own prompt entry. "
@@ -367,7 +369,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "and orientation. Every image also needs prompt_numbers (a nonempty array of 1-based prompt numbers) "
         "and purpose (how Savi should use that image in those prompts). Generate an image only when it directly "
         "helps the assigned build step. For example a Stage 2 body reference belongs to the body-design prompt. "
-        "Astral inserts the actual filenames and attachment instructions into the assigned prompts. "
+        "Astral shows image filenames and prompt assignments beside the prompt. "
         "Do not invent filenames or tell the creator to attach every image to the first prompt. "
         "The prompt describes the art and subject. Choose a concrete camera angle and "
         "framing in viewpoint even when the creator gives no visual direction. Choose how the subject faces "
@@ -392,7 +394,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         "background context for Astral. Offline references also need prompt_numbers and purpose. "
         "For follow-ups that only change execution intensity or wording, keep prior assets and set "
         "image_prompts to []. Preserve useful deliverables from the previous brief while applying the correction. "
-        "Mention attaching the supplied concepts in the handoff only if relevant.\n\n"
+        "Describe how Savi should use the concepts when relevant.\n\n"
         + ("This is a visual revision. Treat creator screenshots as the source of truth for the game's style. "
            "Use those screenshots as context for generation only. Leave them out of input_images and "
            "do not tell Savi to attach or consult them. Describe the relevant visual traits in the brief. "
@@ -473,6 +475,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     validate_assignments(data, len(prompts), len(input_paths))
                     if refresh_visuals and not data.get("image_prompts"):
                         raise ValueError("Provide new image_prompts for the requested visual revision.")
+                    if requested_total and len(data["image_prompts"]) != requested_total:
+                        raise ValueError(f"Return exactly {requested_total} new image_prompts for this revision.")
                     if (len(prompts) > 1 and ("phases" in data or enforce_phases)) or phases not in (None, []):
                         validate_phase_order(phases, prompts, bool(dev_snapshot))
                     for field in ("image_prompts", "references", "input_images"):
@@ -566,14 +570,34 @@ def lock_in_choice(request, context, balance, proposed=None):
     return False, "A regular Savi prompt fits this focused change."
 
 
-def available_prompt(app, prompt):
-    world = WORLD.search(prompt)
+def clean_savi_prompt(prompt):
+    prompt = re.sub(r"(?im)^(\s*/lock-in\s+)?Target world: @[^\s]+\s*", r"\1", prompt)
+    return re.sub(r"(?im)\n*^(?:Attach [^\n]+ with prompt \d+\.[^\n]*|"
+                  r"Image references to attach in chat:[^\n]*)", "", prompt).strip()
+
+
+def available_prompt(app, prompt, target=None, feedback=None):
+    world = WORLD.search(target or prompt)
+    prompt = clean_savi_prompt(prompt)
+    if FRESH_REFERENCES.search(feedback or ""):
+        prompt = re.sub(r"(?i)\bthe attached (?:current.game )?screenshots and "
+                        r"((?:[1-3]|one|two|three) new references)\b", r"the \1", prompt)
     if world:
         creator = world[0][1:].split("/", 1)[0]
         balance = lock_in_balance(app, creator)
         if balance is not None and balance.remaining == 0:
             return re.sub(r"^\s*/lock-in\s+", "", prompt, flags=re.I)
     return prompt
+
+
+def handoff_image_paths(attempt, *, include_context=False):
+    paths = json.loads(attempt["savi_references"] or "[]")
+    if FRESH_REFERENCES.search(attempt["user_feedback"] or ""):
+        return tuple(path for path in paths if Path(path).name.startswith(("savi-revised-", "savi-reference-"))
+                     and Path(path).parent.name == f"attempt-{attempt['number']}"
+                     and image_prompt_numbers(attempt["savi_attachments"], path))
+    return tuple(path for path in paths
+                 if include_context or image_prompt_numbers(attempt["savi_attachments"], path) != [])
 
 
 @guarded_work
@@ -685,11 +709,15 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     generated_inputs = {Path(path).resolve() for path in images if Path(path).resolve().is_relative_to(reference_root)}
     visual_inputs = tuple(Path(path).resolve() for path in images
                           if Path(path).is_file() and Path(path).resolve() not in generated_inputs)
-    refresh_visuals = bool(generated_inputs and user_feedback and re.search(
-        r"\b(?:images?|references?|concepts?|screenshots?|visuals?|theme|style)\b", user_feedback, re.I
+    fresh_references = bool(FRESH_REFERENCES.search(user_feedback or ""))
+    refresh_visuals = fresh_references or bool(generated_inputs and user_feedback and re.search(
+        r"\b(?:images?|refs?|references?|concepts?|screenshots?|visuals?|theme|style)\b", user_feedback, re.I
     ) and re.search(
-        r"\b(?:generate new|mismatch|regenerate|redo|replace|redesign|off.theme|wrong|doesn.t match|don.t match|"
+        r"\b(?:mismatch|regenerate|redo|replace|redesign|off.theme|wrong|doesn.t match|don.t match|"
         r"didn.t match|do not match|does not match|did not match|too (?:bright|dark|cartoony))\b", user_feedback, re.I
+    ))
+    keep_prior_concept = not fresh_references and bool(re.search(
+        r"\b(?:keep|retain|reuse|like|liked)\b", user_feedback or "", re.I
     ))
     drafted = result = None
     dev_snapshot = None
@@ -713,7 +741,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         available_images = [path for path in images if Path(path).is_file()]
         for plan in drafted[4] or []:
             path = available_images[plan["image_index"] - 1]
-            if not refresh_visuals or Path(path).resolve() in generated_inputs:
+            if not refresh_visuals or (keep_prior_concept and Path(path).resolve() in generated_inputs):
                 bindings.append(assignment(path, plan))
         if not refresh_visuals and drafted[4] is None and len(drafted[0]) == prior_prompt_count:
             bindings.extend(item for item in prior_assignments if item["path"] in available_images)
@@ -765,13 +793,12 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if failures:
         reference_note += " " + " ".join(dict.fromkeys(failures))
     if drafted:
-        prompts = [f"Target world: {target}\n\n{item}" for item in drafted[0]]
-        prompts = annotate_prompts(prompts, bindings)
+        prompts = [clean_savi_prompt(item) for item in drafted[0]]
         advice = "Review the prepared prompts before pasting them into Savi."
     else:
         local_request = SOURCE_DEPENDENCY.sub("the design requirements below", SOURCE_FILE.sub(
             "the design requirements", request.replace(PROMPT_SEPARATOR, "\n\n")))
-        prompts, advice = make_prompts(local_request, target, images, balance)
+        prompts, advice = make_prompts(local_request, images, balance)
         if writer:
             advice = "Model drafting was unavailable or returned an invalid brief. Saved a basic local draft. " + advice
         notes = design_notes(documents)
@@ -812,7 +839,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             failure = f"Codex exited with code {result.exit_code} while drafting."
         diagnostic = "Savi brief generation failed. " + failure
         brief = diagnostic
-    elif refresh_visuals and not concepts:
+    elif refresh_visuals and isinstance(image_prompts, list) and len(concepts) != len(image_prompts):
         outcome = "brief_failed"
         diagnostic = "Savi visual revision failed. " + reference_note
         brief = diagnostic

@@ -1,7 +1,6 @@
 """Offline Spawn connections and saved Savi handoffs."""
 
 from collections import OrderedDict
-import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -11,7 +10,7 @@ from threading import Thread
 import tkinter as tk
 from tkinter import ttk
 
-from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, saved_handoffs
+from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_in_balance, saved_handoffs
 from .image_clipboard import open_image_preview, preview_image, windows_image
 from .spawn import CREDENTIAL, saved_links
 from .savi_assets import image_assignment, image_prompt_numbers
@@ -162,7 +161,7 @@ class SpawnPanel(ttk.Frame):
         handoff = self.handoff = self.handoffs.get(None if world == UNASSIGNED else world)
         self.attachments = handoff["savi_attachments"] if handoff else None
         ready = handoff is not None and handoff["outcome"] == "handoff_recommended"
-        self.brief_status.set("Ready to copy" if ready else
+        self.brief_status.set("Draft ready to copy · Delivery unconfirmed" if ready else
                              "Brief generation failed · Open originating attempt" if handoff else
                              "No prepared brief for this world.")
         self.set_text(self.objective, ("Objective: " + handoff["prompt"]) if handoff else "")
@@ -175,17 +174,16 @@ class SpawnPanel(ttk.Frame):
         else:
             self.prompt_picker.set("")
         self.show_prompt()
-        raw = handoff["savi_references"] if handoff else None
         try:
-            self.paths = [Path(path) for path in json.loads(raw) if isinstance(path, str)
-                          and path and not CREDENTIAL.search(path)] if raw else []
+            self.paths = [Path(path) for path in handoff_image_paths(handoff, include_context=True)
+                          if isinstance(path, str) and path and not CREDENTIAL.search(path)] if ready else []
         except (TypeError, ValueError):
             self.paths = []
         self.show_references()
 
     def show_prompt(self, _event=None):
         index = self.prompt_picker.current()
-        self.set_text(self.prompt, available_prompt(self.app, self.prompts[index]) if index >= 0 else "")
+        self.set_text(self.prompt, self.prompt_text(index) if index >= 0 else "")
         self.copy_prompt.configure(state="normal" if index >= 0 else "disabled")
         if _event is not None:
             for image_index, path in enumerate(self.paths):
@@ -197,7 +195,11 @@ class SpawnPanel(ttk.Frame):
     def copy_selected_prompt(self):
         index = self.prompt_picker.current()
         if index >= 0:
-            self.copy(available_prompt(self.app, self.prompts[index]), f"Savi prompt {index + 1} copied. Paste it in Savi chat.")
+            self.copy(self.prompt_text(index),
+                      f"Savi prompt {index + 1} copied. Paste it in Savi chat.")
+
+    def prompt_text(self, index):
+        return available_prompt(self.app, self.prompts[index], self.world.get(), self.handoff["user_feedback"])
 
     def show_references(self):
         previous = self.preview_path
