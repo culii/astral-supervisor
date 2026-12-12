@@ -97,7 +97,8 @@ def replay_barrier(history):
         return "Interrupted operation. Reconcile the working tree, dev and external effects before giving new instructions."
     if phase and phase.handoff and phase.handoff.baseline and phase.handoff.started is not None:
         return "Use Check dev again or Revise handoff in Your feedback."
-    if phase and phase.status == "ready" and history.attempts[-1]["diff"] and phase.kind != "brief":
+    if (phase and phase.status == "ready" and history.attempts[-1]["diff"] and phase.kind != "brief"
+            and not (plan.mission and phase.kind == "work" and not phase.attempts)):
         return "An edit was saved before review. Check the preserved diff before giving new instructions."
     if phase and phase.worker == "creator":
         return "Report the outstanding checks or describe a correction in feedback."
@@ -141,6 +142,8 @@ def saved_status(history):
     plan = history.plan
     phase = plan.current if plan else None
     lines = [f"Attempt {latest['number']} · {latest['objective_stage']} · {latest['outcome']}"]
+    if plan and plan.mission:
+        lines.append(plan.mission.focus)
     if plan and plan.signed_off:
         lines = ["Creator checks recorded."]
     elif latest["outcome"] == "handoff_recommended":

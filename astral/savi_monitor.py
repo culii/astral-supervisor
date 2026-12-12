@@ -249,6 +249,10 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
     history = get_task(app, task)
     if delivery.proof and not plan.direct_scope:
         _record_local(app, history, delivery)
+        if plan.mission:
+            from .mission import run_pending
+            return run_pending(app, task, runner=runner, notify=notify, on_started=on_started,
+                               savi_writer=savi_writer)
         return task
     context = {"baseline": h.baseline, "revision": ref.revision, "changed_files": delivery.files,
                "brief": brief["final_answer"], "assignments": h.prompts, "checks": h.checks,

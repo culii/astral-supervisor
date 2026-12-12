@@ -33,6 +33,7 @@ from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_synta
 from .plan_workflow import begin_phase, check_delivery, finish_phase, refine_scope, start_deployment
 from .plan_recovery import guarded_work
 from .plans import Evidence
+from .mission import INSPECT, new_mission, run_pending, verify_milestone
 from .progression import (APPROVAL, IMPLEMENT, ROUTINE, continuation_notice, coordinated, replay_barrier,
                           report, reusable_inspection)
 
@@ -74,7 +75,7 @@ def deploy_verified(db, app, workspace, paths, base, plan, number, diff, verifie
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
               connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=(),
               conversation="", documents="", reattempt=False, review_feedback=None, expected_attempt=None,
-              handoff_return=False, delivery=None):
+              handoff_return=False, delivery=None, mission=None, chained=False, mission_feedback=None):
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
@@ -88,6 +89,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                              savi_writer=savi_writer, documents=documents or reference_context(references))
     original_request = request
     work_route = project_work_route(app, project, request, connection_context)
+    documents = documents or reference_context(references)
+    if not task_id and work_route.mode != "read_only" and work_route.policy != "explicit":
+        mission = new_mission(request, documents)
+    if mission:
+        work_route = WorkRoute("direct", "Follow the production passes in the supplied design.", request,
+                               policy="mission")
     if work_route.mode == "mixed" and not connection_context:
         target_world = WORLD.search(original_request.lower())
         if target_world:
@@ -106,10 +113,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     verify_handoff_only = False
     after_build = False
     prior_deployment = ""
-    documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
-        if history and (resume or reattempt) and not delivery and (barrier := replay_barrier(history)):
+        if mission and (not history or history.attempts[-1]["number"] != expected_attempt):
+            raise ValueError("Refresh the latest production attempt before resuming.")
+        if history and (resume or reattempt) and not (delivery or mission) and (barrier := replay_barrier(history)):
             raise ValueError(barrier)
         if review_feedback is not None:
             from .replay import continue_block_reason
@@ -236,6 +244,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             work_route = replace(work_route, direct_scope=direct_scope, savi_scope=savi_scope)
     else:
         guidance = False
+    if mission:
+        request = original_request
+        after_build = False
+        work_route = WorkRoute("direct", mission.focus, request, policy="mission")
+        notify(mission.focus)
     full_scope = request
     pinned = None
     if handoff_return and plan and plan.current and (handoff := plan.current.handoff):
@@ -245,11 +258,13 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         request = work_route.direct_scope + (f"\nCurrent instruction: {review_feedback}" if feedback_is_approval else "")
     paused = implementation_paused(full_scope) or implementation_paused(request)
     allow_push = not NO_PUSH.search((original_request + "\n" + full_scope).replace("’", "'"))
+    if mission:
+        allow_push = allow_push and not NO_PUSH.search("\n".join(mission.instructions).replace("’", "'"))
     answer = work_route.action == "answer"
-    pair = PAIR.search(request.rsplit("\nUpdated scope: ", 1)[-1])
+    pair = None if mission else PAIR.search(request.rsplit("\nUpdated scope: ", 1)[-1])
     append = APPEND.fullmatch(request)
     files = FILE.findall(request)
-    relative = files[0] if len(files) == 1 else None
+    relative = files[0] if len(files) == 1 and not mission else None
     needs_workspace = not answer or relative or re.search(r"\b(this|our|repo|project|codebase)\b", request, re.I)
     if task_id and needs_workspace and Path(project).resolve() == Path(app).resolve() and (
             handoff_return or (plan and plan.world and plan.savi_scope) or after_build):
@@ -277,6 +292,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     linked_world = dev_world(app, workspace) if managed_world else None
     preflight_error = None
     workspace_evidence = None
+    if mission and (status(workspace) or (managed_world and not linked_world)
+                    or (task_id and plan.world and plan.world != linked_world)):
+        preflight_error = "Production stopped. Check the target world and reconcile local changes before continuing."
     if delivery:
         if (linked_world != delivery.ref.world or status(workspace)
                 or git(workspace, "rev-parse", "HEAD").decode().strip() != delivery.ref.revision):
@@ -284,7 +302,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         workspace_evidence = f"Stable dev revision {delivery.ref.revision} for {linked_world}."
         paused = paused or implementation_paused(plan.effective_objective)
         allow_push = allow_push and not NO_PUSH.search(plan.effective_objective.replace("’", "'"))
-    elif linked_world and not guidance and not paused and work_route.mode != "read_only":
+    elif linked_world and not guidance and not paused and work_route.mode != "read_only" and not preflight_error:
         notify("Checking editor access and refreshing the selected Spawn dev working copy…")
         try:
             workspace_evidence = refresh_world(app, workspace, **({"expected": pinned} if pinned else {}))
@@ -298,7 +316,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     inspection_checks = []
     multi_names = None
     multi_target = None
-    if (not handoff_return and (feedback_is_approval or (reattempt and prior_outcome == "stage_complete"))
+    if (not mission and not handoff_return and (feedback_is_approval or (reattempt and prior_outcome == "stage_complete"))
             and work_route.mode in ("direct", "mixed") and work_route.order != "savi_first"
             and not paused and reusable_inspection(history.attempts[-1])):
         prior = report(history.attempts[-1])
@@ -322,7 +340,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     trail_request = managed_world and (workspace / "trail.yml").is_file() and bool(
         re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
     )
-    local_spacing = (stage == "Inspect" and work_route.mode == "direct" and not handoff_return
+    local_spacing = (not mission and stage == "Inspect" and work_route.mode == "direct" and not handoff_return
                      and trail_request and not paused and
                      re.search(r"\b(?:gaps?|spacing|distance)\b", request, re.I) and
                      all((workspace / name).is_file() for name in ("walk.js", "match.yml")))
@@ -340,7 +358,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         if conversation:
             facts.append("Scoped project context supplied for inspection")
         work_route = replace(work_route, evidence=tuple(dict.fromkeys(facts)))
-    can_refine = (not handoff_return and not after_build and work_route.mode != "read_only"
+    can_refine = (not mission and not handoff_return and not after_build and work_route.mode != "read_only"
                   and work_route.policy not in ("explicit", "bounded"))
     reference = None
     # Inspect -> optional repair of a missing plan -> Edit -> Review.
@@ -396,9 +414,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                            (documents or None, task_id, number))
                 db.execute("UPDATE attempts SET request_text=?, conversation_context=? WHERE task_id=? AND number=?",
                            (request, conversation or None, task_id, number))
-                if review_feedback is not None and number == first:
+                if (review_feedback is not None or mission_feedback is not None) and number == first:
                     db.execute("UPDATE attempts SET user_feedback=? WHERE task_id=? AND number=?",
-                               (review_feedback, task_id, number))
+                               (mission_feedback or review_feedback, task_id, number))
                 if images:
                     db.execute("UPDATE attempts SET savi_references=? WHERE task_id=? AND number=?",
                                (json.dumps(list(map(str, images))), task_id, number))
@@ -410,6 +428,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 change = review_feedback if not (feedback_is_approval or guidance or handoff_return) else None
                 plan = begin_phase(db, task_id, number, work_route,
                                    feedback=change if number == first else None, guidance=guidance,
+                                   mission=mission if number == first else None,
                                    returning=handoff_return and number == first,
                                    dev_revision=deploy_base if number == first else None)
             if on_started:
@@ -431,6 +450,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             checks = [workspace_evidence] if workspace_evidence else []
             diff = final = result = next_stage = None
             findings = ""
+            planning_error = ""
             outcome = "needs_review"
             verified = "not run"
             deploy_file = None
@@ -438,6 +458,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             outstanding = []
             try:
                 prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}{conversation}"
+                if mission:
+                    prompt += plan.mission.prompt()
+                    if stage == "Inspect":
+                        prompt += INSPECT
                 prompt += ("\nStay within the creator's authorised objective. Never commit, deploy, publish live, "
                            "contact Savi or change permissions. Report external blockers to Astral.")
                 if stage == "Inspect" and repair:
@@ -498,6 +522,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                    "Report actual findings for the brief. Never claim Savi's portion is built or verified.")
                 elif stage == "Edit":
                     prompt += "\nThis is the implementation stage with workspace-write permissions. Apply the scoped edit now."
+                    if mission:
+                        prompt += ("\nComplete only the inspected slice. Describe later production work in findings. "
+                                   "Reserve remaining_work for incomplete parts of this specific edit. "
+                                   "Inspection findings and intended change:\n" + json.dumps(
+                                       [data["findings"], data["remaining_work"]]))
                     prompt += (" In remaining_work, list only unfinished implementation assigned to Astral. "
                                "Put manual and Player Mode checks in proposed_checks. If the agreed mixed workflow "
                                "needs a subsequent Savi build, use savi_followup as a concise string describing "
@@ -610,6 +639,15 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     raise ValueError(str(data.get("blocker") or findings)[:1000])
                 if data.get("scope_expansion") or data.get("requires_decision") or data.get("out_of_scope"):
                     question = question or EXPANSION_QUESTION
+                elif mission and stage == "Inspect" and question and not repair:
+                    # Reconsider routine questions once against the full design, without granting new authority.
+                    planning_error = question
+                    question = None
+                    data.pop("edit_plan", None)
+                    data.pop("layout_edits", None)
+                    data.pop("savi_followup", None)
+                    data.pop("milestone_complete", None)
+                    data["affected_files"] = []
                 if stage == "Inspect" and not handoff_return and not question:
                     proposed = inspected_route(work_route, data, full_scope, resources) if can_refine else work_route
                     future_checks = data.get("post_build_checks", [])
@@ -658,6 +696,25 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         outcome = "needs_clarification"
                         plan.current.evidence.append(Evidence(plan.version, number, "decision", question))
                         checks.append(question)
+                    elif mission and data.get("milestone_complete") is True:
+                        planning_error = "Invalid pass evidence"
+                        proof = verify_milestone(workspace, data, plan.mission)
+                        planning_error = ""
+                        checks.extend(proof)
+                        verified = " ".join(proof)
+                        outcome = "milestone_checked"
+                    elif mission and data.get("savi_followup") and not data.get("edit_plan"):
+                        scope = data["savi_followup"]
+                        if not isinstance(scope, str) or not scope.strip() or len(scope) > 8000 or status(workspace):
+                            raise ValueError("A scoped construction dependency and clean workspace are required.")
+                        next_savi_scope = scope.strip()
+                        if any(p.kind == "build" and p.deliverable == next_savi_scope and p.status == "completed"
+                               for p in plan.phases):
+                            raise ValueError("This construction was already checked. Review the remaining dependency.")
+                        plan.current.kind = "prepare"
+                        plan.current.checks = ["Inspect the dependency before delegation"]
+                        outcome = "preparation_complete"
+                        verified = "Inspected the construction dependency. Delivery remains pending."
                     elif work_route.mode == "read_only" and work_route.action != "verify":
                         outcome = "answered"
                         outstanding = []
@@ -699,7 +756,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         if outstanding:
                             checks.append("Acceptance checks requiring review: " + "; ".join(outstanding))
                     elif data.get("edit_plan") is not None:
+                        planning_error = "Invalid single-file patch"
                         prepared = prepare_plan(workspace, data["edit_plan"])
+                        planning_error = ""
                         if relative and relative != prepared.target.relative:
                             raise ValueError("The inspection patch targets a different file from the requested scope.")
                         edit_plan = data["edit_plan"]
@@ -720,16 +779,18 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         outcome = "preparation_complete"
                         verified = "read-only preparation checked; Savi build not performed or verified"
                         checks.append("Passed: preparation completed with a clean working tree. Only the construction scope will be handed to Savi.")
-                    elif (handoff_return or not verification_request(request)) and coordinated(data):
+                    elif (mission or handoff_return or not verification_request(request)) and coordinated(data):
                         if relative and re.search(r"\bonly\b", request, re.I):
                             raise ValueError("The proposed file set exceeds the requested single-file scope.")
+                        planning_error = "Unsupported coordinated edit"
                         multi_target = prepare_multi_edit(workspace, data["affected_files"])
+                        planning_error = ""
                         multi_names = list(multi_target.paths)
                         inspection_checks = data["proposed_checks"]
                         next_stage = "Edit"
                         reason = "Inspection named a bounded coordinated edit. Continuing with the writable worker."
                         checks.append("Validated the named tracked files for the coordinated edit.")
-                    elif (work_route.mode in ("direct", "mixed") and not handoff_return and not verification_request(request)
+                    elif mission or (work_route.mode in ("direct", "mixed") and not handoff_return and not verification_request(request)
                           and (routine or (len(data["affected_files"]) <= 1 and unfinished(data["remaining_work"])))):
                         if repair:
                             outcome = "blocked"
@@ -740,6 +801,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             repair = ("The creator already authorised this objective. Use the prior findings below. "
                                       "Supply the missing exact edit_plan or one specific blocker or design decision. "
                                       "Do not ask to proceed or repeat the inspection.\n" + json.dumps(findings[:2000]))
+                            if mission:
+                                repair = ("Your previous inspection did not advance the current production pass. "
+                                          "Use the entire supplied design to resolve routine choices. Return the "
+                                          "next concrete change or the required pass evidence. If blocked give "
+                                          "the specific missing dependency.\n" + json.dumps([findings[:2000], planning_error]))
                             next_stage, reason = "Inspect", "Complete the missing bounded plan once, read-only."
                             checks.append(reason)
                             plan.current.evidence.append(Evidence(plan.version, number, "planning_recovery", reason))
@@ -840,6 +906,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     h.message = str(error)
                 checks.append(str(error))
                 next_stage = None
+                if (mission and stage == "Inspect" and planning_error and not repair
+                        and isinstance(error, (ValueError, SyntaxError)) and not status(workspace)
+                        and head_tree(workspace) == inspection_tree):
+                    repair = ("The previous read-only proposal failed validation. Recheck the files and correct "
+                              "it or choose a different in-scope slice. Report a specific blocker if necessary.\n"
+                              + json.dumps([planning_error, str(error)[:600], findings[:1500]]))
+                    next_stage, reason = "Inspect", "Retry the invalid production proposal once before any edit."
+                    plan.current.evidence.append(Evidence(plan.version, number, "planning_recovery", reason))
             if next_stage and number == last_stage:
                 next_stage = None
                 outcome = "needs_review"
@@ -875,6 +949,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",
                                (work_route.saved(), task_id, number))
                 finish_phase(db, plan, number, outcome, verified, deployment=deployment,
+                             findings=findings,
                              local=bool(deploy_file and diff), outstanding=() if next_stage else outstanding,
                              followup=work_route if handoff_ready and next_savi_scope else None, guidance=guidance,
                              diagnostic=diagnostic, next_stage=next_stage)
@@ -900,6 +975,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                           context, notify, images=images, writer=savi_writer, task_id=task_id,
                                           documents=documents, conversation=preparation, on_started=on_started,
                                           work_route=work_route, preparation_attempt=number)
+                if plan.mission and not chained and (mission or handoff_return) and not guidance:
+                    return run_pending(app, task_id, runner=runner, notify=notify, on_started=on_started,
+                                       savi_writer=savi_writer)
                 return task_id
             stage = next_stage
 

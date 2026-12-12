@@ -13,6 +13,7 @@ from .presentation import DEV_CONFIRMATION, PLAYTEST
 from .routing import WorkRoute
 from .spawn import CREDENTIAL
 from .storage import connect
+from .mission import checkpoint
 
 
 def _route(plan, route):
@@ -53,7 +54,7 @@ def _start_scope(plan, route, stage, request, checks=()):
 
 
 def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, returning=False,
-                prepared=False, dev_revision=None):
+                prepared=False, dev_revision=None, mission=None):
     row = db.execute("""SELECT t.prompt,t.workspace,a.request_text,a.objective_stage,a.savi_world,a.user_feedback
                         FROM tasks t JOIN attempts a USING(task_id) WHERE task_id=? AND number=?""",
                      (task_id, number)).fetchone()
@@ -76,6 +77,11 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
             _handoff(plan, already_drafted=True)
         else:
             _start_scope(plan, route, stage, request)
+    elif mission:
+        if not plan.mission or not plan.current or plan.current.status != "ready":
+            plan.revise("Continue the full production mission")
+            _start_scope(plan, route, stage, mission.focus)
+        _route(plan, route)
     elif not guidance and not returning:
         current = plan.current
         if prepared:
@@ -88,6 +94,9 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
             checks = [check for p in plan.phases if p.kind == "playtest" and p.status == "pending"
                       for check in p.checks] if brief else []
             plan.revise(feedback or "Manual re-attempt of the saved request")
+            if not brief:
+                # A separate correction after final review or a changed scope starts its own plan.
+                plan.mission = None
             if feedback and not plan.effective_objective.endswith("\nUpdated scope: " + feedback):
                 plan.effective_objective += "\nUpdated scope: " + feedback
             if brief and feedback and feedback not in route.savi_scope:
@@ -98,6 +107,9 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
     if world and plan.world and plan.world.lower() != world.lower():
         raise ValueError("The selected world does not match this task plan.")
     plan.world = plan.world or world
+    if mission:
+        plan.mission = mission
+        plan.current.deliverable = mission.focus
     phase = plan.current or plan.phases[-1]
     if returning and phase.kind == "build" and report:
         phase.evidence.append(Evidence(plan.version, number, "creator_report", report))
@@ -179,6 +191,9 @@ def finish_brief(db, task, number, outcome, handoff, baseline):
             handoff.message = ("Share the brief and report the result manually. "
                                "No verified dev baseline is available for monitoring.")
         plan.current.handoff = handoff
+        if plan.mission:
+            plan.mission.routes.append(f"Attempt {number} · Savi brief · " + CREDENTIAL.sub(
+                "[redacted]", plan.savi_scope)[:350])
     save_plan(db, plan)
 
 
@@ -220,6 +235,8 @@ def check_delivery(plan, number, workspace, revision, files, proof=""):
         handoff.checked = revision
         handoff.message = "Construction checked" + (f" at {revision[:12]}." if revision else " locally.")
     plan.transition(plan.current, "completed", Evidence(plan.version, number, "delivery_checked", detail, revision))
+    if plan.mission:
+        plan.mission.routes.append(f"Attempt {number} · Savi delivery · {revision or 'local'} · " + detail[:500])
     plan.transition(plan.current, "running", Evidence(plan.version, number, "inspection_started"))
     return [detail, *checked]
 
@@ -264,7 +281,7 @@ def _pending_checks(plan, outstanding):
 
 
 def finish_phase(db, plan, number, outcome, verification, *, deployment=None, local=False,
-                 outstanding=(), followup=None, guidance=False, diagnostic="", next_stage=None):
+                 outstanding=(), followup=None, guidance=False, diagnostic="", next_stage=None, findings=""):
     phase = plan.current
     if guidance:
         # A read-only answer about existing work must not advance or replace it.
@@ -283,6 +300,9 @@ def finish_phase(db, plan, number, outcome, verification, *, deployment=None, lo
     elif outcome == "stage_complete":
         plan.transition(phase, "ready", Evidence(plan.version, number, "stage_checked",
                                                 f"{next_stage} next. {diagnostic}"))
+    elif outcome == "milestone_checked" and phase.kind == "work" and plan.mission:
+        plan.transition(phase, "completed", Evidence(plan.version, number, "milestone_checked",
+                                                    verification, phase.dev_revision))
     elif outcome == "answered" and phase.kind == "work":
         plan.transition(phase, "completed", Evidence(plan.version, number, "answer"))
     elif outcome == "preparation_complete":
@@ -304,6 +324,17 @@ def finish_phase(db, plan, number, outcome, verification, *, deployment=None, lo
                  else "failed" if verification == "failed" else "awaiting_creator_input")
         plan.transition(phase, state, Evidence(plan.version, number, "review_required",
                                              CREDENTIAL.sub("[redacted]", diagnostic or verification)[-1000:]))
+    if plan.mission and phase.status == "completed" and not plan.mission.done:
+        mission = plan.mission
+        mission.routes.append(f"Attempt {number} · {phase.kind} · {phase.dev_revision or 'local'} · "
+                              + CREDENTIAL.sub("[redacted]", findings or verification)[:240])
+        if plan.current and plan.current.worker == "creator":
+            outstanding = [*plan.current.checks, *outstanding]
+            plan.current.status = "superseded"
+        if not followup and not plan.current:
+            checkpoint(plan, number, outcome, findings, outstanding)
+            save_plan(db, plan)
+            return
     if followup and phase.status == "completed":
         # Freeze the first pass before adding a further construction dependency.
         save_plan(db, plan)
@@ -341,7 +372,7 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
         dependency = next(p for p in plan.phases if p.phase_id in phase.dependencies)
         if plan.world and phase.kind == "playtest":
             revision = plan.playtest_revision
-            if not revision or revision != dev_revision or dependency.kind not in ("verify", "deploy"):
+            if not revision or revision != dev_revision or dependency.kind not in ("verify", "deploy", "work"):
                 raise ValueError("Playtest evidence must match the confirmed dev revision.")
         elif dev_revision:
             raise ValueError("No dev revision is required for these checks.")
@@ -349,5 +380,7 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
         kind = "gameplay_checked" if phase.kind == "playtest" else "checks_reviewed"
         plan.transition(phase, "running")
         plan.transition(phase, "completed", Evidence(plan.version, dependency.attempts[-1], kind, detail, dev_revision))
+        if plan.mission and plan.mission.done:
+            plan.mission.pending.clear()
         save_plan(db, plan)
         return plan

@@ -7,6 +7,7 @@ import json
 from uuid import uuid4
 
 from .storage import connect
+from .mission import Mission
 
 
 TERMINAL = {"completed", "superseded"}
@@ -21,7 +22,7 @@ TRANSITIONS = {
 }
 # Only the supervisor can supply these results. A claim, report or draft cannot pass a build.
 ACCEPTANCE = {
-    "work": {"local_checks", "answer"},
+    "work": {"local_checks", "answer", "milestone_checked"},
     "prepare": {"preparation", "local_checks"},
     "brief": {"handoff_prepared"},
     "build": {"delivery_checked"},
@@ -109,6 +110,7 @@ class TaskPlan:
     routing_policy: str = "auto"
     routing_action: str = ""
     hold: str = ""
+    mission: Mission | None = None
 
     @property
     def current(self):
@@ -134,6 +136,9 @@ class TaskPlan:
         for phase in reversed(self.phases):
             if phase.status == "superseded":
                 continue
+            if self.mission and phase.kind == "work":
+                return next((e.dev_revision for e in reversed(phase.evidence)
+                             if e.kind == "milestone_checked"), None)
             if phase.kind in ("deploy", "build"):
                 return next((e.dev_revision for e in reversed(phase.evidence)
                              if e.kind in ("dev_deployed", "delivery_checked")), None)
@@ -165,6 +170,8 @@ class TaskPlan:
             return "creator", "Confirm the changes on Spawn dev before Player Mode testing."
         if phase.status == "running":
             return "astral", "Await the running attempt. Check its effects if interrupted."
+        if self.mission and phase.kind == "work" and phase.status == "ready" and not phase.attempts:
+            return "creator", "Production checkpoint saved. Reply Continue to resume."
         return phase.worker, phase.deliverable
 
     def validate(self):
@@ -284,6 +291,8 @@ def read_plan(db, task_id, version=None):
         return None
     version, reason, metadata = row
     plan = TaskPlan(task_id, **json.loads(metadata), version=version, reason=reason)
+    if plan.mission:
+        plan.mission = Mission(**plan.mission)
     phases = {key: Phase(phase_id=key, **json.loads(body)) for key, body in db.execute(
         "SELECT phase_id,definition FROM plan_phases WHERE task_id=? AND version=? ORDER BY position",
         (task_id, version))}
@@ -310,6 +319,8 @@ def describe_plan(plan, attempt):
     mode = plan.route.replace("_", "-")
     lines = [f"Current plan v{plan.version} · {mode} · {plan.routing_reason}",
              plan.effective_objective, plan.reason]
+    if plan.mission:
+        lines.append(plan.mission.summary())
     if plan.routing_order:
         lines.append("Dependency order · " + plan.routing_order.replace("_", " "))
     if plan.routing_evidence:

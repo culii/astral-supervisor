@@ -1,0 +1,246 @@
+"""Document-led autonomous production, with disposable repositories and fake workers."""
+
+import json
+from pathlib import Path
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from astral.edit import git
+from astral.mission import new_mission, pause_requested
+from astral.objectives import objective
+from astral.references import Reference, reference_context
+from astral.replay import continue_task, replay_task
+from astral.routing import WorkRoute
+from astral.runner import ProcessResult
+from astral.tasks import get_task
+
+
+REQUEST = ("Undertake an end-to-end production cycle using the attached Game Design Document. "
+           "You have creative and technical autonomy. Keep it private. Begin development.")
+DOCS = reference_context([Reference("mission.md", "# Production mission\n## 01 | Core economy\n"
+                                   "Ensure a recovery path.\n## 02 | Final regression\nCheck both routes."),
+                          Reference("GDD.md", "Keep shields intact.")])
+
+
+def answer(output, **fields):
+    report = dict(findings="Checked the current implementation", affected_files=["game.py"],
+                  remaining_work=[], proposed_checks=[])
+    output.write_text(json.dumps(dict(report, **fields)))
+    return ProcessResult(0)
+
+
+class MissionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app = Path(temp.name).resolve()
+        self.repo = self.app / "project"
+        self.repo.mkdir()
+        git(self.repo, "init")
+        (self.repo / "game.py").write_text("score = 0\n")
+        self.commit()
+        self.calls = []
+
+    def commit(self):
+        git(self.repo, "add", ".")
+        git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "Private fixture")
+
+    def audit(self, root, prompt, output, timeout, **kw):
+        self.assertIn("Keep shields intact.", prompt)
+        self.assertIn("Ensure a recovery path.", prompt)
+        self.assertIn("Keep it private.", prompt)
+        self.assertEqual(kw["sandbox"], "read-only")
+        self.calls.append(prompt)
+        step = 1 if '"focus": "Pass 1/2' in prompt else 2
+        return answer(output, milestone_complete=True, pass_number=step,
+                      findings=f"Checked pass {step} against game.py", proposed_checks=["Playtest on touch"])
+
+    def test_checks_continue_automatically_and_no_false_signoff(self):
+        task = objective(self.app, self.repo, REQUEST, self.audit, documents=DOCS)
+        saved = get_task(self.app, task)
+        self.assertEqual(len(saved.attempts), 2)
+        self.assertTrue(saved.plan.mission.done)
+        self.assertEqual(saved.plan.current.kind, "review")
+        self.assertEqual(saved.plan.current.checks, ["Playtest on touch"])
+        self.assertIn("Checked pass 1", self.calls[1])
+        continue_task(self.app, task, "continue", expected_attempt=2, runner=self.fail)
+        self.assertFalse(get_task(self.app, task).plan.signed_off)
+
+    def test_ten_pass_schedule_wins_over_numbered_design_chapters(self):
+        schedule = "# Production plan\n" + "\n".join(f"## {i:02} | Stage {i}" for i in range(1, 11))
+        docs = reference_context([Reference("design.md", "## 1. Genre\n## 2. Characters"),
+                                  Reference("plan.md", schedule)])
+        def inspect(root, prompt, output, timeout, **kwargs):
+            step = len(self.calls) + 1
+            self.assertIn(f'"focus": "Pass {step}/10', prompt)
+            self.assertIn("Characters", prompt)
+            self.calls.append(step)
+            return answer(output, pass_number=step, milestone_complete=True)
+        task = objective(self.app, self.repo, REQUEST, inspect, documents=docs)
+        saved = get_task(self.app, task)
+        self.assertEqual(self.calls, list(range(1, 11)))
+        self.assertTrue(saved.plan.mission.done)
+        self.assertIn("Stage 10", saved.plan.mission.summary())
+
+    def test_old_stalled_task_resumes_original_mission(self):
+        with patch("astral.objectives.new_mission", return_value=None), patch(
+                "astral.objectives.project_work_route", return_value=WorkRoute("direct", "Legacy", REQUEST)):
+            task = objective(self.app, self.repo, REQUEST, lambda r,p,o,t,**kw: answer(o), documents=DOCS)
+        old = get_task(self.app, task)
+        self.assertEqual(old.attempts[0]["outcome"], "needs_clarification")
+        continue_task(self.app, task, "continue with the workflow", expected_attempt=1, runner=self.audit)
+        saved = get_task(self.app, task)
+        self.assertEqual(dict(old.attempts[0]), dict(saved.attempts[0]))
+        self.assertTrue(saved.plan.mission.done)
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("Address only the latest instruction", self.calls[0])
+
+    def test_pause_between_steps_and_continue_from_saved_progress(self):
+        pause = Event()
+        token = pause_requested.set(pause)
+        def worker(*args, **kwargs):
+            pause.set()
+            return self.audit(*args, **kwargs)
+        try:
+            task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        finally:
+            pause_requested.reset(token)
+        plan = get_task(self.app, task).plan
+        self.assertEqual(len(plan.mission.reports), 1)
+        self.assertIn("Continue", plan.next_action[1])
+        continue_task(self.app, task, "pause", expected_attempt=1, runner=self.fail)
+        continue_task(self.app, task, "continue with the workflow", expected_attempt=1, runner=self.fail)
+        self.assertTrue(get_task(self.app, task).plan.hold)
+        continue_task(self.app, task, "resume task", expected_attempt=1, runner=self.fail)
+        continue_task(self.app, task, "continue", expected_attempt=1, runner=self.audit)
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(get_task(self.app, task).plan.mission.done)
+
+    def test_dirty_checkout_blocks_without_worker_then_saved_retry(self):
+        (self.repo / "game.py").write_text("score = 23\n")
+        task = objective(self.app, self.repo, REQUEST, self.fail, documents=DOCS)
+        self.assertEqual(get_task(self.app, task).plan.current.status, "blocked")
+        self.assertEqual((self.repo / "game.py").read_text(), "score = 23\n")
+        self.commit()
+        replay_task(self.app, task, objective_runner=self.audit)
+        self.assertTrue(get_task(self.app, task).plan.mission.done)
+
+    def test_exhausted_planning_recovery_stops_without_chaining(self):
+        task = objective(self.app, self.repo, REQUEST, lambda r,p,o,t,**kw: answer(o), documents=DOCS)
+        saved = get_task(self.app, task)
+        self.assertEqual(len(saved.attempts), 2)
+        self.assertEqual(saved.plan.current.status, "blocked")
+        self.assertFalse(saved.plan.mission.reports)
+
+    def test_recover_once_from_unhelpful_inspection(self):
+        def worker(root, prompt, output, timeout, **kw):
+            if "previous inspection did not advance" not in prompt and "Pass 1/2" in prompt.split('"all_passes"')[0]:
+                return answer(output, work_route={"requirements": []}, affected_files=[])
+            return self.audit(root, prompt, output, timeout, **kw)
+        task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        history = get_task(self.app, task)
+        self.assertEqual(len(history.attempts), 3)
+        self.assertTrue(history.plan.mission.done)
+
+    def test_approval_cannot_resolve_decision(self):
+        task = objective(self.app, self.repo, REQUEST, lambda r,p,o,t,**kw: answer(
+            o, requires_decision=True, clarification_question="Which save format is authorised?"), documents=DOCS)
+        continue_task(self.app, task, "continue", expected_attempt=1, runner=self.fail)
+        self.assertEqual(len(get_task(self.app, task).attempts), 1)
+        continue_task(self.app, task, "Keep the old format", expected_attempt=1, runner=self.audit)
+        self.assertIn("Keep the old format", self.calls[0])
+
+    def test_failed_evidence_and_explicit_restrictions(self):
+        for request in ("Only inspect. " + REQUEST, "Build a garden", "Plan only. " + REQUEST,
+                        "Use your own judgement to adjust the score label based on the GDD.",
+                        REQUEST + " Don't work autonomously.", REQUEST + " Wait for my approval."):
+            self.assertIsNone(new_mission(request, DOCS))
+        task = objective(self.app, self.repo, REQUEST, lambda r,p,o,t,**kw: answer(
+            o, milestone_complete=True, pass_number=1, affected_files=["unknown.py"]), documents=DOCS)
+        history = get_task(self.app, task)
+        self.assertFalse(history.plan.mission.reports)
+        self.assertEqual(len(history.attempts), 2)
+
+    def test_invalid_patch_can_be_replanned_without_writing(self):
+        def worker(root, prompt, output, timeout, **kw):
+            if '"focus": "Pass 1/2' in prompt and "failed validation" not in prompt:
+                return answer(output, edit_plan={"path": "game.py", "replacements": [
+                    {"before": "missing", "after": "replacement"}]})
+            return self.audit(root, prompt, output, timeout, **kw)
+        task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        self.assertTrue(get_task(self.app, task).plan.mission.done)
+        self.assertIn("does not match", self.calls[0])
+        self.assertEqual((self.repo / "game.py").read_text(), "score = 0\n")
+
+    def spawn_repo(self):
+        path = self.app / ".astral/worlds/fixture/test"
+        path.parent.mkdir(parents=True)
+        self.repo.rename(path)
+        self.repo = path
+        git(path, "remote", "add", "origin", "https://git.spawn.co/@fixture/test.git")
+        return path
+
+    def test_expired_connection_during_second_pass_resumes_same_pass(self):
+        path = self.spawn_repo()
+        with patch("astral.objectives.refresh_world", side_effect=[
+                "Fake dev verified", ValueError("Expired"), "Refreshed"]):
+            task = objective(self.app, path, REQUEST, self.audit, documents=DOCS)
+            saved = get_task(self.app, task)
+            self.assertEqual(len(saved.plan.mission.reports), 1)
+            self.assertEqual(saved.plan.current.status, "blocked")
+            continue_task(self.app, task, "continue", expected_attempt=2, runner=self.audit)
+            self.assertTrue(get_task(self.app, task).plan.mission.done)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_spawn_edit_rechecked_before_next_pass_then_one_final_playtest(self):
+        path = self.spawn_repo()
+        def worker(root, prompt, output, timeout, **kw):
+            if kw["sandbox"] == "workspace-write":
+                (root / "game.py").write_text("score = 1\n")
+                return answer(output, proposed_checks=["Check movement in Player Mode"])
+            if "score = 0" in (root / "game.py").read_text():
+                return answer(output, edit_plan={"path":"game.py", "replacements":[{"before":"0","after":"1"}]})
+            return self.audit(root, prompt, output, timeout, **kw)
+        def push(*args):
+            self.commit()
+            return "Spawn dev updated to abcdef123456."
+        with patch("astral.objectives.refresh_world", return_value="Fake dev verified"), patch(
+                "astral.objectives.send_to_dev", side_effect=push) as sent:
+            task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        history = get_task(self.app, task)
+        sent.assert_called_once()
+        self.assertTrue(history.plan.mission.done)
+        self.assertEqual(history.plan.current.kind, "playtest")
+        self.assertIn("Check movement in Player Mode", history.plan.current.checks)
+        self.assertEqual(history.plan.playtest_revision, git(path, "rev-parse", "HEAD").decode().strip())
+        self.assertEqual(len(history.attempts), 4)
+        continue_task(self.app, task, f"Sign off checks at {history.plan.playtest_revision}\n"
+                      "Movement passed\nTouch passed", expected_attempt=4, runner=self.fail)
+        signed = get_task(self.app, task).plan
+        self.assertTrue(signed.signed_off)
+        self.assertFalse(signed.mission.pending)
+
+    def test_handoff_report_and_verified_return_resume_the_design(self):
+        def writer(root, prompt, output, timeout, **kw):
+            output.write_text(json.dumps({"prompts":["Build the bridge."]}))
+            return ProcessResult(0)
+        task = objective(self.app, self.repo, REQUEST, lambda r,p,o,t,**kw: answer(
+            o, savi_followup="Build a bridge"), documents=DOCS, savi_writer=writer)
+        history = get_task(self.app, task)
+        self.assertEqual(history.plan.current.kind, "build")
+        continue_task(self.app, task, "Savi response: bridge ready", expected_attempt=2, runner=self.fail)
+        self.assertEqual(get_task(self.app, task).plan.current.kind, "build")
+        (self.repo / "bridge.py").write_text("bridge = True\n")
+        self.commit()
+        def inspector(root, prompt, output, timeout, **kw):
+            if "delivery_files" in prompt:
+                return answer(output, delivery_files=["bridge.py"], delivery_ready=True)
+            return self.audit(root, prompt, output, timeout, **kw)
+        continue_task(self.app, task, "Savi finished", expected_attempt=2, runner=inspector)
+        final = get_task(self.app, task)
+        self.assertTrue(final.plan.mission.done)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len([p for p in final.plan.phases if p.kind == "build"]), 1)

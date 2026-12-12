@@ -6,6 +6,7 @@ import re
 
 from .recall import select_evidence
 from .references import reference_context
+from .mission import CONTINUE
 from .spawn import WORLD
 from .progression import APPROVAL, HANDOFF_ACTION, STOP, delivery_report, status_question
 
@@ -57,7 +58,8 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
         app, project, world, request, follow_up=follow_up, reuse_reference=reuse_reference and not documents)
     # Resolve short replies before routing a new objective or inheriting a brief.
     # Only the selected project/world can supply an implicit task identity.
-    reply = (APPROVAL.fullmatch(request.strip()) or STOP.fullmatch(request.strip())
+    reply = (APPROVAL.fullmatch(request.strip()) or STOP.fullmatch(request.strip()) or CONTINUE.fullmatch(request.strip())
+             or re.match(r"^savi(?:'s|’s)? (?:response|reply)\s*:", request, re.I)
              or status_question(request) or delivery_report(request) or HANDOFF_ACTION.fullmatch(request.strip())
              or re.fullmatch(r"resume task[.! ]*", request, re.I))
     correction = re.match(r"^(?:instead\b|i meant\b|(?:also|actually)[, ]+(?:add|fix|change|remove|use)\b|"

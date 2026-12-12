@@ -144,6 +144,8 @@ def task_result(attempt):
     next_check = _next_check(fields)
     if outcome == "running":
         return "Astral is working on this task."
+    if outcome == "milestone_checked":
+        return "Production pass checked. " + detail
     if _field(attempt, "objective_stage") == "Savi verification":
         return "Checked the construction on Spawn dev. Creator playtesting is still pending."
     if outcome == "handoff_recommended":

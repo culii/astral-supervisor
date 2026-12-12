@@ -12,11 +12,13 @@ from .savi import record_handoff
 from .storage import connect, read_history
 from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_block_reason, start_attempt
 from .spawn import CREDENTIAL
+from .mission import CONTINUE, resume_mission
+from .planned_edit import implementation_paused
 from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
 from .plans import read_plan, save_plan
 from .progression import (APPROVAL, HANDOFF_ACTION, STOP, Information, continuation_notice, delivery_report,
-                          replay_barrier, saved_status, status_question)
+                          replay_barrier, report, saved_status, status_question)
 
 
 def continue_block_reason(history):
@@ -102,6 +104,36 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     barrier = replay_barrier(history)
     if revise and (not waiting or plan.hold or any(e.kind == "interrupted" for e in phase.evidence)):
         raise ValueError("Select an active handoff before revising.")
+    if not revise and not question and not delivery and not (images or documents):
+        continuing = CONTINUE.fullmatch(feedback)
+        if (continuing or (phase and phase.kind == "work" and plan.mission and not approval
+                           and phase.status in ("awaiting_creator_input", "blocked")
+                           and choose_work_route(feedback).mode != "read_only")):
+            mission = resume_mission(history, feedback)
+            if mission and not implementation_paused(feedback):
+                decision = next((e for e in reversed(phase.evidence) if e.kind == "decision"), None)
+                if continuing and decision:
+                    data = report(next(row for row in history.attempts if row["number"] == decision.attempt))
+                    if any(data.get(key) for key in ("requires_decision", "scope_expansion", "out_of_scope",
+                                                     "clarification_question")):
+                        notify(saved_status(history))
+                        return task_id
+                if not continuing or "tested" in feedback.lower():
+                    mission.instructions.append(feedback)
+                return objective(app, history.task["workspace"], history.task["prompt"], runner, notify, task_id,
+                                 plan.world, reattempt=True, expected_attempt=expected_attempt, mission=mission,
+                                 mission_feedback=feedback,
+                                 documents=history.attempts[0]["reference_context"], savi_writer=savi_writer,
+                                 on_started=on_started)
+            if continuing and plan and (plan.mission or waiting):
+                notify(saved_status(history))
+                return task_id
+    if (not revise and waiting and phase.handoff and not plan.hold and
+            re.match(r"^savi(?:'s|’s)? (?:response|reply)\s*:", feedback, re.I)):
+        from .savi_monitor import handoff_action
+        result = handoff_action(app, task_id, "note", phase_id=phase.phase_id, text=feedback)
+        notify(result)
+        return task_id
     if not revise and (notice := continuation_notice(history, feedback)):
         notify(notice)
         return task_id
@@ -239,6 +271,10 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
     selection = retry_model(override, latest["requested_model"], latest["number"])
     context = latest["savi_world"]
     plan = history.plan
+    if plan and plan.mission and plan.current and plan.current.kind == "work":
+        return continue_task(app, task_id, latest["creator_note"] or "continue",
+                             expected_attempt=latest["number"], runner=objective_runner,
+                             notify=notify, on_started=on_started, savi_writer=savi_writer)
     if plan and plan.current and plan.current.kind == "brief" and plan.current.status == "ready":
         # Interruption between successful preparation and the separate drafting attempt.
         try:

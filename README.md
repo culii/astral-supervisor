@@ -151,6 +151,18 @@ For example, to fix a sequence, write *“Build the rooms in prompt one. Create 
 
 Earlier attempts remain available. Select one to inspect **Attempt details**, **Worker output**, checks and diffs. Ordinary feedback cannot confirm a deployment or pass a check.
 
+### Autonomous production from a game design document
+
+Attach the GDD and production instructions. Give Astral explicit authority to implement the whole project, for example *“Build the full game from the attached GDD. Work autonomously through the production plan. Keep it private. Begin development.”* An attached document alone never grants that authority. Single changes, explicit worker assignments and read-only requests retain their usual workflows.
+
+Astral follows consecutive numbered Markdown headings such as **## 01 | Playable baseline** in the production instructions. Without a numbered schedule it uses four passes covering the baseline, implementation, integration and regression review. Each pass receives the original request, documents, saved decisions and progress. **Tasks → Final answer** shows the current pass, checked passes, work history and remaining checks.
+
+Astral chooses the next bounded change, checks it and deploys eligible edits to private Spawn dev using the existing workflow. It inspects the result again before moving on. A vague inspection or invalid proposal gets one read-only retry. An edit or a checked Savi delivery can satisfy part of a pass. To advance, the worker must report the current pass complete with findings, no remaining implementation and tracked files. Astral checks the paths and supported syntax. Design coverage still relies on the worker's judgement. These checks cannot establish gameplay quality or replace Player Mode.
+
+Routine file selection, tuning and sequencing stay with Astral. Manual checks accumulate for final review. You still send private Savi prompts and indicate when work starts. A pasted *“Savi response: …”* records a note. Verified construction resumes production automatically. Astral stops for unresolved decisions, unavailable capabilities or access, conflicting changes, failed checks and unconfirmed deployments. A local project with unpublished edits needs a clean checkout before another step. Astral never publishes live.
+
+Use **Pause after this step** to stop between operations. One run allows up to 60 further steps, each of which can include several model calls. To resume a checkpoint, or to pick up an older explicitly autonomous task stalled on a generic scope question, enter *“continue with the workflow”* in **Tasks → Your feedback → Continue task**. Astral reuses the saved documents and reassesses the project, keeping earlier attempts and verified work. Opening an old task alone never starts production.
+
 ### Execution plans
 
 **Tasks** shows the next action and who owns it. **Attempt details** includes the current plan, the phases linked to the selected attempt and outstanding checks. A bounded edit can use one phase across several worker calls. Mixed work can include preparation, a brief, Savi construction, inspection and integration, dev deployment and creator playtesting. Astral uses the existing route and inspection results to plan this work. Opening a plan makes no model calls.

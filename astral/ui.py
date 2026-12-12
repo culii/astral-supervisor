@@ -8,12 +8,13 @@ import sqlite3
 import subprocess
 import time
 from textwrap import shorten
-from threading import Thread
+from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, simpledialog, ttk
 import webbrowser
 
 from .codex_catalog import available_models, cached_models
+from .mission import pause_requested
 from .models import retry_model
 from .storage import active_world, list_tasks, requested_model_label
 from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
@@ -167,6 +168,8 @@ class AstralWindow:
         orchestrator.grid(row=0, column=1, padx=(36, 12))
         ttk.Label(orchestrator, text="Orchestrator", style="Chrome.TLabel").pack(side="left", padx=(0, 8))
         ttk.Label(header, text="Supervisor running", style="Badge.TLabel").grid(row=0, column=3)
+        self.pause_production = Event()
+        self.pause_button = ttk.Button(header, text="Pause after this step", command=self.pause_after_step)
 
         sidebar = ttk.Frame(root, style="Chrome.TFrame", padding=(10, 16), width=184)
         sidebar.grid(row=1, column=0, sticky="ns")
@@ -645,8 +648,14 @@ class AstralWindow:
         override = self.retry_override.get() or None
         self.start_worker("Re-attempting the saved request…", self.run_saved_task, task_id, override)
 
+    def pause_after_step(self):
+        self.pause_production.set()
+        self.pause_button.configure(state="disabled", text="Pausing after this step")
+
     def start_worker(self, status, operation, *args):
         self.active = True
+        self.pause_production.clear()
+        self.pause_button.configure(state="normal", text="Pause after this step")
         self.inline_reply = None
         self.route.set("Waiting for the next stage.")
         self.set_form_state("disabled")
@@ -901,6 +910,7 @@ class AstralWindow:
         return result
 
     def run_in_worker(self, operation, *args):
+        pause_requested.set(self.pause_production)
         try:
             task_id = operation(*args)
         except (ValueError, OSError, sqlite3.Error) as error:
@@ -996,8 +1006,12 @@ class AstralWindow:
                         self.objective_input.delete("1.0", "end")
                 elif event == "running":
                     self.refresh_after_worker(value)
+                    plan = get_task(self.app_root, value).plan
+                    if plan and plan.mission and not plan.mission.done:
+                        self.pause_button.grid(row=0, column=2, sticky="e", padx=8)
                 else:
                     self.active = False
+                    self.pause_button.grid_remove()
                     self.set_form_state("normal")
                     if event == "information":
                         self.refresh_history(keep_selection=True)
@@ -1056,6 +1070,8 @@ class AstralWindow:
                  "dev_push_failed": "Dev deployment failed"}.get(attempt["outcome"], "Task finished")
         if signed:
             title = "Task complete"
+        elif attempt["outcome"] == "milestone_checked" and phase and phase.worker == "creator":
+            title = "Production ready for final review"
         elif "Read-only review requested" in (attempt["diagnostic"] or ""):
             title = "Read-only review complete"
         ttk.Label(content, text=title, style="Heading.TLabel").pack(anchor="w")
@@ -1243,6 +1259,8 @@ class AstralWindow:
         if self.history.plan:
             owner, action = self.history.plan.next_action
             lines.append(f"Plan v{self.history.plan.version} · " + (f"{owner.title()} · " if owner else "") + action[:160])
+            if self.history.plan.mission:
+                lines.append(self.history.plan.mission.focus + " · See Final answer for progress and outstanding checks.")
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
         elif self.history.plan and self.history.plan.playtest_revision and any(
@@ -1363,7 +1381,10 @@ class AstralWindow:
         set_text(self.summary, summary)
         self.link_context_sources(summary, attempt["conversation_context"])
         answer = attempt["final_answer"]
-        set_text(self.answer, final_answer_text(attempt))
+        result = final_answer_text(attempt)
+        if self.history.plan and self.history.plan.mission and attempt["number"] == self.history.attempts[-1]["number"]:
+            result = result + "\n\n" + self.history.plan.mission.summary()
+        set_text(self.answer, result)
         self.answer.yview_moveto(0)
         set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
