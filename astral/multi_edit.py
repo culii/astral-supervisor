@@ -59,12 +59,14 @@ def verify_multi_edit(target):
 
 def check_multi_syntax(target, changed):
     results = []
+    performed = {"git diff", "git diff --check"}
     for name in sorted(changed):
         path = target_file(target.root, name)
         if not path.is_file():
             raise ValueError("A coordinated source file was removed. The workspace is preserved for review.")
-        checks, _ = syntax_checks(path, path.read_text(encoding="utf-8"))
+        checks, passed = syntax_checks(path, path.read_text(encoding="utf-8"))
+        performed.update(passed)
         results.extend(checks)
     git(target.root, "diff", "--check", "--")
     results.append("Passed: Git whitespace check.")
-    return results
+    return results, performed

@@ -33,6 +33,7 @@ from .presentation import DEV_CONFIRMATION, dev_confirmed, final_answer_text, pl
 from .memory_panel import MemoryPanel
 from .plan_recovery import recover_interrupted
 from .plans import describe_plan
+from .progression import Information
 
 
 BACKGROUND = "#0e1424"
@@ -139,6 +140,7 @@ class AstralWindow:
         self.retry_override = tk.StringVar(root)
         self.retry_info = tk.StringVar(root)
         self.feedback_drafts = {}
+        self.inline_reply = None
         self.feedback_images = {}
         self.feedback_task = None
         self.feedback_info = tk.StringVar(root)
@@ -563,7 +565,9 @@ class AstralWindow:
             self.started(saved_id)
         result = continue_task(self.app_root, task_id, feedback, expected_attempt=number, images=images,
                                runner=self.objective_runner, on_started=started, savi_writer=self.savi_writer,
-                               notify=lambda message: self.events.put(("stage", message)))
+                               notify=self.stage_update)
+        if self.inline_reply:
+            return self.inline_reply
         latest = get_task(self.app_root, task_id).attempts[-1]
         if latest["outcome"] == "handoff_recommended":
             self.events.put(("savi_brief", latest))
@@ -589,6 +593,7 @@ class AstralWindow:
 
     def start_worker(self, status, operation, *args):
         self.active = True
+        self.inline_reply = None
         self.route.set("Waiting for the next stage.")
         self.set_form_state("disabled")
         self.status.set(status)
@@ -597,10 +602,6 @@ class AstralWindow:
     def submit_objective(self):
         if self.active:
             return
-        self.savi_brief = ""
-        self.savi_prompt_index = 0
-        self.copy_brief.pack_forget()
-        self.copy_references.pack_forget()
         request = self.objective_input.get("1.0", "end-1c")
         try:
             join = self.spawn_paste if request == "Spawn invite ready" else parse_join(request)
@@ -623,7 +624,7 @@ class AstralWindow:
             self.workflow.set("Which game or room should a separate game-session task use?")
             return
         project = self.project.get()
-        self.savi_images = self.images
+        images = self.images
         references = self.references
         self.references = ()
         self.clear_images()
@@ -632,7 +633,7 @@ class AstralWindow:
         context = self.spawn_context if use_spawn or not project else None
         if use_spawn and (WORLD.search(request) or context):
             project = None
-        self.start_worker("Starting objective…", self.run_objective, project, request, self.savi_images, context, references)
+        self.start_worker("Starting objective…", self.run_objective, project, request, images, context, references)
 
     def attach_images(self):
         if self.active:
@@ -806,11 +807,23 @@ class AstralWindow:
         self.project.set("")
         self.show_target()
 
+    def stage_update(self, message):
+        if isinstance(message, Information):
+            self.inline_reply = message
+        else:
+            self.events.put(("stage", message))
+
     def run_objective(self, project, request, images=(), context=None, references=()):
+        def started(task_id):
+            self.events.put(("new_objective", images))
+            self.started(task_id)
+
         task_id = converse(self.app_root, project, request, self.objective_runner,
-                            notify=lambda message: self.events.put(("stage", message)),
+                            notify=self.stage_update,
                             task_id=self.pending_objective, connection_context=context, images=images,
-                            on_started=self.started, savi_writer=self.savi_writer, references=references)
+                            on_started=started, savi_writer=self.savi_writer, references=references)
+        if self.inline_reply:
+            return self.inline_reply
         history = get_task(self.app_root, task_id)
         latest = history.attempts[-1]
         if latest["outcome"] == "handoff_recommended":
@@ -841,7 +854,9 @@ class AstralWindow:
         except Exception:
             self.events.put(("error", "An unexpected error stopped the run. Check the saved task history."))
         else:
-            if task_id is not None:
+            if isinstance(task_id, Information):
+                self.events.put(("information", task_id))
+            elif task_id is not None:
                 self.events.put(("finished", task_id))
 
     def set_form_state(self, state: str):
@@ -870,6 +885,12 @@ class AstralWindow:
                         self.feedback_input.configure(state="normal")
                         self.feedback_input.delete("1.0", "end")
                         self.feedback_input.configure(state="disabled" if self.active else "normal")
+                elif event == "new_objective":
+                    self.savi_brief = ""
+                    self.savi_images = value
+                    self.savi_prompt_index = 0
+                    self.copy_brief.pack_forget()
+                    self.copy_references.pack_forget()
                 elif event == "savi_brief":
                     self.savi_brief = value["final_answer"]
                     self.savi_brief_world = value["savi_world"]
@@ -910,7 +931,13 @@ class AstralWindow:
                 else:
                     self.active = False
                     self.set_form_state("normal")
-                    if event == "error":
+                    if event == "information":
+                        self.refresh_history(keep_selection=True)
+                        self.workflow.set(value)
+                        self.status.set(value)
+                        if self.current_page == self.history_page:
+                            self.feedback_info.set(value)
+                    elif event == "error":
                         self.refresh_history()
                         self.route.set("Execution stopped. See the message below.")
                         self.status.set(value)
@@ -928,6 +955,18 @@ class AstralWindow:
         if not history:
             return
         attempt = history.attempts[-1]
+        phase = history.plan.current if history.plan else None
+        if attempt["outcome"] in ("stage_complete", "preparation_complete", "running") or (
+                phase and phase.status in ("ready", "running")):
+            return
+        if history.plan and any(e.kind == "question" and e.attempt == attempt["number"]
+                                for p in history.plan.phases for e in p.evidence):
+            return
+        signed = bool(history.plan and history.plan.signed_off)
+        milestone = (task_id, attempt["number"], signed)
+        if getattr(self, "last_milestone", None) == milestone:
+            return
+        self.last_milestone = milestone
         previous = getattr(self, "finish_notification", None)
         if previous is not None and previous.winfo_exists():
             previous.destroy()
@@ -943,8 +982,13 @@ class AstralWindow:
                  "blocked": "Task blocked",
                  "brief_failed": "Savi brief generation failed",
                  "dev_push_failed": "Dev deployment failed"}.get(attempt["outcome"], "Task finished")
+        if signed:
+            title = "Task complete"
+        elif "Read-only review requested" in (attempt["diagnostic"] or ""):
+            title = "Read-only review complete"
         ttk.Label(content, text=title, style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(content, text=task_result(attempt), wraplength=440, justify="left").pack(anchor="w", pady=(6, 10))
+        message = "Creator checks recorded. Plan complete." if signed else task_result(attempt)
+        ttk.Label(content, text=message, wraplength=440, justify="left").pack(anchor="w", pady=(6, 10))
 
         def open_result():
             notification.destroy()
@@ -1050,6 +1094,8 @@ class AstralWindow:
             completed = get_task(self.app_root, announced_task)
             latest = completed.attempts[-1]
             message = task_result(latest)
+            if completed.plan and completed.plan.signed_off:
+                message = "Creator checks recorded. Plan complete."
             self.status.set(f"Task · {latest['outcome']} — {message}")
             self.workflow.set(message)
 
@@ -1114,7 +1160,9 @@ class AstralWindow:
         attempts = self.history.attempts
         latest = attempts[-1]
         status = "Ready to copy" if latest["outcome"] == "handoff_recommended" else latest["outcome"]
-        lines = [task_result(latest), f"{status} · Attempt {latest['number']}"]
+        signed = bool(self.history.plan and self.history.plan.signed_off)
+        lines = (["Creator checks recorded. Plan complete."] if signed else
+                 [task_result(latest), f"{status} · Attempt {latest['number']}"])
         if latest["work_route"]:
             lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
         if self.history.plan:
@@ -1122,16 +1170,19 @@ class AstralWindow:
             lines.append(f"Plan v{self.history.plan.version} · " + (f"{owner.title()} · " if owner else "") + action[:160])
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
-        if latest["outcome"] in ("needs_review", "needs_clarification", "blocked") and continue_block_reason(self.history) is None:
+        if (latest["outcome"] in ("needs_review", "needs_clarification", "blocked")
+                and (not self.history.plan or self.history.plan.current) and continue_block_reason(self.history) is None):
             lines.append("Awaiting your input · Open the Your feedback tab below, then Continue task.")
         deployment = None
         for attempt in reversed(attempts):
+            if attempt["outcome"] == "dev_push_failed" or (attempt["diff"] and attempt["outcome"] == "blocked"):
+                break
             if (attempt["finished_at"] and attempt["diff"]
                     and attempt["outcome"] in ("success", "needs_review")):
                 match = DEV_CONFIRMATION.search(attempt["diagnostic"] or "")
                 if match:
                     deployment = (attempt["number"], *match.groups())
-                    break
+                break
         spawn_edit = (
             deployment or is_spawn_workspace(self.app_root, Path(task["workspace"]))
             or any(attempt["objective_stage"] in ("Trail spacing", "Spawn dev") for attempt in attempts)

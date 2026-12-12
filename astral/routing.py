@@ -206,7 +206,9 @@ def choose_work_route(request, context=None, *, bounded_edit=False, resources=No
     if question and not any(re.match(r"^(?:please )?(?:fix|build|create|change|implement|add|edit)\b", t)
                             for t in actions[1:]):
         return WorkRoute("read_only", "Answer the question without making changes.", request, action="answer")
-    restrictions = " ".join(t for _, t in clauses)
+    restrictions = "\n".join(t for _, t in clauses)
+    if re.match(r"^(?:please )?(?:publish|push|deploy|release)\b.{0,60}\blive\b", text):
+        return WorkRoute("read_only", "Live publication is reserved for the builder.", request, action="answer")
     if implementation_paused(restrictions):
         return WorkRoute("read_only", "The creator requested a review before edits.", request, action="review")
     if re.search(r"\b(?:without (?:changing|editing|modifying|making (?:any )?changes)|"
@@ -301,7 +303,7 @@ def route_report(app, catalog=()):
         f"Savi brief drafting\nCodex · {label(models[0])}. Savi implements after you copy the handoff. Local-only briefs use no model.",
         f"Reference-image generation\nCodex · {label(pick_model(catalog, 'visual'))} requests the built-in image tool. Image-call models and usage are recorded separately when reported.",
         "Requested model records Astral's choice. Reported model comes from the run. Unknown means no model evidence was returned; historical choices are never inferred from today's settings.",
-        "Shared code dependencies trigger supervisor review. Manual or Player Mode checks remain pending without another model call. Direct work is bounded to three stages per submission; mixed work can then prepare one scoped Savi handoff. A prepared handoff is not delivered or verified construction.",
+        "Shared code dependencies trigger supervisor review. Manual or Player Mode checks remain pending without another model call. Direct work allows inspection, one read-only planning recovery, an edit and review. Mixed work can then prepare one scoped Savi handoff. A prepared handoff is not delivered or verified construction.",
         "Signed-in Codex allowance is checked separately from tokens. At 40% or less in either reported window, automatic standard/deep routes use a focused model unless the supervisor model was explicitly set. If Codex reports ordinary usage unavailable, a new stage is blocked. Unknown allowance is never estimated.",
         "Explicit CLI model overrides win. Retry normally reuses its previous selection. Preferences apply to the next task/retry; running tasks keep their snapshot.",
         "No automatic Claude worker fallback or independent-review queue is enabled. A configured Claude supervisor handles inspection/review only.",

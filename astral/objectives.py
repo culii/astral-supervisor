@@ -9,7 +9,7 @@ import re
 import tempfile
 from uuid import uuid4
 
-from .edit import DIFF_FLAGS, git, git_paths, prepare_edit, status, target_file, verify_edit
+from .edit import DIFF_FLAGS, git, git_paths, head_tree, prepare_edit, status, target_file, verify_edit
 from .models import ModelSelection, objective_route
 from .runner import run_codex
 from .codex_catalog import available_models
@@ -28,17 +28,19 @@ from .routing import (WorkRoute, choose_work_route, delegated_split, project_wor
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
 from .effort import allowance_remaining, codex_effort, effort_reason
-from .presentation import DEV_CONFIRMATION, task_result
+from .presentation import DEV_CONFIRMATION, EXPANSION_QUESTION, PREPARATION_QUESTION, SCOPE_QUESTION, task_result
 from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_syntax
 from .plan_workflow import begin_phase, check_delivery, finish_phase, refine_scope, start_deployment
 from .plan_recovery import guarded_work
+from .plans import Evidence
+from .progression import (APPROVAL, IMPLEMENT, ROUTINE, continuation_notice, coordinated, replay_barrier,
+                          report, reusable_inspection)
 
 
 PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
 FILE = re.compile(r"[\w./-]+\.(?:md|txt|py|html|css|js|ts|tsx|jsx)\b", re.I)
 APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md|txt))\.?$", re.I)
-APPROVAL = re.compile(r"^\s*(?:(?:yes|sounds good)[, ]*)?(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|continue|looks good(?: go ahead)?|approved)[.! ]*$", re.I)
-IMPLEMENT = re.compile(r"\b(?:implement|apply|edit|fix|change|add|build|update|animate)\b", re.I)
+NO_PUSH = re.compile(r"\b(?:(?:don't|do not|never|no|without|avoid) (?:a )?(?:push|deploy)\w*|local[- ]only)\b", re.I)
 SAVI_FOLLOWUP = re.compile(r"^\s*Savi\s+(?:handoff(?:\s+\d+)?|follow.?up|pass)\s*[:–—-]\s*", re.I)
 MANUAL_CHECK = re.compile(r"^\s*(?:Player Mode\b|playtest\b|(?:manually\s+)?(?:test|verify|check|confirm)\b)", re.I)
 FORMAT = ('Return JSON with user_summary (one plain sentence, under 180 characters, with no code or filenames), '
@@ -46,6 +48,26 @@ FORMAT = ('Return JSON with user_summary (one plain sentence, under 180 characte
           '(arrays of strings). Put your answer or summary in findings. For standard checks '
           'use "git diff", "exact replacement", or "python syntax". Describe other checks in plain English.')
 STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
+
+
+def outstanding_checks(previous, data, remaining, performed):
+    return list(dict.fromkeys(item for item in [*previous, *data["proposed_checks"], *remaining]
+                              if item.strip() and item.strip().lower() not in performed))
+
+
+def unfinished(items):
+    return any(IMPLEMENT.search(item) and not MANUAL_CHECK.match(item) for item in items)
+
+
+def deploy_verified(db, app, workspace, paths, base, plan, number, diff, verified, outstanding):
+    start_deployment(db, plan, number, diff, verified, outstanding, eligible=bool(base))
+    if not base:
+        raise ValueError("No verified Spawn dev target for this local edit. Deployment skipped.")
+    message = send_to_dev(app, workspace, paths, diff, base)
+    match = DEV_CONFIRMATION.fullmatch(message or "")
+    if not match or (match[2] and match[2].lower() != f"https://www.spawn.co/{plan.world}@dev".lower()):
+        raise ValueError("Spawn dev did not confirm the expected world and revision.")
+    return message
 
 
 @guarded_work
@@ -56,6 +78,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     request = request.strip()
     if not request:
         raise ValueError("What would you like to build?")
+    if task_id and review_feedback is None and not (resume or reattempt or handoff_return):
+        from .replay import continue_task
+        history = get_task(app, task_id)
+        if not history:
+            raise ValueError("The saved task could not be found.")
+        return continue_task(app, task_id, request, expected_attempt=history.attempts[-1]["number"],
+                             runner=runner, notify=notify, on_started=on_started, images=images,
+                             savi_writer=savi_writer, documents=documents or reference_context(references))
     original_request = request
     work_route = project_work_route(app, project, request, connection_context)
     if work_route.mode == "mixed" and not connection_context:
@@ -72,7 +102,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                   writer=savi_writer, references=references, conversation=conversation,
                                   documents=documents, on_started=on_started, work_route=work_route)
     first = 1
-    clarification = None
     feedback_is_approval = False
     verify_handoff_only = False
     after_build = False
@@ -80,6 +109,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
+        if history and (resume or reattempt) and (barrier := replay_barrier(history)):
+            raise ValueError(barrier)
         if review_feedback is not None:
             from .replay import continue_block_reason
             blocked = None if reattempt and history else continue_block_reason(history)
@@ -87,6 +118,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 raise ValueError(blocked)
             if history.attempts[-1]["number"] != expected_attempt:
                 raise ValueError("This task has a newer attempt. Refresh it before continuing.")
+            if notice := continuation_notice(history, review_feedback):
+                notify(notice)
+                return task_id
         if reattempt and history and history.attempts[-1]["outcome"] == "running":
             raise ValueError("Another attempt for this task is already running.")
         prior_outcome = "blocked" if resume else "needs_clarification"
@@ -108,9 +142,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         except (ValueError, TypeError):
             pass
         plan = history.plan
-        if plan and plan.current:
+        if plan:
             work_route = WorkRoute.from_plan(plan)
             connection_context = plan.world or connection_context
+        if plan and plan.current:
             if plan.current.kind == "build" and (reattempt or resume) and review_feedback is None:
                 handoff_return = True
             after_build = (plan.current.kind in ("verify", "integrate", "review", "playtest", "deploy")
@@ -135,8 +170,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             request = plan.effective_objective if plan else history.task["prompt"]
             if after_build:
                 request = history.attempts[-1]["request_text"] or request
-        else:
-            clarification = request
     if review_feedback is not None or handoff_return:
         feedback_route = choose_work_route(review_feedback or "", connection_context)
         guidance = feedback_question(review_feedback or "")
@@ -161,10 +194,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                        f"Saved Astral scope: {deferred}\nSavi scope: {work_route.savi_scope}\n"
                        f"Creator feedback: {review_feedback or 'Reinspection requested'}")
             work_route = WorkRoute("direct", "Creator reported a Savi result. Verify dev before integrating.", request)
-            if Path(project).resolve() == Path(app).resolve():
-                if not connection_context or not WORLD.search(connection_context):
-                    raise ValueError("Select a target world for result verification first.")
-                project, connection_context = open_world(app, WORLD.search(connection_context)[0])
         elif feedback_route.mode == "read_only":
             # Questions and investigations must not supersede an outstanding delivery.
             guidance = bool(plan and plan.current and plan.current.kind == "build")
@@ -201,12 +230,19 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     full_scope = request
     if work_route.mode == "mixed":
         request = work_route.direct_scope + (f"\nCurrent instruction: {review_feedback}" if feedback_is_approval else "")
+    paused = implementation_paused(full_scope) or implementation_paused(request)
+    allow_push = not NO_PUSH.search((original_request + "\n" + full_scope).replace("’", "'"))
     answer = work_route.action == "answer"
-    pair = PAIR.search(request)
+    pair = PAIR.search(request.rsplit("\nUpdated scope: ", 1)[-1])
     append = APPEND.fullmatch(request)
     files = FILE.findall(request)
     relative = files[0] if len(files) == 1 else None
     needs_workspace = not answer or relative or re.search(r"\b(this|our|repo|project|codebase)\b", request, re.I)
+    if task_id and needs_workspace and Path(project).resolve() == Path(app).resolve() and (
+            handoff_return or (plan and plan.world and plan.savi_scope) or after_build):
+        if not connection_context or not WORLD.search(connection_context):
+            raise ValueError("Select a target world for result verification first.")
+        project, connection_context = open_world(app, WORLD.search(connection_context)[0])
     if (reattempt or review_feedback is not None) and not needs_workspace and Path(project or app).resolve() == Path(app).resolve():
         project = None
     if not project and needs_workspace:
@@ -227,7 +263,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     linked_world = dev_world(app, workspace) if managed_world else None
     preflight_error = None
     workspace_evidence = None
-    if linked_world and not guidance and work_route.mode != "read_only":
+    if linked_world and not guidance and not paused and work_route.mode != "read_only":
         notify("Checking editor access and refreshing the selected Spawn dev working copy…")
         try:
             workspace_evidence = refresh_world(app, workspace)
@@ -237,41 +273,36 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     supervisor, (everyday, _) = load_execution(app)
     task_id = task_id or uuid4().hex
     stage = "Inspect"
+    edit_plan = None
+    inspection_checks = []
     multi_names = None
     multi_target = None
-    if (not handoff_return and review_feedback is not None and feedback_is_approval and work_route.mode == "direct"
-            and not implementation_paused(request)):
-        try:
-            prior = json.loads(history.attempts[-1]["final_answer"] or "null")
-        except (ValueError, TypeError):
-            prior = None
-        if (isinstance(prior, dict) and isinstance(prior.get("affected_files"), list)
-                and 2 <= len(prior["affected_files"]) <= 4
-                and isinstance(prior.get("remaining_work"), list)
-                and any(isinstance(item, str) and IMPLEMENT.search(item)
-                        for item in prior["remaining_work"])):
+    if (not handoff_return and (feedback_is_approval or (reattempt and prior_outcome == "stage_complete"))
+            and work_route.mode in ("direct", "mixed") and work_route.order != "savi_first"
+            and not paused and reusable_inspection(history.attempts[-1])):
+        prior = report(history.attempts[-1])
+        edit_plan = prior.get("edit_plan")
+        if not edit_plan:
             multi_names = prior["affected_files"]
-            stage = "Edit"
+        inspection_checks = prior.get("proposed_checks") or []
+        stage = "Edit"
     if answer:
         stage = "Answer"
-    elif stage != "Edit" and work_route.mode == "direct" and not implementation_paused(request) and (append or (
+    elif stage != "Edit" and not handoff_return and work_route.mode == "direct" and not paused and (append or (
             relative and pair and request.lower().startswith(("replace ", "rename ", "change "))
             and not re.search(r"\b(?:also|across|investigate|refactor)\b", request, re.I))):
         stage = "Edit"
-    reason = {"Answer": "Information request.", "Edit": "Saved inspection supports a coordinated edit." if multi_names else "One named file and a literal replacement.",
+    reason = {"Answer": "Information request.", "Edit": "Saved inspection supports a bounded edit." if multi_names or edit_plan else "One named file and a literal replacement.",
               "Inspect": "Inspect the workspace to resolve the scope."}[stage]
     if direct_execution(request):
         reason = "Direct execution requested; Savi handoff bypassed. " + reason
     reason += f" Work route: {work_route.mode}. {work_route.reason}"
-    if clarification and work_route.mode != "mixed":
-        scope = history.plan.effective_objective if history.plan else history.task["prompt"]
-        request = f"{scope}\nClarification: {clarification}"
     deploy_base = git(workspace, "rev-parse", "HEAD").decode().strip() if workspace_evidence else None
     trail_request = managed_world and (workspace / "trail.yml").is_file() and bool(
         re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
     )
     local_spacing = (stage == "Inspect" and work_route.mode == "direct" and not handoff_return
-                     and trail_request and not implementation_paused(request) and
+                     and trail_request and not paused and
                      re.search(r"\b(?:gaps?|spacing|distance)\b", request, re.I) and
                      all((workspace / name).is_file() for name in ("walk.js", "match.yml")))
     if local_spacing:
@@ -291,10 +322,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     can_refine = (not handoff_return and not after_build and work_route.mode != "read_only"
                   and work_route.policy not in ("explicit", "bounded"))
     reference = None
-    last_stage = first + 2 if resume or reattempt or review_feedback is not None else 3
+    # Inspect -> optional repair of a missing plan -> Edit -> Review.
+    # No writable stage or external operation can use the recovery allowance.
+    last_stage = first + 3
+    repair = ""
+    inspection_tree = None
     consumers = set()
-    edit_plan = None
-    inspection_checks = []
     post_build_checks = []
     next_savi_scope = ""
     with closing(connect(app, create=True)) as db:
@@ -327,7 +360,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if number == 1:
                     db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
                                (task_id, str(workspace), original_request))
-                elif (clarification or resume or reattempt or review_feedback is not None) and number == first:
+                elif number == first:
                     db.execute("BEGIN IMMEDIATE")
                     latest = db.execute("SELECT number, outcome FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
                                         (task_id,)).fetchone()
@@ -353,7 +386,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if world:
                     db.execute("UPDATE attempts SET savi_world=? WHERE task_id=? AND number=?",
                                (world[0], task_id, number))
-                change = clarification or (review_feedback if not (feedback_is_approval or guidance or handoff_return) else None)
+                change = review_feedback if not (feedback_is_approval or guidance or handoff_return) else None
                 plan = begin_phase(db, task_id, number, work_route,
                                    feedback=change if number == first else None, guidance=guidance,
                                    returning=handoff_return and number == first,
@@ -365,12 +398,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     db.execute("""UPDATE attempts SET finished_at=?, outcome='blocked', diagnostic=?,
                                   verification='not run' WHERE task_id=? AND number=?""",
                                (utc_now(), preflight_error, task_id, number))
-                    finish_phase(db, plan, number, "blocked", "not run", guidance=guidance)
+                    finish_phase(db, plan, number, "blocked", "not run", guidance=guidance, diagnostic=preflight_error)
                 notify(preflight_error)
                 return task_id
             if local_spacing:
                 notify(f"{stage} · Local calculation\n{reason}")
-                finish_spacing(db, app, workspace, task_id, number, notify, deploy_base, plan)
+                finish_spacing(db, app, workspace, task_id, number, notify, deploy_base if allow_push else None, plan)
                 return task_id
             timeout = STAGE_TIMEOUTS[stage]
             notify(f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
@@ -384,6 +417,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             outstanding = []
             try:
                 prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}{conversation}"
+                prompt += ("\nStay within the creator's authorised objective. Never commit, deploy, publish live, "
+                           "contact Savi or change permissions. Report external blockers to Astral.")
+                if stage == "Inspect" and repair:
+                    prompt += "\n" + repair
                 if managed_world or world:
                     prompt += ("\nSpawn Player Mode runs on the remote dev build. The local checkout cannot be playtested. "
                                "Local edits, syntax checks, a refreshed checkout, and prepared Savi prompts do not prove "
@@ -397,6 +434,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if prior_deployment:
                         prompt += "\n" + prior_deployment
                 if stage == "Inspect":
+                    if not guidance and work_route.mode != "read_only":
+                        inspection_tree = head_tree(workspace)
                     if work_route.mode != "read_only" or work_route.action == "review":
                         prompt += "\n" + PLAN_FORMAT
                     if handoff_return:
@@ -448,6 +487,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if stage == "Inspect" and trail_request:
                     prompt += "\n" + spawn_layout.PLAN_PROMPT
                 if stage == "Edit":
+                    if inspection_tree and head_tree(workspace) != inspection_tree:
+                        outcome = "blocked"
+                        raise ValueError("The checked-out files changed since inspection. Review the new revision.")
                     if multi_names is not None:
                         multi_target = prepare_multi_edit(workspace, multi_names)
                         prompt += ("\nEdit only these approved existing files: " + json.dumps(multi_target.paths) +
@@ -455,6 +497,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                    "Report every changed file and any checks that still need Player Mode.")
                     elif edit_plan is not None:
                         planned = prepare_plan(workspace, edit_plan)
+                        if relative and relative != planned.target.relative:
+                            raise ValueError("The inspection patch targets a different file from the requested scope.")
                         target, path, before, expected = planned.target, planned.path, planned.before, planned.expected
                         relative = target.relative
                         prompt += "\nApply exactly this validated inspection patch:\n" + json.dumps(edit_plan)
@@ -522,7 +566,21 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if not isinstance(data.get(key), list) or not all(isinstance(v, str) for v in data[key]):
                         raise ValueError(f"Worker field {key} requires review.")
                 findings = data["findings"]
-                if stage == "Inspect" and not handoff_return and not data.get("clarification_question"):
+                if stage == "Inspect" and inspection_tree and head_tree(workspace) != inspection_tree:
+                    outcome = "blocked"
+                    raise ValueError("The working revision changed during inspection. Review the new revision.")
+                question = data.get("clarification_question")
+                if question and (not isinstance(question, str) or len(question) > 1000 or not question.strip()):
+                    raise ValueError("The inspection clarification question could not be read.")
+                routine = bool(question and ROUTINE.fullmatch(question.strip()))
+                if routine:
+                    question = None
+                if data.get("blocker") or data.get("blocked"):
+                    outcome = "blocked"
+                    raise ValueError(str(data.get("blocker") or findings)[:1000])
+                if data.get("scope_expansion") or data.get("requires_decision") or data.get("out_of_scope"):
+                    question = question or EXPANSION_QUESTION
+                if stage == "Inspect" and not handoff_return and not question:
                     proposed = inspected_route(work_route, data, full_scope, resources) if can_refine else work_route
                     future_checks = data.get("post_build_checks", [])
                     if not isinstance(future_checks, list) or len(future_checks) > 20 or any(
@@ -533,7 +591,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         work_route = proposed
                         notify(f"Inspection chose {work_route.label} · {work_route.reason}")
                         request = work_route.direct_scope if work_route.mode == "mixed" else full_scope
-                        pair = PAIR.search(request)
+                        pair = PAIR.search(request.rsplit("\nUpdated scope: ", 1)[-1])
                         append = APPEND.fullmatch(request)
                         scoped_files = FILE.findall(request)
                         relative = scoped_files[0] if len(scoped_files) == 1 else None
@@ -541,24 +599,26 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         refine_scope(plan, work_route, post_build_checks)
                 if stage == "Inspect":
                     outstanding = data["proposed_checks"] + data["remaining_work"]
-                if handoff_return and stage == "Inspect" and not data.get("clarification_question"):
+                if handoff_return and stage == "Inspect" and not question:
                     delivered = data.get("delivery_files", data["affected_files"])
                     if (data.get("delivery_ready", True) is not True or not isinstance(delivered, list)
                             or not all(isinstance(name, str) for name in delivered)):
                         raise ValueError("Savi delivery prerequisites still need verification.")
                     checks.extend(check_delivery(plan, number, workspace, deploy_base, delivered))
-                if stage == "Answer":
+                if question and stage in ("Edit", "Review"):
+                    outcome = "needs_clarification"
+                    plan.current.evidence.append(Evidence(plan.version, number, "decision", question))
+                    checks.append(question)
+                elif stage == "Answer":
                     outcome = "answered"
                 elif stage == "Inspect":
-                    if work_route.action == "review" or implementation_paused(request) or (
-                            not review_feedback and implementation_paused(original_request)):
+                    if work_route.action == "review" or paused:
                         outcome = "needs_clarification"
                         checks.append("Read-only review requested. Use Your feedback to answer or authorize implementation.")
-                    elif data.get("clarification_question"):
-                        question = data["clarification_question"]
-                        if not isinstance(question, str) or len(question) > 1000:
-                            raise ValueError("The inspection clarification question could not be read.")
+                        plan.current.evidence.append(Evidence(plan.version, number, "restriction", checks[-1]))
+                    elif question:
                         outcome = "needs_clarification"
+                        plan.current.evidence.append(Evidence(plan.version, number, "decision", question))
                         checks.append(question)
                     elif work_route.mode == "read_only" and work_route.action != "verify":
                         outcome = "answered"
@@ -574,25 +634,32 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         verified = "local layout checks passed; playtest pending"
                         checks.append("Applied the bounded horizontal trail edits. Protected pad approaches and landings stayed intact.")
                         deploy_file = "trail.yml"
-                    elif work_route.action != "verify" and not verify_handoff_only and pair and len(data["affected_files"]) == 1:
+                    elif (work_route.action != "verify" and not verify_handoff_only and pair
+                          and not data.get("edit_plan") and len(data["affected_files"]) == 1):
                         candidate = data["affected_files"][0]
                         if relative and candidate != relative:
                             raise ValueError("Inspection identified a different file. Review the scope.")
                         relative = candidate
+                        inspection_checks = data["proposed_checks"]
                         next_stage, reason = "Edit", "Inspection narrowed the objective to one literal change. Using the everyday route."
                     elif (work_route.action == "verify" or verify_handoff_only or
-                          (handoff_return and not data.get("edit_plan") and not data["remaining_work"])):
+                          (handoff_return and not data.get("edit_plan") and not unfinished(data["remaining_work"]))):
+                        if handoff_return and unfinished(data["remaining_work"]):
+                            raise ValueError("The delivery still needs implementation. Review the remaining scope.")
+                        performed = {"git diff"}
                         for name in data["affected_files"]:
                             candidate = target_file(workspace, name)
                             if candidate.is_file() and candidate.stat().st_size <= 512000:
-                                syntax, _ = syntax_checks(candidate, candidate.read_text(encoding="utf-8"))
+                                syntax, passed = syntax_checks(candidate, candidate.read_text(encoding="utf-8"))
+                                performed.update(passed)
                                 checks.extend(syntax)
                         diff = git(workspace, "diff", *DIFF_FLAGS, "--binary", "HEAD", "--").decode("utf-8", "replace")
                         verified = "local verification recorded; end-to-end acceptance not confirmed"
                         outcome = "needs_review"
                         checks.append("Passed: current Git diff collected. Handoff preparation and reported delivery alone do not confirm completion.")
-                        if data["proposed_checks"] or data["remaining_work"]:
-                            checks.append("Acceptance checks requiring review: " + "; ".join(data["proposed_checks"] + data["remaining_work"]))
+                        outstanding = outstanding_checks([], data, data["remaining_work"], performed)
+                        if outstanding:
+                            checks.append("Acceptance checks requiring review: " + "; ".join(outstanding))
                     elif data.get("edit_plan") is not None:
                         prepared = prepare_plan(workspace, data["edit_plan"])
                         if relative and relative != prepared.target.relative:
@@ -615,21 +682,34 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         outcome = "preparation_complete"
                         verified = "read-only preparation checked; Savi build not performed or verified"
                         checks.append("Passed: preparation completed with a clean working tree. Only the construction scope will be handed to Savi.")
-                    elif ((handoff_return or not verification_request(request))
-                          and 2 <= len(data["affected_files"]) <= 4
-                          and any(IMPLEMENT.search(item) for item in data["remaining_work"])):
+                    elif (handoff_return or not verification_request(request)) and coordinated(data):
+                        if relative and re.search(r"\bonly\b", request, re.I):
+                            raise ValueError("The proposed file set exceeds the requested single-file scope.")
                         multi_target = prepare_multi_edit(workspace, data["affected_files"])
                         multi_names = list(multi_target.paths)
                         inspection_checks = data["proposed_checks"]
                         next_stage = "Edit"
                         reason = "Inspection named a bounded coordinated edit. Continuing with the writable worker."
                         checks.append("Validated the named tracked files for the coordinated edit.")
+                    elif (work_route.mode in ("direct", "mixed") and not handoff_return and not verification_request(request)
+                          and (routine or (len(data["affected_files"]) <= 1 and unfinished(data["remaining_work"])))):
+                        if repair:
+                            outcome = "blocked"
+                            checks.append("Planning stopped after one recovery attempt. No bounded patch was supplied.")
+                        else:
+                            if status(workspace):
+                                raise ValueError("Working tree changed. Review the preserved files before continuing.")
+                            repair = ("The creator already authorised this objective. Use the prior findings below. "
+                                      "Supply the missing exact edit_plan or one specific blocker or design decision. "
+                                      "Do not ask to proceed or repeat the inspection.\n" + json.dumps(findings[:2000]))
+                            next_stage, reason = "Inspect", "Complete the missing bounded plan once, read-only."
+                            checks.append(reason)
+                            plan.current.evidence.append(Evidence(plan.version, number, "planning_recovery", reason))
                     else:
-                        if number == 1:
-                            outcome = "needs_clarification"
-                        checks.append("Inspection found no verified handoff or bounded edit to run. Review the findings for the next action."
-                                      if work_route.mode == "mixed" else
-                                      "Inspection found no executable edit. Use Your feedback to clarify the scope or ask for next steps.")
+                        outcome = "needs_clarification"
+                        question = PREPARATION_QUESTION if work_route.mode == "mixed" else SCOPE_QUESTION
+                        plan.current.evidence.append(Evidence(plan.version, number, "decision", question))
+                        checks.append(question)
                 elif stage == "Edit":
                     verified = "failed"
                     remaining_work = data["remaining_work"]
@@ -651,15 +731,15 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         if data["affected_files"] and not set(data["affected_files"]).issubset(set(multi_target.paths)):
                             raise ValueError("The worker reported a file outside the approved scope.")
                         checks.append("Passed: changes confined to the approved files and Git diff saved.")
-                        checks.extend(check_multi_syntax(multi_target, changed))
-                        pending = list(dict.fromkeys([*inspection_checks, *data["proposed_checks"], *remaining_work]))
-                        outstanding = pending
-                        if any(IMPLEMENT.search(item) and not MANUAL_CHECK.match(item) for item in remaining_work):
+                        syntax, performed = check_multi_syntax(multi_target, changed)
+                        checks.extend(syntax)
+                        outstanding = outstanding_checks(inspection_checks, data, remaining_work, performed)
+                        if unfinished(remaining_work):
                             outcome, verified = "needs_review", "implementation incomplete; local checks passed"
                             checks.append("The worker reported unfinished implementation. Review the preserved edit before deployment.")
-                        elif pending:
+                        elif outstanding:
                             outcome, verified = "needs_review", "local checks passed; outstanding checks need review"
-                            checks.append("Checks requiring review: " + "; ".join(pending))
+                            checks.append("Checks requiring review: " + "; ".join(outstanding))
                             deploy_file = tuple(sorted(changed))
                         else:
                             outcome, verified = "success", "passed"
@@ -672,27 +752,23 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         checks.append("Passed: exact replacement and single-file Git diff.")
                         consumers = set(data["affected_files"]) - {relative}
                         performed = {"git diff", "exact replacement"}
-                        if edit_plan is not None:
-                            syntax, performed_syntax = syntax_checks(path, expected)
-                            checks.extend(syntax)
-                            performed.update(performed_syntax)
-                        if path.suffix == ".py" and edit_plan is None:
-                            ast.parse(expected)
-                            checks.append(f"Passed: Python syntax in {relative}.")
-                            performed.update(("syntax", "python syntax"))
+                        syntax, performed_syntax = syntax_checks(path, expected)
+                        checks.extend(syntax)
+                        performed.update(performed_syntax)
                         if path.suffix in {".py", ".js", ".jsx", ".ts", ".tsx", ".css"}:
                             matches = git(workspace, "grep", "-l", "-z", "-w", "-F", "-e", path.stem,
                                           "--", "*.py", "*.js", "*.jsx", "*.ts", "*.tsx", "*.html", allowed=(0, 1))
                             consumers.update(git_paths(matches) - {relative})
-                        manual_checks = [check for check in dict.fromkeys([*inspection_checks, *data["proposed_checks"]])
-                                         if check.lower() not in performed]
-                        manual_checks.extend(remaining_work)
+                        manual_checks = outstanding_checks(inspection_checks, data, remaining_work, performed)
                         outstanding = manual_checks
-                        if consumers:
+                        if unfinished(remaining_work):
+                            outcome, verified = "needs_review", "implementation incomplete; local checks passed"
+                            checks.append("Unfinished implementation. The edit was preserved without deployment.")
+                        elif consumers:
                             verified = "targeted checks passed"
                             next_stage = "Review"
                             reason = "Shared dependencies or outstanding checks require supervisor review."
-                        elif remaining_work or manual_checks:
+                        elif manual_checks:
                             verified, outcome = "targeted checks passed; outstanding checks need review", "needs_review"
                             checks.append("Outstanding Player Mode or manual checks are listed without an extra model review.")
                             deploy_file = relative
@@ -711,17 +787,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         if dependency.suffix == ".py":
                             ast.parse(dependency.read_text(encoding="utf-8"))
                             checks.append(f"Passed: Python syntax in {name}.")
-                    if manual_checks:
-                        checks.append("Checks requiring review: " + ", ".join(manual_checks))
-                    outstanding = [*manual_checks, *data["remaining_work"], *data["proposed_checks"]]
-                    if consumers:
-                        outstanding.append("Review shared behavior before accepting the change.")
-                    if data["remaining_work"] or consumers or manual_checks:
-                        verified = "needs review"
-                        checks.append("Review shared behavior before accepting the change.")
+                    outstanding = outstanding_checks(manual_checks, data, data["remaining_work"], performed)
+                    if outstanding:
+                        verified = "local checks passed; outstanding checks need review"
+                        checks.append("Checks requiring review: " + "; ".join(outstanding))
                     else:
                         verified, outcome = "passed", "success"
-                    deploy_file = relative
+                    if not unfinished(data["remaining_work"]):
+                        deploy_file = relative
             except (ValueError, OSError, SyntaxError, RuntimeError) as error:
                 checks.append(str(error))
                 next_stage = None
@@ -731,18 +804,18 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 checks.append("Stage limit reached. Review the outstanding work.")
             if next_stage:
                 outcome = "stage_complete"
-            elif deploy_base and deploy_file:
-                start_deployment(db, plan, number, diff, verified, outstanding)
+            elif managed_world and deploy_file:
                 try:
-                    deployment = send_to_dev(app, workspace, deploy_file, diff, deploy_base)
+                    deployment = deploy_verified(db, app, workspace, deploy_file, deploy_base if allow_push else None,
+                                                 plan, number, diff, verified, outstanding)
                     checks.append(deployment)
                 except (ValueError, OSError) as error:
-                    outcome = "dev_push_failed"
-                    checks.append(str(error))
+                    outcome = "dev_push_failed" if deploy_base and allow_push else "needs_review"
+                    checks.append(str(error) if allow_push else "Local-only request. No dev deployment attempted.")
             if prior_deployment and outcome == "answered":
                 checks.append(prior_deployment)
             diagnostic = " ".join(checks) or selection.reason
-            handoff_ready = (not next_stage and
+            handoff_ready = (not next_stage and (not managed_world or not deploy_file or deployment) and
                              (outcome in ("success", "preparation_complete") or
                               (outcome == "needs_review" and deploy_file and diff)))
             if handoff_ready and next_savi_scope:
@@ -760,7 +833,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                (work_route.saved(), task_id, number))
                 finish_phase(db, plan, number, outcome, verified, deployment=deployment,
                              local=bool(deploy_file and diff), outstanding=() if next_stage else outstanding,
-                             followup=work_route if handoff_ready and next_savi_scope else None, guidance=guidance)
+                             followup=work_route if handoff_ready and next_savi_scope else None, guidance=guidance,
+                             diagnostic=diagnostic, next_stage=next_stage)
             if not next_stage:
                 notify(task_result({"outcome": outcome, "objective_stage": stage, "final_answer": final,
                                     "diagnostic": diagnostic, "diff": diff, "verification": verified,
@@ -803,19 +877,19 @@ def finish_spacing(db, app, workspace, task_id, number, notify, deploy_base, pla
                    "A normal-speed Player Mode playtest requires a confirmed Spawn dev deployment.")
     except (ValueError, OSError) as error:
         outcome, verification, message = "blocked", "not run", str(error)
-    if deploy_base and diff:
-        start_deployment(db, plan, number, diff, verification, ["Playtest the revised jumps in Player Mode"])
+    if diff:
         try:
-            deployment = send_to_dev(app, workspace, "trail.yml", diff, deploy_base)
+            deployment = deploy_verified(db, app, workspace, "trail.yml", deploy_base, plan, number, diff,
+                                         verification, ["Playtest the revised jumps in Player Mode"])
             message += " " + deployment
         except (ValueError, OSError) as error:
-            outcome = "dev_push_failed"
+            outcome = "dev_push_failed" if deploy_base else "needs_review"
             message += f" {error}"
     with db:
         db.execute("""UPDATE attempts SET outcome=?, finished_at=?, verification=?, diagnostic=?, diff=?
                    WHERE task_id=? AND number=?""",
                    (outcome, utc_now(), verification, message, diff, task_id, number))
-        finish_phase(db, plan, number, outcome, verification, deployment=deployment, local=bool(diff),
+        finish_phase(db, plan, number, outcome, verification, deployment=deployment, local=bool(diff), diagnostic=message,
                      outstanding=["Playtest the revised jumps in Player Mode"] if diff else [])
     notify(task_result({"outcome": outcome, "objective_stage": "Trail spacing", "final_answer": None,
                         "diagnostic": message, "diff": diff, "verification": verification,

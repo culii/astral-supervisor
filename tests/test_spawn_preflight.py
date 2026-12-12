@@ -157,7 +157,7 @@ class SpawnPreflightTests(unittest.TestCase):
                                               remaining_work=[], proposed_checks=[])))
             return ProcessResult(0)
         with patch("astral.spawn_layout.fetch_reference", return_value="COMPLETE REFERENCE fixture") as reference, patch(
-            "astral.objectives.send_to_dev", return_value="Spawn dev updated to fixture."
+            "astral.objectives.send_to_dev", return_value="Spawn dev updated to abcdef123456."
         ) as deploy:
             self.assertEqual(replay_task(Path(self.app), task, objective_runner=worker), task)
         self.assertEqual(calls, ["Inspect", "Edit"])

@@ -13,6 +13,9 @@ DEV_CONFIRMATION = re.compile(
 )
 PLAYTEST = re.compile(r"\b(?:Player Mode|play[ -]?test\w*|play through|in.game)\b", re.I)
 DEV_FIRST = "Confirm the changes are on Spawn dev before testing them in Player Mode."
+SCOPE_QUESTION = "What specific behaviour or file should change?"
+PREPARATION_QUESTION = "Which prerequisite should Astral complete before preparing the Savi brief?"
+EXPANSION_QUESTION = "Which of the proposed changes should be included?"
 
 
 def _field(attempt, name, default=None):
@@ -75,7 +78,8 @@ def spawn_result(attempt):
 
 
 def dev_confirmed(attempt):
-    return bool(DEV_CONFIRMATION.search(_field(attempt, "diagnostic") or ""))
+    return (_field(attempt, "outcome") in ("success", "needs_review", "answered")
+            and bool(DEV_CONFIRMATION.search(_field(attempt, "diagnostic") or "")))
 
 
 def playtest_pending(attempt):
@@ -135,6 +139,8 @@ def task_result(attempt):
     changed = bool(_field(attempt, "diff"))
     in_dev = dev_confirmed(attempt)
     spawn = spawn_result(attempt)
+    if spawn and not in_dev and (PLAYTEST.search(detail) or outcome == "dev_push_failed"):
+        detail = ""
     next_check = _next_check(fields)
     if outcome == "running":
         return "Astral is working on this task."
@@ -152,6 +158,10 @@ def task_result(attempt):
     if outcome == "blocked":
         finding = f"Found: {detail}\n" if detail else ""
         cause = diagnostic.lower()
+        if "execution interrupted" in cause:
+            return diagnostic
+        if "planning stopped after" in cause:
+            return "Astral could not produce a bounded patch after one retry. Provide a missing detail or a narrower scope."
         if "allowance" in cause or "quota" in cause:
             return finding + "Astral stopped because the signed-in model allowance is unavailable.\nNext: Retry after the allowance resets."
         if "sandbox" in cause or "approval" in cause or "runtime provisioning" in cause:
@@ -164,13 +174,17 @@ def task_result(attempt):
             return finding + "Astral found existing workspace changes and left them untouched.\nNext: " + action
         return finding + "Astral stopped before confirming the requested change. The workspace was preserved.\nNext: Resolve the saved blocker, then retry."
     if outcome == "needs_clarification":
+        if "Read-only review requested" in diagnostic:
+            return (detail + "\n" if detail else "") + "Read-only review complete. No changes were applied."
         question = plain_sentence(fields.get("clarification_question"), 180)
+        question = next((q for q in (EXPANSION_QUESTION, PREPARATION_QUESTION, SCOPE_QUESTION)
+                         if diagnostic.endswith(q)), question)
         finding = f"Found: {detail}\n" if detail and detail != question else ""
         return finding + (f"Question: {question}\n" if question else "Astral needs one detail to continue.\n") + "Next: Reply in Your feedback."
     if outcome == "dev_push_failed":
         finding = f"Changed: {detail}\n" if detail else ""
         checked = "Local checks passed" if verification and "pass" in verification else "Local check results are saved"
-        return finding + checked + ", but the change could not be confirmed in the dev world.\nNext: Retry the dev deployment after checking the connection."
+        return finding + checked + ". Spawn dev deployment failed or is unconfirmed.\nCompare the saved local change with dev before testing or retrying."
     if outcome == "preparation_complete":
         finding = f"Prepared: {detail}\n" if detail else ""
         return finding + "Astral completed its preparation. Savi's build and final checks are still pending."
@@ -210,6 +224,8 @@ def task_result(attempt):
             return result + "\nNext: " + (next_check or "Review the changed behavior before accepting it.")
         result = f"Found: {detail}\n" if detail else "Astral did not confirm a change.\n"
         action = _remaining_work(fields)
+        if _wait_for_dev(attempt, action):
+            return result + DEV_FIRST
         if action:
             result += "Still needed: " + action + "\n"
         return result + "Next: Continue this task when ready; no completed edit was recorded."

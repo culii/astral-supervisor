@@ -1,11 +1,13 @@
 """Bounded prior context for the selected world or local project."""
 
 import json
+from pathlib import Path
 import re
 
 from .recall import select_evidence
 from .references import reference_context
 from .spawn import WORLD
+from .progression import APPROVAL, STOP, delivery_report, status_question
 
 
 FOLLOW_UP = re.compile(
@@ -53,6 +55,27 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     documents = reference_context(references)
     previous, source, background = (None, None, "") if fresh else select_evidence(
         app, project, world, request, follow_up=follow_up, reuse_reference=reuse_reference and not documents)
+    # Resolve short replies before routing a new objective or inheriting a brief.
+    # Only the selected project/world can supply an implicit task identity.
+    reply = (APPROVAL.fullmatch(request.strip()) or STOP.fullmatch(request.strip())
+             or status_question(request) or delivery_report(request)
+             or re.fullmatch(r"resume task[.! ]*", request, re.I))
+    correction = re.match(r"^(?:instead\b|i meant\b|(?:also|actually)[, ]+(?:add|fix|change|remove|use)\b|"
+                          r"(?:change|make|update|fix) (?:it|that|this)\b)", request, re.I)
+    if not fresh and (task_id or reply or (previous and correction and previous["objective_stage"] != "Savi handoff")):
+        from .tasks import get_task
+        from .replay import continue_task
+        history = get_task(app, task_id or previous["task_id"]) if task_id or previous else None
+        if history and (task_id or reply or history.plan):
+            if task_id and (project or world) and (
+                    (world and (history.plan.world if history.plan else history.attempts[-1]["savi_world"]) != world)
+                    or (project and not world and str(Path(project).resolve()) != history.task["workspace"])):
+                raise ValueError("The pending task belongs to another target. Select its project or start a new task.")
+            return continue_task(app, history.task["task_id"], request, expected_attempt=history.attempts[-1]["number"],
+                                 images=images, runner=runner, notify=notify, on_started=on_started,
+                                 savi_writer=savi_writer, documents=documents)
+        if reply:
+            raise ValueError("Select the saved task in Tasks or choose its project or world first.")
     if not documents:
         if source:
             origin = f"task {source['task_id']} · attempt {source['number']}"
@@ -87,6 +110,7 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
             images=images, writer=savi_writer, task_id=previous["task_id"],
             documents=documents, conversation=background, on_started=on_started,
             work_route=handoff_route, inherit_image_assignments=reuse_images,
+            continuation_attempt=previous["number"],
         )
     return objective(app, project, request, runner, notify, task_id,
                      connection_context=world, references=references, images=images,

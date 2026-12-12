@@ -59,6 +59,8 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
                      (task_id, number)).fetchone()
     original, workspace, request, stage, world, report = row
     plan = read_plan(db, task_id)
+    if plan and plan.hold and not guidance:
+        raise ValueError("This task is paused. Use Resume task in feedback first.")
     brief = stage == "Savi handoff"
     if brief and (not route or not route.savi_scope):
         route = WorkRoute("savi", "Prepare the requested Savi handoff.", savi_scope=request)
@@ -79,6 +81,9 @@ def begin_phase(db, task_id, number, route, *, feedback=None, guidance=False, re
         if prepared:
             if not current or current.kind != "brief" or current.status != "ready":
                 raise ValueError("Preparation must be verified before drafting a handoff.")
+        elif brief and current and current.kind == "brief" and current.status == "failed" and not feedback:
+            # A manual drafting retry belongs to the same phase and budget.
+            pass
         elif feedback or brief or not current or current.kind in ("review", "playtest", "deploy", "brief"):
             checks = [check for p in plan.phases if p.kind == "playtest" and p.status == "pending"
                       for check in p.checks] if brief else []
@@ -214,7 +219,7 @@ def _complete_local(plan, number, verification):
     plan.transition(phase, "completed", Evidence(plan.version, number, "local_checks", verification))
 
 
-def start_deployment(db, plan, number, diff, verification, outstanding):
+def start_deployment(db, plan, number, diff, verification, outstanding, *, eligible=True):
     """Checkpoint local verification before the external action, even on process loss."""
     if not plan.current or plan.current.kind not in ("work", "prepare", "verify", "integrate"):
         raise ValueError("Deployment requires a verified local phase.")
@@ -222,12 +227,16 @@ def start_deployment(db, plan, number, diff, verification, outstanding):
     if index + 1 == len(plan.phases) or plan.phases[index + 1].kind != "deploy":
         plan.insert_after(plan.current, "deploy", "astral", "Deploy verified edits to dev", "Confirm the remote revision")
     _complete_local(plan, number, verification)
-    plan.transition(plan.current, "running", Evidence(plan.version, number, "deployment_started"))
+    event = "deployment_started" if eligible else "deployment_skipped"
+    plan.transition(plan.current, "running", Evidence(plan.version, number, event))
     if outstanding:
         _pending_checks(plan, outstanding)
     with db:
-        db.execute("""UPDATE attempts SET diff=?, verification=? WHERE task_id=? AND number=? AND outcome='running'""",
-                   (diff, verification, plan.task_id, number))
+        updated = db.execute("""UPDATE attempts SET diff=?, verification=?
+                                WHERE task_id=? AND number=? AND outcome='running'""",
+                             (diff, verification, plan.task_id, number)).rowcount
+        if not updated:
+            raise ValueError("The attempt lost its deployment claim.")
         save_plan(db, plan)
 
 
@@ -243,7 +252,7 @@ def _pending_checks(plan, outstanding):
 
 
 def finish_phase(db, plan, number, outcome, verification, *, deployment=None, local=False,
-                 outstanding=(), followup=None, guidance=False):
+                 outstanding=(), followup=None, guidance=False, diagnostic="", next_stage=None):
     phase = plan.current
     if guidance:
         # A read-only answer about existing work must not advance or replace it.
@@ -253,28 +262,36 @@ def finish_phase(db, plan, number, outcome, verification, *, deployment=None, lo
         raise ValueError("No matching running phase.")
     if phase.kind == "deploy":
         match = DEV_CONFIRMATION.fullmatch(deployment or "")
-        if deployment and deployment.startswith("Spawn dev updated to ") and outcome != "dev_push_failed":
+        if match and outcome != "dev_push_failed":
             plan.transition(phase, "completed", Evidence(plan.version, number, "dev_deployed",
-                                                        deployment, match[1] if match else None))
+                                                        deployment, match[1]))
         else:
-            plan.transition(phase, "blocked", Evidence(plan.version, number, "deployment_unconfirmed"))
+            plan.transition(phase, "blocked", Evidence(plan.version, number, "deployment_unconfirmed",
+                                                       CREDENTIAL.sub("[redacted]", diagnostic)[-500:]))
     elif outcome == "stage_complete":
-        plan.transition(phase, "ready", Evidence(plan.version, number, "stage_checked", verification))
+        plan.transition(phase, "ready", Evidence(plan.version, number, "stage_checked",
+                                                f"{next_stage} next. {diagnostic}"))
     elif outcome == "answered" and phase.kind == "work":
         plan.transition(phase, "completed", Evidence(plan.version, number, "answer"))
     elif outcome == "preparation_complete":
         plan.transition(phase, "completed", Evidence(plan.version, number, "preparation", verification))
     elif local:
         _complete_local(plan, number, verification)
-    elif phase.kind == "verify" and verification.startswith("local verification"):
-        if any(p.status == "pending" and p.kind == "deploy" for p in plan.phases):
-            plan.transition(phase, "awaiting_creator_input", Evidence(plan.version, number, "inspection", verification))
-        else:
-            plan.transition(phase, "completed", Evidence(plan.version, number, "inspection", verification))
+    elif phase.kind == "verify" and verification.startswith("local verification") and outcome == "needs_review":
+        # A conditional integration push is unnecessary if the checked delivery
+        # already satisfies the objective. Do not invent a deployment result.
+        for pending in plan.phases:
+            if pending.status == "pending" and pending.kind == "deploy":
+                pending.status = "superseded"
+                for later in plan.phases:
+                    if pending.phase_id in later.dependencies:
+                        later.dependencies = [phase.phase_id]
+        plan.transition(phase, "completed", Evidence(plan.version, number, "inspection", verification))
     else:
         state = ("blocked" if outcome in ("blocked", "dev_push_failed") or phase.kind == "build"
                  else "failed" if verification == "failed" else "awaiting_creator_input")
-        plan.transition(phase, state, Evidence(plan.version, number, "review_required", verification))
+        plan.transition(phase, state, Evidence(plan.version, number, "review_required",
+                                             CREDENTIAL.sub("[redacted]", diagnostic or verification)[-1000:]))
     if followup and phase.status == "completed":
         # Freeze the first pass before adding a further construction dependency.
         save_plan(db, plan)
@@ -299,7 +316,7 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
         db.execute("BEGIN IMMEDIATE")
         plan = read_plan(db, task_id)
         phase = plan.current if plan else None
-        if (not phase or phase.phase_id != phase_id or phase.kind not in ("playtest", "review")
+        if (not phase or plan.hold or phase.phase_id != phase_id or phase.kind not in ("playtest", "review")
                 or phase.status != "awaiting_creator_input"):
             raise ValueError("These checks are not ready for sign-off.")
         latest = db.execute("SELECT number,outcome FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
@@ -311,8 +328,7 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
             raise ValueError("Supply a passing observation for every outstanding check.")
         dependency = next(p for p in plan.phases if p.phase_id in phase.dependencies)
         if plan.world and phase.kind == "playtest":
-            revision = next((e.dev_revision for p in reversed(plan.phases) for e in reversed(p.evidence)
-                             if e.kind in ("dev_deployed", "delivery_checked")), None)
+            revision = plan.playtest_revision
             if not revision or revision != dev_revision or dependency.kind not in ("verify", "deploy"):
                 raise ValueError("Playtest evidence must match the confirmed dev revision.")
         elif dev_revision:

@@ -120,6 +120,12 @@ Earlier attempts remain available. Select one to inspect **Attempt details**, **
 
 **Tasks** shows the next action and who owns it. **Attempt details** includes the current plan, the phases linked to the selected attempt and outstanding checks. A bounded edit can use one phase across several worker calls. Mixed work can include preparation, a brief, Savi construction, inspection and integration, dev deployment and creator playtesting. Astral uses the existing route and inspection results to plan this work. Opening a plan makes no model calls.
 
+The original request authorises ordinary in-scope work. Astral continues through inspection, a bounded edit, applicable checks, shared-code review and eligible Spawn dev deployment. It prepares the next Savi brief when its prerequisites are complete. A missing patch can get one read-only planning retry. Astral stops for unresolved choices, missing information, expanded scope, conflicts or permission failures. It never publishes live.
+
+Use **Continue task** to ask *“What next?”* or *“How did it go?”* for a saved status update. These replies work with unpublished changes and leave the attempt history untouched. Short replies in Overview use the pending task or the most recent task in the selected project or world. Use **New task** to start fresh.
+
+*“Looks good”*, *“go ahead”* and *“continue”* cannot answer an open design question, report Savi delivery or sign off gameplay. A plan-only or inspect-only request stays read-only until you explicitly request implementation. Use *“pause”* or *“stop”* on a saved task to hold further work and *“Resume task”* to release the hold. Status updates appear inline without a new completion notification.
+
 After Savi finishes, use **Continue task** and describe the result, for example *“Savi finished the gate and added the scoring lane.”* Astral records the report separately from the brief and checks the delivered files before integration. A known baseline lets Astral compare the files with the earlier checkout. Without a baseline it can check the current files but cannot establish when they changed. A checked checkout does not establish that a push succeeded or that gameplay works.
 
 When the plan is waiting for creator checks, run them first. If all pass, copy the **Sign off checks** line from **Attempt details** into **Your feedback**, followed by one passing observation per check, in order. Choose **Continue task**. For example, a two-check playtest on a confirmed dev revision might read
@@ -132,7 +138,7 @@ Crossing twice awards the point only once.
 
 Use the revision shown for your task. This records creator sign-off against the checked attempt without launching another worker. If a check fails, describe the problem instead. Material corrections create a new plan version while retaining completed phases, earlier attempts and the reason for the change. **Save feedback** alone stores a note.
 
-On startup Astral marks work from a known exited process as blocked. If the process might still be active, the attempt stays running. Inspect the working tree, the dev revision and any external effects before manually retrying interrupted work. Opening the app never resumes edits, pushes or handoffs automatically.
+On startup Astral marks work from a known exited process as blocked. If the process might still be active, the attempt stays running. Astral blocks replay of an interrupted operation or unconfirmed deployment. Reconcile the working tree, the dev revision and any external effects before requesting further work. A saved local diff or a refreshed checkout cannot establish deployment. Opening the app never resumes edits, pushes or handoffs automatically.
 
 The local SQLite migration adds `task_plans`, `plan_phases` and `phase_evidence`. Existing history remains available without synthetic phases or verification. Python callers can use `get_task(app, task_id).plan` or `astral.plans.get_plan(app, task_id, version=None)`. These return `None` for tasks without a stored plan. The task's numbered attempts remain the source of worker output, checks and diffs.
 

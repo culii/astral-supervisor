@@ -11,11 +11,13 @@ import unittest
 from unittest.mock import patch
 
 from astral.edit import git
+from astral.conversation import converse
 from astral.memory import search_memory
 from astral.objectives import objective
 from astral.plan_recovery import recover_interrupted
 from astral.plan_workflow import record_checks
 from astral.plans import Evidence, get_plan
+from astral.progression import Information
 from astral.replay import continue_task, replay_task, save_task_feedback
 from astral.runner import ProcessResult
 from astral.storage import ATTEMPT_SCHEMA, DATABASE, TASK_SCHEMA, connect
@@ -89,6 +91,135 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(plan.current)
         self.assertEqual(plan.outstanding_checks, [])
 
+    def test_ordinary_approval_is_not_a_gate_and_shared_review_can_complete(self):
+        (self.repo / "player.py").write_text("import game\n")
+        self.commit("Consumer")
+
+        def worker(root, prompt, output, timeout, **options):
+            self.calls.append(prompt.split()[0])
+            if prompt.startswith("Inspect"):
+                return result(output, clarification_question="Should I apply the proposed fix?",
+                              edit_plan={"path": "game.py", "replacements": [{"before": "0", "after": "1"}]})
+            if prompt.startswith("Edit"):
+                (root / "game.py").write_text("score = 1\n")
+            return result(output, proposed_checks=["python syntax", "git diff"])
+
+        task = objective(self.app, self.repo, "Fix the scoring code", runner=worker)
+        history = get_task(self.app, task)
+        self.assertEqual(self.calls, ["Inspect", "Edit", "Review"])
+        self.assertIsNone(history.plan.current)
+        self.assertEqual(history.attempts[-1]["outcome"], "success")
+        for feedback in ("continue", "go ahead", "looks good", "How did it go?"):
+            self.assertEqual(converse(self.app, self.repo, feedback, self.fail, self.calls.append), task)
+            self.assertIn("Plan complete", self.calls[-1])
+        self.assertEqual(len(get_task(self.app, task).attempts), 3)
+
+    def test_one_actionable_question_survives_status_and_approval_until_answered(self):
+        question = "Should players start with one point or two?"
+        def worker(root, prompt, output, timeout, **options):
+            if "Start with one" not in prompt:
+                return result(output, clarification_question=question)
+            if prompt.startswith("Inspect"):
+                return result(output, edit_plan={"path": "game.py", "replacements": [{"before": "0", "after": "1"}]})
+            return self.worker(root, prompt, output, timeout, **options)
+
+        task = objective(self.app, self.repo, "Fix the initial score", worker)
+        original = get_task(self.app, task)
+        self.assertEqual(original.plan.next_action, ("creator", question))
+        for message in ("Continue", "Looks good", "What next?", "Go ahead"):
+            continue_task(self.app, task, message, expected_attempt=1, runner=self.fail, notify=self.calls.append)
+            self.assertIsInstance(self.calls[-1], Information)
+            self.assertEqual(self.calls[-1].count(question), 1)
+        self.assertEqual(original.plan, get_plan(self.app, task))
+        self.assertEqual(converse(self.app, self.repo, "Start with one", worker, self.calls.append, task_id=task), task)
+        updated = get_task(self.app, task)
+        self.assertEqual(updated.plan.version, 2)
+        self.assertIsNone(updated.plan.current)
+        self.assertEqual(dict(updated.attempts[0]), dict(original.attempts[0]))
+
+    def test_missing_patch_gets_one_read_only_recovery_then_stops(self):
+        def worker(root, prompt, output, timeout, **options):
+            self.calls.append(options["sandbox"])
+            return result(output, remaining_work=["Implement the score fix"], clarification_question="Should I proceed?")
+
+        task = objective(self.app, self.repo, "Fix the starting score", worker)
+        history = get_task(self.app, task)
+        self.assertEqual(self.calls, ["read-only", "read-only"])
+        self.assertEqual(history.plan.current.status, "blocked")
+        self.assertIn("planning_recovery", [e.kind for e in history.plan.current.evidence])
+        for _ in range(3):
+            continue_task(self.app, task, "continue", expected_attempt=2, runner=self.fail)
+        self.assertEqual(len(get_task(self.app, task).attempts), 2)
+
+    def test_pause_and_status_never_replace_the_handoff(self):
+        task = objective(self.app, self.repo, self.mixed, self.worker, savi_writer=self.writer)
+        db = self.app / DATABASE
+        before = db.read_bytes()
+        (self.repo / "game.py").write_text("unpublished")
+        with patch("astral.objectives.git", side_effect=AssertionError), patch(
+                "astral.objectives.refresh_world", side_effect=AssertionError):
+            for message in ("continue", "looks good", "what next?", "how did it go?", "Did it reach dev?"):
+                self.assertEqual(converse(self.app, self.repo, message, self.fail, self.calls.append,
+                                          savi_writer=self.fail), task)
+                self.assertIn("Share the brief", self.calls[-1])
+        self.assertEqual(before, db.read_bytes())
+        for message in ("pause", "Savi finished", "continue", "stop"):
+            continue_task(self.app, task, message, expected_attempt=2, runner=self.fail, savi_writer=self.fail)
+        self.assertTrue(get_plan(self.app, task).hold)
+        with self.assertRaisesRegex(ValueError, "paused"):
+            replay_task(self.app, task, objective_runner=self.fail, savi_writer=self.fail)
+        self.assertEqual(self.calls.count("draft"), 1)
+        self.assertEqual(len(get_task(self.app, task).attempts), 2)
+
+    def test_deployment_failure_preserves_local_success_and_never_prompts_for_testing(self):
+        self.managed()
+        self.deploy.side_effect = ValueError("Dev refused the push.")
+        def worker(root, prompt, output, timeout, **options):
+            (root / "game.py").write_text("score = 1\n")
+            return result(output, proposed_checks=["Playtest the new score in Player Mode"])
+        task = objective(self.app, self.repo, self.request, worker)
+        history = get_task(self.app, task)
+        self.assertEqual(history.attempts[-1]["outcome"], "dev_push_failed")
+        self.assertEqual(history.plan.phases[0].status, "completed")
+        self.assertEqual(history.plan.current.kind, "deploy")
+        self.assertIsNone(history.plan.playtest_revision)
+        for message in ("Can I playtest now?", "How did it go?", "continue"):
+            continue_task(self.app, task, message, expected_attempt=1, runner=self.fail, notify=self.calls.append)
+            self.assertIn("dev", self.calls[-1].lower())
+            self.assertNotIn("Playtest the new score", self.calls[-1])
+        with self.assertRaisesRegex(ValueError, "Reconcile"):
+            replay_task(self.app, task, objective_runner=self.fail)
+        self.deploy.assert_called_once()
+
+    def test_conditional_deploy_skipped_for_verified_delivery_without_edit(self):
+        self.managed()
+        task = objective(self.app, self.repo, "Savi build a gate then Astral integrate scoring", self.fail,
+                         connection_context="@owner/game", savi_writer=self.writer)
+        (self.repo / "gate.py").write_text("score = 1\n")
+        head = self.commit("Gate and score")
+        def inspect(root, prompt, output, timeout, **options):
+            self.assertEqual(options["sandbox"], "read-only")
+            return result(output, delivery_files=["gate.py"], findings="Scoring is already connected.")
+        continue_task(self.app, task, "Savi finished", expected_attempt=1, runner=inspect)
+        plan = get_plan(self.app, task)
+        self.assertEqual(plan.current.kind, "playtest")
+        self.assertEqual(plan.playtest_revision, head)
+        self.assertFalse(any(e.kind == "dev_deployed" for p in plan.phases for e in p.evidence))
+        self.deploy.assert_not_called()
+
+    def test_read_only_or_stop_cannot_be_overridden_by_a_worker(self):
+        self.managed()
+        def inspect(root, prompt, output, timeout, **options):
+            self.assertEqual(options["sandbox"], "read-only")
+            return result(output, edit_plan={"path": "game.py", "replacements": [{"before": "0", "after": "1"}]})
+        for directive in ("Plan only", "Only inspect", "Pause before editing", "Avoid making changes", "Stop"):
+            with self.subTest(directive=directive):
+                task = objective(self.app, self.repo, self.request + ". " + directive, inspect)
+                continue_task(self.app, task, "continue", expected_attempt=1, runner=self.fail)
+                self.assertEqual(len(get_task(self.app, task).attempts), 1)
+        self.deploy.assert_not_called()
+        self.assertEqual((self.repo / "game.py").read_text(), "score = 0\n")
+
     def test_mixed_reopen_block_unchanged_delivery_resume_and_sign_off(self):
         self.managed()
 
@@ -154,10 +285,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(get_plan(self.app, task).current.phase_id, before.current.phase_id)
         (self.repo / "game.py").write_text("score = 2\n")
         self.commit("Forest")
-        continue_task(self.app, task, "Savi finished.", expected_attempt=2, runner=self.worker, savi_writer=self.fail)
+        continue_task(self.app, task, "Savi finished.", expected_attempt=1, runner=self.worker, savi_writer=self.fail)
         plan = get_plan(self.app, task)
         self.assertEqual(plan.current.kind, "playtest")
-        self.assertEqual(self.calls, ["draft", "Answer", "Inspect"])
+        self.assertEqual(self.calls, ["draft", "Inspect"])
         self.assertEqual(plan.phases[2].evidence[-1].kind, "inspection")
         self.assertIsNone(plan.phases[1].dev_revision)
 
@@ -246,6 +377,9 @@ class PlanTests(unittest.TestCase):
         self.assertIn("+score = 1", history.attempts[0]["diff"])
         self.assertEqual(history.plan.phases[0].status, "completed")
         self.assertEqual((history.plan.current.kind, history.plan.current.status), ("deploy", "blocked"))
+        continue_task(self.app, ids[0], "continue", expected_attempt=1, runner=self.fail)
+        with self.assertRaisesRegex(ValueError, "Reconcile"):
+            replay_task(self.app, ids[0], objective_runner=self.fail)
         self.deploy.assert_called_once()
 
     def test_direct_feedback_expands_to_mixed_without_rewriting_prior_attempt(self):

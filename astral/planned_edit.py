@@ -22,7 +22,12 @@ PLAN_FORMAT = (
     "Supported files are .py, .js, .mjs, .cjs, .json, .md and .txt. "
     "Astral validates the patch and hands it to a writable worker automatically. "
     "Do not claim implementation is blocked merely because this inspection stage is read-only. "
-    "If a real user decision is needed, return a focused question in clarification_question and omit edit_plan. "
+    "The request authorises ordinary in-scope implementation, fixed checks and eligible Spawn dev deployment. "
+    "Do not seek approval for routine steps or a previously agreed approach. Respect all explicit restrictions. "
+    "If an important design choice, material scope expansion or missing information cannot be resolved "
+    "from the project, return one actionable clarification_question and omit edit_plan. "
+    "For a permission problem, unsafe operation or unresolved conflict return blocker with the reason. "
+    "Never publish live, run a push yourself or send a brief to Savi. "
     "For a coordinated change across 2-4 existing tracked source files, list all target paths in affected_files "
     "and describe the implementation in remaining_work. Astral will give those files to a writable worker "
     "and verify the resulting Git diff and syntax. Do not claim this scope is blocked by a one-file patch limit. "
@@ -34,9 +39,16 @@ PLAN_FORMAT = (
 def implementation_paused(request):
     # The newest task-specific feedback can authorize a previously read-only review.
     text = request.rsplit("\nUser feedback on attempt ", 1)[-1].lower().replace("’", "'")
+    text = re.split(r"\nupdated scope: (?=(?:yes[, ]+)?(?:please )?(?:now )?"
+                    r"(?:implement|apply|make the changes|edit)\b)", text)[-1]
     return bool(re.search(
-        r"\b(?:inspect|review|analyse|analyze|plan)\s+only\b"
-        r"|\b(?:do not|don't|never)\s+(?:edit\b|make\s+(?:any\s+)?changes\b|apply\s+(?:any\s+)?changes\b)"
+        r"\b(?:inspect|review|analyse|analyze|plan|planning|inspection)[ -]+only\b"
+        r"|\b(?:only|just)\s+(?:inspect|review|analyse|analyze|plan|investigate|prepare a plan)\b"
+        r"|\b(?:do not|don't|never)\s+(?:edit|implement|modify|change|proceed|continue|touch|write|"
+        r"(?:make|apply)\s+(?:any\s+)?changes)\b"
+        r"|\bavoid (?:editing|modifying|making changes|changes)\b"
+        r"|(?:^|[.,;!\n]\s*|\bthen\s+)(?:please )?(?:pause|stop)(?: here| for now)?(?:[.!,;]|$)"
+        r"|\b(?:pause|stop|wait) (?:before|after|for (?:me|my approval))\b"
         r"|\bask\s+(?:me\s+)?before\s+(?:editing|implementing|making changes)\b", text))
 
 

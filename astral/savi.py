@@ -722,7 +722,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                       WHERE task_id=? AND number=?""",
                    ("Codex" if writer else None, documents or None, request, conversation or None,
                     target if WORLD.fullmatch(target) else None, task_id, number))
-        begin_phase(db, task_id, number, work_route, feedback=user_feedback, prepared=bool(preparation_attempt))
+        # Overview revisions already carry the new request as their full brief.
+        # Preserve existing image assignments when only the text was revised.
+        revision = user_feedback or (request if continuation_attempt else None)
+        begin_phase(db, task_id, number, work_route, feedback=revision, prepared=bool(preparation_attempt))
     if on_started:
         on_started(task_id)
     artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"

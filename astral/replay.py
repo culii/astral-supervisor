@@ -14,6 +14,9 @@ from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_
 from .spawn import CREDENTIAL
 from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
+from .plans import read_plan, save_plan
+from .progression import (APPROVAL, STOP, Information, continuation_notice, delivery_report,
+                          replay_barrier, saved_status, status_question)
 
 
 def continue_block_reason(history):
@@ -22,15 +25,14 @@ def continue_block_reason(history):
     if any(attempt["outcome"] == "running" for attempt in history.attempts):
         return "Another attempt for this task is already running."
     latest = history.attempts[-1]
-    if latest["objective_stage"] == "Savi handoff":
+    if history.plan:
         return None
-    if (history.plan and history.plan.current and history.plan.current.worker == "creator"
-            and history.plan.current.status == "awaiting_creator_input"):
+    if latest["objective_stage"] == "Savi handoff":
         return None
     if (history.task["expect_file"] is not None
             or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing", "Spawn dev")):
         return "This saved workflow supports re-attempting, but cannot continue with review feedback."
-    if latest["outcome"] not in ("needs_review", "needs_clarification", "blocked", "answered"):
+    if latest["outcome"] not in ("needs_review", "needs_clarification", "blocked", "answered", "dev_push_failed"):
         return "This task is not awaiting review or clarification."
     return None
 
@@ -56,17 +58,61 @@ def save_task_feedback(app, task_id, number, feedback):
             raise ValueError("Select a finished attempt before saving feedback.")
 
 
+def _set_hold(app, task_id, expected_attempt, reason):
+    with closing(connect(app)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        latest = db.execute("SELECT number,outcome FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
+                            (task_id,)).fetchone()
+        if latest["number"] != expected_attempt or latest["outcome"] == "running":
+            raise ValueError("Refresh this task before changing its pause state.")
+        plan = read_plan(db, task_id)
+        if plan and plan.current:
+            plan.hold = reason
+            save_plan(db, plan)
+
+
 def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner=run_codex,
-                  notify=lambda message: None, on_started=None, savi_writer=None):
+                  notify=lambda message: None, on_started=None, savi_writer=None, documents=""):
     """Resume the selected saved objective with explicit feedback, never new-task routing."""
     history = get_task(app, task_id)
-    blocked = continue_block_reason(history)
-    if blocked:
-        raise ValueError(blocked)
+    if not history:
+        raise ValueError(continue_block_reason(history))
     latest = history.attempts[-1]
     if latest["number"] != expected_attempt:
         raise ValueError("This task has a newer attempt. Refresh it before continuing.")
     feedback = clean_feedback(feedback)
+    plan = history.plan
+    phase = plan.current if plan else None
+    if status_question(feedback):
+        notify(saved_status(history))
+        return task_id
+    blocked = continue_block_reason(history)
+    if blocked:
+        raise ValueError(blocked)
+    if STOP.fullmatch(feedback) or re.fullmatch(r"resume task[.! ]*", feedback, re.I):
+        pause = bool(STOP.fullmatch(feedback))
+        _set_hold(app, task_id, expected_attempt, feedback if pause else "")
+        notify(Information("Paused. Reply with Resume task when ready." if pause and phase else
+                           saved_status(get_task(app, task_id))))
+        return task_id
+    question = feedback_question(feedback)
+    approval = APPROVAL.fullmatch(feedback)
+    waiting = phase and phase.kind == "build"
+    delivery = delivery_report(feedback) and not question
+    barrier = replay_barrier(history)
+    if notice := continuation_notice(history, feedback):
+        notify(notice)
+        return task_id
+    if approval and phase and phase.kind == "brief" and phase.status == "ready":
+        return replay_task(app, task_id, objective_runner=runner, savi_writer=savi_writer,
+                           notify=notify, on_started=on_started)
+    if delivery and not waiting and not (not plan and latest["outcome"] == "handoff_recommended"):
+        notify(saved_status(history))
+        return task_id
+    if (not images and not documents and not question and not delivery
+            and latest["user_feedback"] == feedback and not approval):
+        notify(saved_status(history))
+        return task_id
     new_images = tuple(Path(path).resolve() for path in images)
     if any(not path.is_file() for path in new_images):
         raise ValueError("One or more feedback images are no longer available. Reattach the image files.")
@@ -98,16 +144,16 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
         saved_images = ()
     images = tuple(dict.fromkeys((*saved_images, *new_images)))
     route = read_work_route(latest)
-    waiting = history.plan and history.plan.current and history.plan.current.kind == "build"
     correction = choose_work_route(feedback)
     handoff_return = ((waiting or (latest["objective_stage"] == "Savi handoff"
                                    and latest["outcome"] == "handoff_recommended"))
-                      and not feedback_question(feedback) and correction.mode != "read_only"
-                      and not re.search(r"\b(?:not|never|hasn't|didn't|hasn’t|didn’t|incomplete)\b", feedback, re.I)
-                      and bool(re.search(r"\b(?:savi|handoff)\b.{0,70}\b(?:finished|done|built|complete[d]?|applied|pushed)\b"
-                                         r"|\b(?:ran|completed|applied)\b.{0,45}\b(?:savi|handoff)\b", feedback, re.I)))
+                      and delivery and correction.mode != "read_only")
+    if handoff_return and barrier:
+        notify(Information(barrier))
+        return task_id
+    documents = documents or latest["reference_context"] or ""
     if ((latest["objective_stage"] == "Savi handoff" or waiting) and not handoff_return
-            and not feedback_question(feedback) and not delegated_split(feedback)
+            and not question and not delegated_split(feedback)
             and correction.mode != "read_only" and not (
                 correction.policy == "explicit" and correction.mode in ("direct", "mixed"))):
         source = latest
@@ -124,13 +170,13 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
         return record_handoff(
             app, history.task["workspace"], scope, "Revising a Savi handoff with creator feedback.",
             latest["savi_world"], notify, images=images, writer=savi_writer, task_id=task_id,
-            documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", brief_context),
+            documents=documents, conversation=CREDENTIAL.sub("[redacted]", brief_context),
             on_started=on_started, work_route=route, continuation_attempt=expected_attempt,
             user_feedback=feedback, inherit_image_assignments=True,
         )
     return objective(app, history.task["workspace"], history.task["prompt"], runner, notify,
                      task_id, latest["savi_world"], images=images, on_started=on_started,
-                     documents=latest["reference_context"] or "", conversation=CREDENTIAL.sub("[redacted]", context),
+                     documents=documents, conversation=CREDENTIAL.sub("[redacted]", context),
                      review_feedback=feedback, expected_attempt=expected_attempt, savi_writer=savi_writer,
                      handoff_return=handoff_return)
 
@@ -143,6 +189,8 @@ def replay_block_reason(history):
         return f"Attempt {running['number']} is already marked as running."
     if history.task["expect_file"] is not None:
         return retry_block_reason(history)
+    if barrier := replay_barrier(history):
+        return barrier
     latest = history.attempts[-1]
     if latest["objective_stage"] in ("Savi handoff", "Inspect", "Edit", "Review", "Answer", "Trail spacing"):
         return None
@@ -173,9 +221,15 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
     plan = history.plan
     if plan and plan.current and plan.current.kind == "brief" and plan.current.status == "ready":
         # Interruption between successful preparation and the separate drafting attempt.
-        return record_handoff(app, task["workspace"], plan.savi_scope, plan.routing_reason, plan.world, notify,
+        try:
+            images = tuple(json.loads(latest["savi_references"] or "[]"))
+        except (ValueError, TypeError):
+            images = ()
+        return record_handoff(app, task["workspace"], plan.savi_scope, plan.routing_reason, plan.world, notify, images=images,
                               writer=savi_writer, task_id=task_id, documents=latest["reference_context"] or "",
-                              conversation=latest["conversation_context"] or "", on_started=on_started,
+                              conversation=(latest["conversation_context"] or "") + "\nVerified preparation:\n"
+                              + json.dumps([latest["final_answer"], latest["verification"], latest["diagnostic"]]),
+                              on_started=on_started,
                               work_route=WorkRoute.from_plan(plan),
                               preparation_attempt=latest["number"])
     recover_handoff = False

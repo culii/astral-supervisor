@@ -84,6 +84,7 @@ class TaskPlan:
     routing_order: str = ""
     routing_policy: str = "auto"
     routing_action: str = ""
+    hold: str = ""
 
     @property
     def current(self):
@@ -94,20 +95,47 @@ class TaskPlan:
         return list(dict.fromkeys(c for p in self.phases if p.status not in TERMINAL for c in p.checks))
 
     @property
+    def signed_off(self):
+        return bool(not self.current and self.phases and self.phases[-1].status == "completed"
+                    and self.phases[-1].kind in ("playtest", "review"))
+
+    @property
     def dev_revision(self):
         return next((p.dev_revision for p in reversed(self.phases) if p.dev_revision), None)
 
     @property
+    def playtest_revision(self):
+        # A checkout snapshot, a prior deployment and a prepared brief are
+        # all insufficient proof for a subsequent change.
+        for phase in reversed(self.phases):
+            if phase.status == "superseded":
+                continue
+            if phase.kind in ("deploy", "build"):
+                return next((e.dev_revision for e in reversed(phase.evidence)
+                             if e.kind in ("dev_deployed", "delivery_checked")), None)
+            if phase.kind not in ("playtest", "review", "verify"):
+                return None
+
+    @property
     def next_action(self):
         phase = self.current
+        if self.hold:
+            return "creator", "Paused. Reply with Resume task when ready."
         if not phase:
             return None, "Plan complete"
+        if phase.kind == "deploy" and phase.status == "blocked":
+            return "creator", "Local checks passed. Reconcile the unconfirmed Spawn dev deployment before testing."
         if phase.status in ("blocked", "failed"):
             return "creator", "Review the last attempt and reconcile any changes before retrying."
         if phase.status == "awaiting_savi":
             return "creator", "Share the brief with Savi and report what was built."
         if phase.status == "awaiting_creator_input" and phase.worker != "creator":
+            for event in reversed(phase.evidence):
+                if event.kind in ("decision", "restriction"):
+                    return "creator", event.detail
             return "creator", "Review the saved result and provide feedback."
+        if phase.kind == "playtest" and self.world and not self.playtest_revision:
+            return "creator", "Confirm the changes on Spawn dev before Player Mode testing."
         if phase.status == "running":
             return "astral", "Await the running attempt. Check its effects if interrupted."
         return phase.worker, phase.deliverable
@@ -257,9 +285,9 @@ def describe_plan(plan, attempt):
     if plan.outstanding_checks:
         lines.append("Outstanding checks")
         lines.extend(plan.outstanding_checks)
-    if (plan.current and plan.current.worker == "creator"
-            and (not plan.world or plan.current.kind != "playtest" or plan.dev_revision)):
-        revision = f" at {plan.dev_revision}" if plan.world and plan.current.kind == "playtest" else ""
+    if (plan.current and plan.current.worker == "creator" and not plan.hold
+            and (not plan.world or plan.current.kind != "playtest" or plan.playtest_revision)):
+        revision = f" at {plan.playtest_revision}" if plan.world and plan.current.kind == "playtest" else ""
         lines.extend(["After all checks pass, use Continue task with the following line and one passing "
                       "observation per check in order.", "Sign off checks" + revision])
     return "\n".join(lines)

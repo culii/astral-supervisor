@@ -329,6 +329,23 @@ class DesktopTests(unittest.TestCase):
         usage.selection_changed()
         self.assertIn('Work route: Mixed', usage.detail.get())
 
+    def test_status_is_inline_without_repeating_handoff_notification(self):
+        from astral.objectives import objective
+        task = objective(self.app, self.repo, "Use Savi to build a garden", self.fail)
+        self.open_window(self.fail)
+        self.window.open_saved_attempt(task, 1)
+        self.window.objective_runner = self.window.savi_writer = self.fail
+        with patch.object(self.root, "bell") as bell:
+            self.window.notify_finished(task)
+            self.window.notify_finished(task)
+            self.assertEqual(bell.call_count, 1)
+            self.window.feedback_input.insert("1.0", "What next?")
+            self.window.continue_button.invoke()
+            self.pump_until(lambda: not self.window.active)
+            self.assertIn("Share the brief", self.window.status.get())
+            self.assertEqual(len(get_task(self.app, task).attempts), 1)
+            self.assertEqual(bell.call_count, 1)
+
     @unittest.skipUnless(os.name == "nt", "Windows preview decoder")
     def test_slow_preview_allows_navigation_and_reuses_cached_thumbnail(self):
         self.open_window(self.fail)
