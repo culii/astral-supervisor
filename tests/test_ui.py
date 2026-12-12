@@ -375,6 +375,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(page.preview_photo.get(20, 20), (34, 68, 238))
         enlarged = page.open_preview()
         self.assertEqual(enlarged.image_path, paths[1])
+        self.pump_until(lambda: enlarged.winfo_children()[0].image is not None)
         self.assertEqual(enlarged.winfo_children()[0].image.get(20, 20), (34, 68, 238))
         enlarged.destroy()
         with patch("astral.spawn_panel.copy_image", return_value=True) as copy:
@@ -386,6 +387,7 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn(str(paths[1]), text)
         self.assertTrue(self.root.tk.call(self.window.history_images._w, "tag", "bind", "reference_0", "<Button-1>"))
         enlarged = self.window.open_history_image(paths[0])
+        self.pump_until(lambda: enlarged.winfo_children()[0].image is not None)
         self.assertEqual(enlarged.winfo_children()[0].image.get(20, 20), (238, 34, 34))
         enlarged.destroy()
         self.window.open_saved_attempt("art", 2)
@@ -396,6 +398,51 @@ class DesktopTests(unittest.TestCase):
         self.open_window(self.fail)
         self.window.open_saved_attempt("art", 2)
         self.assertIn("blue.png · Missing", self.window.history_images.get("1.0", "end"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows preview decoder")
+    def test_enlarged_preview_loads_without_blocking_and_shares_cache(self):
+        self.open_window(self.fail)
+        path = self.app / "reference.png"
+        fixture = tk.PhotoImage(master=self.root, width=30, height=30)
+        fixture.put("#2244ee", to=(0, 0, 30, 30))
+        fixture.write(str(path), format="png")
+        started, release = Event(), Event()
+
+        def decode(source, *_):
+            started.set()
+            release.wait(5)
+            return base64.b64encode(source.read_bytes())
+
+        with patch("astral.image_clipboard.windows_image", side_effect=decode) as resize:
+            try:
+                window = self.window.open_history_image(path)
+                self.assertTrue(started.wait(1))
+                label = window.winfo_children()[0]
+                self.assertIsNone(label.image)
+                self.assertEqual(label.cget("text"), "Loading preview…")
+                self.window.show_page(self.window.spawn_page)
+                tick = Event()
+                self.root.after(0, tick.set)
+                self.pump_until(tick.is_set)
+            finally:
+                release.set()
+            self.pump_until(lambda: label.image is not None)
+            self.assertEqual(label.image.get(0, 0), (34, 68, 238))
+            window.destroy()
+            self.window.spawn_page.preview_path = path
+            reopened = self.window.spawn_page.open_preview()
+            self.assertEqual(reopened.winfo_children()[0].image.get(0, 0), (34, 68, 238))
+            self.assertEqual(resize.call_count, 1)
+            reopened.destroy()
+
+        with patch("astral.image_clipboard.windows_image", side_effect=OSError):
+            fixture.put("#ee2222", to=(0, 0, 30, 30))
+            fixture.write(str(path), format="png")
+            window = self.window.open_history_image(path)
+            label = window.winfo_children()[0]
+            self.pump_until(lambda: label.cget("text") == "Preview unavailable")
+            self.assertIsNone(label.image)
+            window.destroy()
 
     def test_overview_reference_file_reaches_worker_and_saved_history(self):
         from astral.tasks import get_task
@@ -522,6 +569,7 @@ class DesktopTests(unittest.TestCase):
                 self.pump_until(lambda: page.preview_photo is not None)
                 self.assertIsNotNone(page.preview_photo)
                 larger = page.open_preview()
+                self.pump_until(lambda: larger.winfo_children()[0].image is not None)
                 self.assertGreater(larger.winfo_children()[0].image.width(), page.preview_photo.width())
                 larger.destroy()
                 with patch("astral.spawn_panel.copy_image", return_value=True) as native_copy:

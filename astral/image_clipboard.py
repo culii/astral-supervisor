@@ -1,8 +1,11 @@
 """Windows image clipboard and preview decoding."""
 
+from collections import OrderedDict
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import subprocess
+from threading import Thread
 import tkinter as tk
 from tkinter import ttk
 
@@ -67,15 +70,85 @@ def preview_image(parent, path, max_width, max_height):
 
 def open_image_preview(parent, path):
     path = Path(path).resolve()
-    image = preview_image(parent, path, min(1000, parent.winfo_screenwidth() - 80),
-                          min(760, parent.winfo_screenheight() - 120))
+    width = max(1, min(1000, parent.winfo_screenwidth() - 80))
+    height = max(1, min(760, parent.winfo_screenheight() - 120))
+    owner = parent.winfo_toplevel()
     window = tk.Toplevel(parent)
     window.title(path.name)
-    window.transient(parent.winfo_toplevel())
-    label = ttk.Label(window, image=image)
-    label.image = image
-    label.pack()
-    ttk.Label(window, text=str(path), wraplength=max(300, image.width())).pack(fill="x", padx=8, pady=6)
+    window.transient(owner)
+    label = ttk.Label(window, text="Loading preview…", anchor="center")
+    label.image = None
+    label.pack(fill="both", expand=True, padx=8, pady=8)
+    caption = ttk.Label(window, text=str(path), wraplength=300)
+    caption.pack(fill="x", padx=8, pady=6)
     window.image_path = path
     window.bind("<Escape>", lambda _: window.destroy())
+
+    def display(image):
+        label.image = image
+        label.configure(image=image or "", text="" if image else "Preview unavailable")
+        if image:
+            caption.configure(wraplength=max(300, image.width()))
+
+    if os.name == "nt":
+        load_enlarged_preview(owner, window, path, width, height, display)
+    else:
+        try:
+            display(preview_image(window, path, width, height))
+        except (tk.TclError, OSError):
+            display(None)
     return window
+
+
+def load_enlarged_preview(owner, window, path, width, height, display):
+    try:
+        info = path.stat()
+    except OSError:
+        display(None)
+        return
+    key = (path, info.st_size, info.st_mtime_ns, info.st_ctime_ns, width, height)
+    if not hasattr(owner, "_enlarged_preview_cache"):
+        owner._enlarged_preview_cache = OrderedDict()
+    cache = owner._enlarged_preview_cache
+    if key in cache:
+        cache.move_to_end(key)
+        display(cache[key])
+        return
+    results = Queue()
+    job = None
+
+    def decode():
+        try:
+            data = windows_image(path, "preview", width, height)
+        except (OSError, subprocess.SubprocessError):
+            data = None
+        results.put(data)
+
+    def poll():
+        nonlocal job
+        job = None
+        try:
+            data = results.get_nowait()
+        except Empty:
+            job = window.after(25, poll)
+            return
+        image = None
+        if data:
+            try:
+                image = tk.PhotoImage(master=owner, data=data, format="png")
+            except tk.TclError:
+                pass
+        if image:
+            cache[key] = image
+            cache.move_to_end(key)
+            if len(cache) > 4:
+                cache.popitem(last=False)
+        display(image)
+
+    def cancel(event):
+        if event.widget is window and job is not None:
+            window.after_cancel(job)
+
+    window.bind("<Destroy>", cancel, add="+")
+    Thread(target=decode, daemon=True).start()
+    job = window.after(25, poll)
