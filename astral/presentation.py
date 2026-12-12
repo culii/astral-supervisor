@@ -164,6 +164,10 @@ def task_result(attempt):
         cause = diagnostic.lower()
         if "execution interrupted" in cause:
             return diagnostic
+        if ("production inspection inconclusive" in cause or ("planning stopped after" in cause
+                and '"mission"' in (_field(attempt, "work_route") or ""))):
+            issue = plain_excerpt(_remaining_work(fields) or fields.get("user_summary"), 195)
+            return (issue + "\n" if issue else "") + "Inspection inconclusive. Reply Continue to retry this pass."
         if "planning stopped after" in cause:
             return "Astral could not produce a bounded patch after one retry. Provide a missing detail or a narrower scope."
         if "allowance" in cause or "quota" in cause:

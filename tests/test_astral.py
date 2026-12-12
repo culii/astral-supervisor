@@ -210,6 +210,10 @@ class UsageTests(unittest.TestCase):
             command = popen.call_args.args[0]
             self.assertEqual(command[command.index("--image") + 1], str(image_path))
             self.assertEqual(command[command.index("--config") + 1], "model_reasoning_effort=xhigh")
+            schema = workspace / "inspection schema.json"
+            run_codex(workspace, "Inspect", last_message, 10, output_schema=schema)
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("--output-schema") + 1], str(schema))
 
     def test_large_prompt_uses_stdin_and_preserves_complete_unicode_context(self):
         with tempfile.TemporaryDirectory() as folder:

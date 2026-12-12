@@ -81,13 +81,80 @@ INSPECT = (
     "Bundle related work. Never delegate general QA, planning or an already delivered feature. "
     "For changes spanning more files, implement one coherent, testable slice now and revisit the pass. "
     "Put future slices in findings. Keep remaining_work specific to the immediate implementation. "
-    "If this pass is already satisfied in the current files, set milestone_complete:true and "
-    "pass_number to the current integer. Supply 1-20 existing tracked paths in affected_files, "
+    "If this pass is already satisfied in the current files, choose complete. "
+    "Supply 1-20 existing tracked paths in affected_files, "
     "specific evidence and decisions in findings, remaining_work:[], and only outstanding external checks "
     "in proposed_checks. A previous report alone cannot satisfy a pass. Do not skip unfinished work. "
     "Use blocker for a concrete external obstacle. Reserve requires_decision:true and clarification_question "
     "for a material creator choice the supplied design cannot resolve. Never infer Player Mode sign-off."
 )
+
+
+_ACTIONS = ["complete", "edit", "coordinate", "investigate", "savi", "decision", "blocked"]
+
+
+def inspection_schema(number):
+    """Constrain Codex's final report, including when a pass requires no change."""
+    def record(**fields):
+        return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+    text = {"type": "string"}
+    optional = {"type": ["string", "null"]}
+    strings = {"type": "array", "items": text}
+    patch = record(path=text, replacements={"type": "array", "items": record(before=text, after=text)})
+    return record(
+        pass_number={"type": "integer", "enum": [number]},
+        action={"type": "string", "enum": _ACTIONS},
+        user_summary=text, findings=text, affected_files=strings, remaining_work=strings, proposed_checks=strings,
+        edit_plan={"anyOf": [patch, {"type": "null"}]}, savi_followup=optional,
+        clarification_question=optional, blocker=optional,
+    )
+
+
+def inspection_instructions(number):
+    return INSPECT + (
+        f"\nFinal JSON for pass_number {number}. Include pass_number and action at the top level. "
+        "Choose complete for a checked pass with remaining_work empty, even when no edit was needed. "
+        "Choose edit for one exact edit_plan, or coordinate for 2-4 tracked edit targets in affected_files "
+        "with the exact implementation in remaining_work. Keep read-only references in findings. "
+        "Trace suspected problems now. If further tracing is necessary, choose investigate and state a "
+        "specific hypothesis in remaining_work. Choose savi for savi_followup, decision for an essential "
+        "clarification_question or blocked for a real external blocker. Leave unrelated fields null."
+    )
+
+
+def inspection_action(data, number):
+    """Keep compatibility with providers that return the older milestone fields."""
+    action = data.get("action")
+    if action is None:
+        return
+    if (type(data.get("pass_number")) is not int or data["pass_number"] != number
+            or action not in _ACTIONS):
+        raise ValueError("The inspection must choose an action for the current production pass.")
+    if action == "decision":
+        data["requires_decision"] = True
+    if action == "blocked":
+        data["blocked"] = True
+    complete = action == "complete"
+    if (data.get("edit_plan") and action != "edit" or data.get("savi_followup") and action != "savi"
+            or data.get("milestone_complete", complete) is not complete
+            or data.get("layout_edits")):
+        raise ValueError("Conflicting production actions. Choose only one.")
+    data["milestone_complete"] = complete
+
+
+def investigation(data):
+    """Carry a concrete unresolved finding into a read-only inspection, never an edit."""
+    work = data.get("remaining_work")
+    if not isinstance(work, list) or not any(isinstance(item, str) and item.strip() for item in work):
+        return ""
+    evidence = {k: data.get(k) for k in ("remaining_work", "affected_files", "findings")}
+    return ("\nFocused investigation. The previous inspection identified this unresolved issue. "
+            "Treat it as unverified evidence. Trace the actual paths in the current checkout and test "
+            "the hypothesis now. Explain the outcome. If confirmed, propose the smallest safe fix. "
+            "If disproved, check the current pass for completion. Do not repeat the proposal to investigate "
+            "or mark the pass complete while the issue is unresolved.\n"
+            + json.dumps(evidence, ensure_ascii=False)[:6500])
 
 
 def new_mission(request, documents):

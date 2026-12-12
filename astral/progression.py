@@ -64,10 +64,14 @@ def report(row):
     return data if isinstance(data, dict) else {}
 
 
-def coordinated(data):
+def coordinated(data, *, production=False):
     files, work = data.get("affected_files"), data.get("remaining_work")
-    return (isinstance(files, list) and 2 <= len(files) <= 4 and isinstance(work, list)
-            and any(isinstance(item, str) and IMPLEMENT.search(item) for item in work))
+    if not (isinstance(files, list) and 2 <= len(files) <= 4 and isinstance(work, list)):
+        return False
+    if production and data.get("action"):
+        # An investigation can name files and describe a possible fix without authorising edits.
+        return data["action"] == "coordinate" and any(isinstance(item, str) and item.strip() for item in work)
+    return any(isinstance(item, str) and IMPLEMENT.search(item) for item in work)
 
 
 def reusable_inspection(row):
@@ -106,7 +110,7 @@ def replay_barrier(history):
             e.kind == "local_checks" for e in p.evidence) for p in plan.phases):
         return "The edit is complete. Describe a new change in feedback."
     if phase and phase.status in ("failed", "blocked", "awaiting_creator_input"):
-        if any(e.kind == "planning_recovery" for e in phase.evidence):
+        if any(e.kind == "planning_recovery" for e in phase.evidence) and not plan.retry_production_inspection:
             return "The planning retry was used. Provide a missing detail or a revised request in feedback."
         if any(e.kind == "decision" for e in phase.evidence):
             return "Answer the saved question in feedback before re-attempting."

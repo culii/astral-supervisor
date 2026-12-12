@@ -114,8 +114,8 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
                 decision = next((e for e in reversed(phase.evidence) if e.kind == "decision"), None)
                 if continuing and decision:
                     data = report(next(row for row in history.attempts if row["number"] == decision.attempt))
-                    if any(data.get(key) for key in ("requires_decision", "scope_expansion", "out_of_scope",
-                                                     "clarification_question")):
+                    if data.get("action") == "decision" or any(data.get(key) for key in (
+                            "requires_decision", "scope_expansion", "out_of_scope", "clarification_question")):
                         notify(saved_status(history))
                         return task_id
                 if not continuing or "tested" in feedback.lower():

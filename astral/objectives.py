@@ -33,7 +33,8 @@ from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_synta
 from .plan_workflow import begin_phase, check_delivery, finish_phase, refine_scope, start_deployment
 from .plan_recovery import guarded_work
 from .plans import Evidence
-from .mission import INSPECT, new_mission, run_pending, verify_milestone
+from .mission import (inspection_action, inspection_instructions, inspection_schema, investigation,
+                      new_mission, run_pending, verify_milestone)
 from .progression import (APPROVAL, IMPLEMENT, ROUTINE, continuation_notice, coordinated, replay_barrier,
                           report, reusable_inspection)
 
@@ -363,8 +364,15 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     reference = None
     # Inspect -> optional repair of a missing plan -> Edit -> Review.
     # No writable stage or external operation can use the recovery allowance.
-    last_stage = first + 3
+    last_stage = first + (4 if mission else 3)
     repair = ""
+    focus = ""
+    if mission:
+        pass_number = len(mission.reports) + 1
+        if first > 1 and plan.mission and plan.current and plan.current.status == "blocked":
+            previous = history.attempts[-1]
+            if previous["objective_stage"] == "Inspect" and not previous["diff"]:
+                focus = investigation(report(previous))
     inspection_tree = None
     consumers = set()
     post_build_checks = []
@@ -460,8 +468,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}{conversation}"
                 if mission:
                     prompt += plan.mission.prompt()
-                    if stage == "Inspect":
-                        prompt += INSPECT
                 prompt += ("\nStay within the creator's authorised objective. Never commit, deploy, publish live, "
                            "contact Savi or change permissions. Report external blockers to Astral.")
                 if stage == "Inspect" and repair:
@@ -595,6 +601,13 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         if number == first:
                             checks.append("Spawn reference retrieved by the supervisor and supplied in full to the worker.")
                     attachments = {"images": images} if images and number == first else {}
+                    if mission and stage == "Inspect":
+                        # The long project reference must not bury the required pass result.
+                        prompt += focus + inspection_instructions(pass_number)
+                        if stage_runner is run_codex:
+                            schema = Path(temp) / "inspection.json"
+                            schema.write_text(json.dumps(inspection_schema(pass_number)), encoding="utf-8")
+                            attachments["output_schema"] = schema
                     result = stage_runner(workspace, prompt, output, timeout, model=model,
                                     sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments,
                                     **effort_options)
@@ -628,6 +641,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if stage == "Inspect" and inspection_tree and head_tree(workspace) != inspection_tree:
                     outcome = "blocked"
                     raise ValueError("The working revision changed during inspection. Review the new revision.")
+                if mission and stage == "Inspect":
+                    planning_error = "Invalid production action"
+                    inspection_action(data, pass_number)
+                    planning_error = ""
                 question = data.get("clarification_question")
                 if question and (not isinstance(question, str) or len(question) > 1000 or not question.strip()):
                     raise ValueError("The inspection clarification question could not be read.")
@@ -779,7 +796,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         outcome = "preparation_complete"
                         verified = "read-only preparation checked; Savi build not performed or verified"
                         checks.append("Passed: preparation completed with a clean working tree. Only the construction scope will be handed to Savi.")
-                    elif (mission or handoff_return or not verification_request(request)) and coordinated(data):
+                    elif (mission or handoff_return or not verification_request(request)) and coordinated(
+                            data, production=bool(mission)):
                         if relative and re.search(r"\bonly\b", request, re.I):
                             raise ValueError("The proposed file set exceeds the requested single-file scope.")
                         planning_error = "Unsupported coordinated edit"
@@ -792,9 +810,18 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         checks.append("Validated the named tracked files for the coordinated edit.")
                     elif mission or (work_route.mode in ("direct", "mixed") and not handoff_return and not verification_request(request)
                           and (routine or (len(data["affected_files"]) <= 1 and unfinished(data["remaining_work"])))):
-                        if repair:
+                        if mission and not focus and (issue := investigation(data)):
+                            if status(workspace):
+                                raise ValueError("The working tree changed during inspection.")
+                            focus = issue
+                            next_stage, reason = "Inspect", "Trace the unresolved production finding before editing."
+                            checks.append(reason)
+                            plan.current.evidence.append(Evidence(plan.version, number, "investigation", reason))
+                        elif repair:
                             outcome = "blocked"
-                            checks.append("Planning stopped after one recovery attempt. No bounded patch was supplied.")
+                            checks.append("Production inspection inconclusive. Reply Continue to retry the saved pass."
+                                          if mission else
+                                          "Planning stopped after one recovery attempt. No bounded patch was supplied.")
                         else:
                             if status(workspace):
                                 raise ValueError("Working tree changed. Review the preserved files before continuing.")

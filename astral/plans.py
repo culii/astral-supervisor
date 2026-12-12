@@ -146,6 +146,15 @@ class TaskPlan:
                 return None
 
     @property
+    def retry_production_inspection(self):
+        phase = self.current
+        return bool(self.mission and not self.hold and phase and phase.kind == "work"
+                    and phase.status == "blocked" and not any(e.kind == "interrupted" for e in phase.evidence)
+                    and any(e.kind == "review_required" and (
+                        "Planning stopped after one recovery attempt." in e.detail
+                        or "Production inspection inconclusive." in e.detail) for e in phase.evidence))
+
+    @property
     def next_action(self):
         phase = self.current
         if self.hold:
@@ -157,6 +166,8 @@ class TaskPlan:
         if phase.handoff and phase.handoff.message and phase.status in ("awaiting_savi", "blocked"):
             if not any(e.kind == "interrupted" for e in phase.evidence):
                 return ("astral" if phase.handoff.next_poll else "creator"), phase.handoff.message
+        if self.retry_production_inspection:
+            return "creator", "Reply Continue to retry the saved production inspection."
         if phase.status in ("blocked", "failed"):
             return "creator", "Review the last attempt and reconcile any changes before retrying."
         if phase.status == "awaiting_savi":

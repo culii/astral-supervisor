@@ -10,8 +10,9 @@ from unittest.mock import patch
 from astral.edit import git
 from astral.mission import new_mission, pause_requested
 from astral.objectives import objective
+from astral.presentation import task_result
 from astral.references import Reference, reference_context
-from astral.replay import continue_task, replay_task
+from astral.replay import continue_task, replay_block_reason, replay_task
 from astral.routing import WorkRoute
 from astral.runner import ProcessResult
 from astral.tasks import get_task
@@ -134,6 +135,64 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(len(saved.attempts), 2)
         self.assertEqual(saved.plan.current.status, "blocked")
         self.assertFalse(saved.plan.mission.reports)
+
+    def test_codex_inspection_requires_the_current_pass_and_action(self):
+        def worker(root, prompt, output, timeout, **options):
+            step = len(self.calls) + 1
+            self.calls.append(step)
+            schema = json.loads(options["output_schema"].read_text())
+            self.assertEqual(schema["properties"]["pass_number"]["enum"], [step])
+            self.assertIn("action", schema["required"])
+            self.assertIn("complete", schema["properties"]["action"]["enum"])
+            self.assertIn(f"Final JSON for pass_number {step}", prompt)
+            return answer(output, pass_number=step, action="complete", edit_plan=None,
+                          savi_followup=None, blocker=None, clarification_question=None)
+        with patch("astral.objectives.run_codex", worker):
+            task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        self.assertTrue(get_task(self.app, task).plan.mission.done)
+        self.assertEqual(self.calls, [1, 2])
+
+    def test_unstructured_baseline_then_five_file_issue_gets_focused_inspection(self):
+        def worker(root, prompt, output, timeout, **kw):
+            self.assertEqual(kw["sandbox"], "read-only")
+            if '"focus": "Pass 2/2' in prompt:
+                return answer(output, action="complete", pass_number=2)
+            if "Focused investigation" in prompt:
+                self.assertIn("Trace tier selection", prompt)
+                self.assertIn("picker.py", prompt)
+                return answer(output, action="complete", pass_number=1,
+                              findings="Checked the empty offer fallback in game.py.")
+            if "previous inspection did not advance" in prompt:
+                return answer(output, affected_files=["game.py", "catalog.py", "picker.py", "checks.py", "notes.txt"],
+                              remaining_work=["Trace tier selection and ensure all offers are usable."])
+            return answer(output, findings="Pass 1 looks complete from source.")
+        task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        saved = get_task(self.app, task)
+        self.assertEqual([row["outcome"] for row in saved.attempts],
+                         ["stage_complete", "stage_complete", "milestone_checked", "milestone_checked"])
+        self.assertIn("empty offer fallback", saved.plan.mission.reports[0])
+
+    def test_saved_inconclusive_pass_retries_the_issue_without_editing(self):
+        def worker(root, prompt, output, timeout, **kw):
+            self.assertEqual(kw["sandbox"], "read-only")
+            return answer(output, action="investigate", pass_number=1, affected_files=["game.py", "picker.py"],
+                          remaining_work=["Check whether to change upgrade selection."])
+        task = objective(self.app, self.repo, REQUEST, worker, documents=DOCS)
+        saved = get_task(self.app, task)
+        self.assertEqual(len(saved.attempts), 3)
+        self.assertEqual(saved.plan.current.status, "blocked")
+        self.assertFalse(saved.plan.mission.reports)
+        self.assertIn("upgrade selection", task_result(saved.attempts[-1]))
+        self.assertIsNone(replay_block_reason(saved))
+        continue_task(self.app, task, "Continue", expected_attempt=3, runner=self.audit)
+        self.assertIn("upgrade selection", self.calls[0])
+        self.assertNotIn("Focused investigation", self.calls[1])
+        self.assertTrue(get_task(self.app, task).plan.mission.done)
+
+    def test_structured_completion_cannot_skip_unfinished_work(self):
+        task = objective(self.app, self.repo, REQUEST, lambda r,p,o,t,**kw: answer(
+            o, pass_number=1, action="complete", remaining_work=["Fix the picker"]), documents=DOCS)
+        self.assertFalse(get_task(self.app, task).plan.mission.reports)
 
     def test_recover_once_from_unhelpful_inspection(self):
         def worker(root, prompt, output, timeout, **kw):

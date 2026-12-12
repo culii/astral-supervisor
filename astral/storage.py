@@ -236,7 +236,7 @@ def list_tasks(workspace: Path) -> list[sqlite3.Row]:
             SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.outcome, attempts.diagnostic,
                    attempts.number, attempts.requested_model, attempts.model_reason,
                    attempts.actual_model, attempts.objective_stage, attempts.model_provider,
-                   attempts.final_answer, attempts.verification, attempts.diff,
+                   attempts.final_answer, attempts.verification, attempts.diff, attempts.work_route,
                    COALESCE(attempts.finished_at, attempts.started_at) AS updated_at
             FROM tasks JOIN attempts ON attempts.task_id = tasks.task_id
               AND attempts.number = (SELECT MAX(number) FROM attempts WHERE task_id = tasks.task_id)
