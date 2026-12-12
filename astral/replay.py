@@ -6,13 +6,13 @@ from pathlib import Path
 import re
 
 from .models import retry_model
-from .objectives import NEXT_STEPS, can_resume_spawn, objective
+from .objectives import can_resume_spawn, objective
 from .runner import run_codex
 from .savi import record_handoff, savi_route
 from .storage import connect, read_history
 from .tasks import EDIT_RUNNER, PROMPT, execute_attempt, get_task, retry, retry_block_reason, start_attempt
 from .spawn import CREDENTIAL
-from .routing import WorkRoute
+from .routing import WorkRoute, feedback_question
 
 
 def continue_block_reason(history):
@@ -24,7 +24,7 @@ def continue_block_reason(history):
     if latest["objective_stage"] == "Savi handoff":
         return None
     if (history.task["expect_file"] is not None
-            or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing")):
+            or latest["objective_stage"] not in ("Inspect", "Edit", "Review", "Answer", "Trail spacing", "Spawn dev")):
         return "This saved workflow supports re-attempting, but cannot continue with review feedback."
     if latest["outcome"] not in ("needs_review", "needs_clarification", "blocked", "answered"):
         return "This task is not awaiting review or clarification."
@@ -65,6 +65,7 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
     feedback = clean_feedback(feedback)
     evidence = [{"attempt": row["number"], "stage": row["objective_stage"], "outcome": row["outcome"],
                  "result": (row["final_answer"] or row["diagnostic"] or "")[:10000],
+                 "diagnostic": (row["diagnostic"] or "")[:2400],
                  "verification": row["verification"], "diff": (row["diff"] or "")[:10000]}
                 for row in history.attempts[-3:]]
     context = ((latest["conversation_context"] or "")[:8000] +
@@ -80,7 +81,7 @@ def continue_task(app, task_id, feedback, *, expected_attempt, runner=run_codex,
                       and route is not None and route.mode == "mixed"
                       and bool(re.search(r"\b(?:savi|handoff)\b.{0,70}\b(?:finished|done|built|complete[d]?|applied|pushed)\b"
                                          r"|\b(?:ran|completed|applied)\b.{0,45}\b(?:savi|handoff)\b", feedback, re.I)))
-    if latest["objective_stage"] == "Savi handoff" and not handoff_return and not NEXT_STEPS.search(feedback):
+    if latest["objective_stage"] == "Savi handoff" and not handoff_return and not feedback_question(feedback):
         scope = latest["request_text"] or (route.savi_scope if route else None) or history.task["prompt"]
         return record_handoff(
             app, history.task["workspace"], scope, "Revising a Savi handoff with creator feedback.",

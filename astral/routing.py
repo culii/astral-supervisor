@@ -142,6 +142,26 @@ def verification_request(request):
                 not re.search(r"\b(?:fix|edit|implement|apply|build|create|modify)\b", text))
 
 
+def feedback_question(feedback):
+    """Recognize questions about a saved result while preserving change requests."""
+    text = feedback.lower().replace("’", "'").strip()
+    if direct_execution(feedback) or delegated_split(feedback):
+        return False
+    clauses = re.split(r"(?<=[.!?])\s+|[,\n]\s*|\b(?:and|then)\s+(?=please\b)", text)
+    for clause in clauses:
+        if re.match(r"^(?:please\s+)?(?:(?:can|could|would) you\s+)?"
+                    r"(?:fix|edit|implement|apply|build|create|modify|change|update|push|deploy|revert)\b", clause):
+            return False
+    return any(re.match(
+        r"^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:(?:tell|show) me\s+)?"
+        r"(?:what\b|why\b|how\b|where\b|when\b|which\b|now what\b|next steps?\b|"
+        r"explain\b|walk me through\b|(?:ready|on dev|safe to playtest)\s*\?|"
+        r"(?:any(?:thing)?|something) (?:else|left|updates?|next)\b|"
+        r"(?:can|should|do|could|may) (?:i|we)\b|"
+        r"(?:did|has|have|is|are|was|were)\b.*\?)", clause)
+        for clause in clauses)
+
+
 def direct_execution(request):
     if delegated_split(request):
         return False

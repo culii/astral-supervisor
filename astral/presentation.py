@@ -89,7 +89,11 @@ def playtest_pending(attempt):
 
 
 def _wait_for_dev(attempt, advice):
-    return spawn_result(attempt) and not dev_confirmed(attempt) and PLAYTEST.search(advice)
+    diagnostic = _field(attempt, "diagnostic") or ""
+    known_from_history = (_field(attempt, "objective_stage") == "Answer"
+                          and re.search(r"\bSpawn dev deployment was confirmed in attempt \d+ at [0-9a-f]{7,40}\.\s*$",
+                                        diagnostic, re.I))
+    return spawn_result(attempt) and not (dev_confirmed(attempt) or known_from_history) and PLAYTEST.search(advice)
 
 
 def _remaining_work(fields):

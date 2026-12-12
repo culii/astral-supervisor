@@ -22,11 +22,11 @@ from .spawn_workspace import dev_world, discover_worlds, open_world, refresh_wor
 from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
 from .routing import (WorkRoute, choose_work_route, delegated_split, project_work_route, direct_execution,
-                      objective_model, verification_request)
+                      feedback_question, objective_model, verification_request)
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
 from .effort import allowance_remaining, codex_effort, effort_reason
-from .presentation import task_result
+from .presentation import DEV_CONFIRMATION, task_result
 from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_syntax
 
 
@@ -34,7 +34,6 @@ PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']"
 FILE = re.compile(r"[\w./-]+\.(?:md|txt|py|html|css|js|ts|tsx|jsx)\b", re.I)
 APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md|txt))\.?$", re.I)
 APPROVAL = re.compile(r"^\s*(?:(?:yes|sounds good)[, ]*)?(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|continue|looks good(?: go ahead)?|approved)[.! ]*$", re.I)
-NEXT_STEPS = re.compile(r"\b(?:what (?:do|should|can) (?:i|we) (?:do|test|check)(?: now| next)?|what(?:'s| is) next|what to do next|next steps)\b", re.I)
 IMPLEMENT = re.compile(r"\b(?:implement|apply|edit|fix|change|add|build|update|animate)\b", re.I)
 SAVI_FOLLOWUP = re.compile(r"^\s*Savi\s+(?:handoff(?:\s+\d+)?|follow.?up|pass)\s*[:–—-]\s*", re.I)
 MANUAL_CHECK = re.compile(r"^\s*(?:Player Mode\b|playtest\b|(?:manually\s+)?(?:test|verify|check|confirm)\b)", re.I)
@@ -68,6 +67,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     clarification = None
     feedback_is_approval = False
     verify_handoff_only = False
+    prior_deployment = ""
     documents = documents or reference_context(references)
     if task_id:
         history = get_task(app, task_id)
@@ -113,11 +113,18 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             clarification = request
     if review_feedback is not None:
         feedback_route = choose_work_route(review_feedback, connection_context)
-        guidance = bool(NEXT_STEPS.search(review_feedback) and not direct_execution(review_feedback)
-                        and feedback_route.mode == "direct")
+        guidance = feedback_question(review_feedback)
         if guidance:
-            request = "Explain the next action based on the saved results. Creator feedback: " + review_feedback
-            work_route = WorkRoute("direct", "You asked for next steps on the saved result.", request)
+            request = "Explain the answer to the creator's question using the saved results. Creator feedback: " + review_feedback
+            work_route = WorkRoute("direct", "Answer a question about the saved task.", request)
+            for row in reversed(history.attempts):
+                if row["objective_stage"] == "Savi handoff":
+                    break
+                if row["diff"]:
+                    match = DEV_CONFIRMATION.search(row["diagnostic"] or "")
+                    if match and row["outcome"] in ("success", "needs_review"):
+                        prior_deployment = f"Spawn dev deployment was confirmed in attempt {row['number']} at {match[1]}."
+                    break
         elif handoff_return:
             deferred = work_route.direct_scope
             verify_handoff_only = not deferred.strip()
@@ -326,7 +333,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if guidance:
                     prompt += ("\nUse the saved evidence and read-only local inspection if helpful. The checkout may contain "
                                "unpublished changes. Do not edit, synchronize or deploy. Explain what is confirmed and the "
-                               "one next action. Treat creator playtest feedback as reported evidence.")
+                               "next action when relevant. Answer the question the creator actually asked. "
+                               "Treat creator playtest feedback as reported evidence.")
+                    if prior_deployment:
+                        prompt += "\n" + prior_deployment
                 if stage == "Inspect":
                     prompt += "\n" + PLAN_FORMAT
                     if work_route.mode == "direct" and (verify_handoff_only or
@@ -647,6 +657,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 except (ValueError, OSError) as error:
                     outcome = "dev_push_failed"
                     checks.append(str(error))
+            if prior_deployment and outcome == "answered":
+                checks.append(prior_deployment)
             diagnostic = " ".join(checks) or selection.reason
             handoff_ready = (not next_stage and
                              (outcome in ("success", "preparation_complete") or

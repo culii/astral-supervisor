@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 from astral.edit import git
 from astral.objectives import objective
+from astral.presentation import final_answer_text
 from astral.replay import continue_task
+from astral.routing import feedback_question
 from astral.runner import ProcessResult
 from astral.savi import saved_handoffs
 from astral.storage import connect
@@ -25,6 +27,17 @@ def seed_review(app, repo):
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_feedback_questions_accept_natural_followups_without_treating_edits_as_questions(self):
+        for feedback in ("What next?", "Now what", "Looks good, what do I do now?",
+                         "I tried it. Can I playtest now?", "Did it reach dev?", "Anything else?",
+                         "Could you explain why it stopped?"):
+            with self.subTest(feedback=feedback):
+                self.assertTrue(feedback_question(feedback))
+        for feedback in ("Could you fix the gate?", "Fix both gates, then please tell me what changed.",
+                         "Go ahead", "I tried it. The gate is still broken. Please change the timing."):
+            with self.subTest(feedback=feedback):
+                self.assertFalse(feedback_question(feedback))
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -116,11 +129,29 @@ class FeedbackTests(unittest.TestCase):
 
         with patch("astral.objectives.spawn_layout.is_spawn_workspace", return_value=True), patch(
                 "astral.objectives.refresh_world") as refresh:
-            continue_task(self.app, "review", "Looks good, what do I do now?",
+            continue_task(self.app, "review", "What next?",
                           expected_attempt=1, runner=answer)
         refresh.assert_not_called()
         self.assertEqual(source.read_text(), "# Local draft\n")
         self.assertEqual(get_task(self.app, "review").attempts[-1]["outcome"], "answered")
+
+    def test_question_after_manual_dev_push_uses_saved_deployment(self):
+        with closing(connect(self.app)) as db, db:
+            db.execute("""UPDATE attempts SET objective_stage='Spawn dev', diff='+Test',
+                          diagnostic='Spawn dev updated to 0123456789ab.' WHERE task_id='review'""")
+
+        def answer(root, prompt, output, timeout, **options):
+            self.assertEqual(options["sandbox"], "read-only")
+            self.assertIn("Can I playtest now?", prompt)
+            self.assertIn("Spawn dev deployment was confirmed in attempt 1 at 0123456789ab", prompt)
+            output.write_text(json.dumps(dict(findings="The change reached dev.",
+                affected_files=[], remaining_work=["Playtest the gate in Player Mode."], proposed_checks=[])))
+            return ProcessResult(0)
+
+        continue_task(self.app, "review", "Can I playtest now?", expected_attempt=1, runner=answer)
+        latest = get_task(self.app, "review").attempts[-1]
+        self.assertEqual(latest["outcome"], "answered")
+        self.assertTrue(final_answer_text(latest).startswith("Next steps"))
 
     def test_feedback_continues_exact_task_and_preserves_original_and_history(self):
         original = dict(get_task(self.app, "review").attempts[0])
