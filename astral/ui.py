@@ -29,7 +29,7 @@ from .settings_panel import SettingsPanel
 from .conversation import converse
 from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
-from .presentation import task_result
+from .presentation import final_answer_text, task_result
 from .memory_panel import MemoryPanel
 
 
@@ -135,6 +135,7 @@ class AstralWindow:
         self.savi_images = ()
         self.events: SimpleQueue[tuple[str, str]] = SimpleQueue()
         self.active = False
+        self.image_copy_active = False
         self.history = None
         self.status = tk.StringVar(root, "Ready")
         self.project = tk.StringVar(root)
@@ -248,6 +249,7 @@ class AstralWindow:
         self.usage_tab.build_header_selector(orchestrator)
         self.spawn_page = SpawnPanel(content, app_root, self.open_saved_attempt, self.update_lock_ins,
                                      self.copy_to_clipboard, text_area, set_text,
+                                     copy_reference=self.copy_image_in_background,
                                      selected_world=self.spawn_context, select_world=self.select_spawn_world)
         self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor, self.check_models)
         self.memory_page = MemoryPanel(content, app_root, self.open_saved_attempt, text_area, set_text)
@@ -393,9 +395,10 @@ class AstralWindow:
         result = ttk.Frame(panel)
         result.grid(row=1, column=0, sticky="ew", pady=(5, 8))
         self.latest_result = tk.StringVar(self.root, "Select a saved task.")
-        latest_label = ttk.Label(result, textvariable=self.latest_result, justify="left")
-        latest_label.pack(anchor="w")
-        result.bind("<Configure>", lambda event: latest_label.configure(wraplength=max(1, event.width - 2)))
+        latest_frame, latest_text = text_area(result, height=5)
+        latest_frame.pack(fill="x")
+        set_text(latest_text, self.latest_result.get())
+        self.latest_result.trace_add("write", lambda *_: set_text(latest_text, self.latest_result.get()))
         self.dev_url = None
         self.dev_button = ttk.Button(result, text="Open Spawn dev", command=self.open_dev)
 
@@ -681,17 +684,21 @@ class AstralWindow:
 
     def copy_to_clipboard(self, value, message):
         if value is not None:
+            if self.image_copy_active:
+                self.status.set("Wait for the image copy to finish before copying text.")
+                return False
             self.root.clipboard_clear()
             self.root.clipboard_append(value)
         self.status.set(message)
+        return True
 
     def copy_savi_brief(self):
         if self.savi_brief:
             prompts = self.savi_brief.split(PROMPT_SEPARATOR)
             index = self.savi_prompt_index
-            self.root.clipboard_clear()
-            self.root.clipboard_append(available_prompt(self.app_root, prompts[index]))
-            self.status.set(f"Savi prompt {index + 1} of {len(prompts)} copied.")
+            if not self.copy_to_clipboard(available_prompt(self.app_root, prompts[index]),
+                                          f"Savi prompt {index + 1} of {len(prompts)} copied."):
+                return
             self.savi_prompt_index = (index + 1) % len(prompts)
             if len(prompts) > 1:
                 self.copy_brief.configure(text=f"Copy Savi prompt {self.savi_prompt_index + 1} of {len(prompts)}")
@@ -701,8 +708,21 @@ class AstralWindow:
             self.show_page(self.spawn_page)
         elif self.savi_images:
             path = Path(self.savi_images[0])
-            self.status.set(f"Copied {path.name} as an image." if path.is_file() and copy_image(path)
-                            else "Could not copy the reference image.")
+            self.copy_image_in_background(path, f"Copied {path.name} as an image.")
+
+    def copy_image_in_background(self, path, success_message):
+        if self.image_copy_active:
+            return
+        self.image_copy_active = True
+        self.spawn_page.set_copying_image(True)
+        self.status.set(f"Copying {path.name}…")
+
+        def copy_reference():
+            copied = path.is_file() and copy_image(path)
+            message = success_message if copied else f"Could not copy {path.name}."
+            self.events.put(("image_copied", message))
+
+        Thread(target=copy_reference, daemon=True).start()
 
     def clear_spawn_input(self):
         self.spawn_paste = None
@@ -825,6 +845,10 @@ class AstralWindow:
                         self.copy_references.configure(text="View reference images" if len(self.savi_images) > 1
                                                        else "Copy reference image")
                         self.copy_references.pack(anchor="w", pady=(4, 0))
+                elif event == "image_copied":
+                    self.image_copy_active = False
+                    self.spawn_page.set_copying_image(False)
+                    self.status.set(value)
                 elif event == "spawn_finished":
                     self.active = False
                     if " · verified · permission:" in value:
@@ -1055,7 +1079,7 @@ class AstralWindow:
             lines.append("Work route: " + work_route_label(latest["work_route"]).split(" · ", 1)[0])
         if latest["objective_stage"] == "Savi handoff":
             lines.append("Savi build: Not verified · handoff preparation is not completed construction.")
-        if continue_block_reason(self.history) is None and latest["objective_stage"] != "Savi handoff":
+        if latest["outcome"] in ("needs_review", "needs_clarification", "blocked") and continue_block_reason(self.history) is None:
             lines.append("Awaiting your input · Open the Your feedback tab below, then Continue task.")
         deployment = None
         for attempt in reversed(attempts):
@@ -1165,7 +1189,8 @@ class AstralWindow:
         set_text(self.summary, summary)
         self.link_context_sources(summary, attempt["conversation_context"])
         answer = attempt["final_answer"]
-        set_text(self.answer, task_result(attempt))
+        set_text(self.answer, final_answer_text(attempt))
+        self.answer.yview_moveto(0)
         set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")

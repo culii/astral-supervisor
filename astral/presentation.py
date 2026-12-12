@@ -69,6 +69,22 @@ def _remaining_work(fields):
                  if isinstance(item, str) and item.strip()), "")
 
 
+def final_answer_text(attempt):
+    """Keep saved action items visible before the explanation."""
+    fields = _worker_fields(attempt)
+    items = fields.get("remaining_work")
+    if attempt["outcome"] != "answered" or not isinstance(items, list):
+        return task_result(attempt)
+    steps = list(dict.fromkeys(step for item in items if (step := plain_excerpt(item, 300, 2))))
+    if not steps:
+        return task_result(attempt)
+    result = "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+    findings = plain_excerpt(fields.get("findings"), 450, 3)
+    if findings:
+        result += "\n\nWhat Astral found\n" + findings
+    return result
+
+
 def task_result(attempt):
     """Give the actual finding, completion evidence and next action."""
     outcome = attempt["outcome"]
@@ -121,6 +137,9 @@ def task_result(attempt):
     if outcome == "stage_complete":
         return (f"Found: {detail}\n" if detail else "") + "Astral finished this step and is continuing the task."
     if outcome == "answered":
+        action = _remaining_work(fields)
+        if action:
+            return "Next: " + (plain_sentence(fields.get("user_summary"), 195) or action)
         return detail or "Astral answered the question, but no readable explanation was saved."
     if outcome == "success":
         if raw.strip() == "ASTRAL_OK":

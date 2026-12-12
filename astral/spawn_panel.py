@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .savi import PROMPT_SEPARATOR, available_prompt, lock_in_balance, saved_handoffs
-from .image_clipboard import copy_image, open_image_preview, preview_image, windows_image
+from .image_clipboard import open_image_preview, preview_image, windows_image
 from .spawn import CREDENTIAL, saved_links
 from .savi_assets import image_assignment, image_prompt_numbers
 
@@ -22,10 +22,12 @@ UNASSIGNED = "World not recorded"
 
 class SpawnPanel(ttk.Frame):
     def __init__(self, parent, app, open_attempt, update_balance, copy, text_area, set_text,
-                 *, selected_world=None, select_world=lambda world: None):
+                 *, copy_reference, selected_world=None, select_world=lambda world: None):
         super().__init__(parent, style="App.TFrame")
         self.app = app
         self.copy = copy
+        self.copy_reference = copy_reference
+        self.copying_image = False
         self.set_text = set_text
         self.world = tk.StringVar(self, selected_world or "")
         self.select_world = select_world
@@ -225,7 +227,7 @@ class SpawnPanel(ttk.Frame):
         except OSError:
             info = None
         self.preview_path = path if info else None
-        self.copy_image.configure(state="normal" if info else "disabled")
+        self.copy_image.configure(state="normal" if info and not self.copying_image else "disabled")
         if info is None:
             self.preview_key = None
             if path:
@@ -306,8 +308,14 @@ class SpawnPanel(ttk.Frame):
 
     def copy_selected_image(self):
         path = self.selected_path()
-        if path and path.is_file() and copy_image(path):
-            self.copy(None, f"Copied {path.name}. {image_assignment(self.attachments, path)}.")
+        if path and path.is_file():
+            self.copy_reference(path, f"Copied {path.name}. {image_assignment(self.attachments, path)}.")
         else:
             self.copy(None, "Could not copy the selected image.")
             self.show_preview()
+
+    def set_copying_image(self, copying):
+        self.copying_image = copying
+        path = self.selected_path()
+        self.copy_image.configure(text="Copying…" if copying else "Copy image",
+                                  state="normal" if not copying and path and path.is_file() else "disabled")

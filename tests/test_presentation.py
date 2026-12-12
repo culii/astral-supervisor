@@ -1,6 +1,7 @@
+import json
 import unittest
 
-from astral.presentation import task_result
+from astral.presentation import final_answer_text, task_result
 
 
 def attempt(outcome, answer=None, *, diff=None, diagnostic="", references=None, stage="Edit",
@@ -11,6 +12,17 @@ def attempt(outcome, answer=None, *, diff=None, diagnostic="", references=None, 
 
 
 class PresentationTests(unittest.TestCase):
+    def test_guidance_puts_next_actions_before_long_findings(self):
+        saved = attempt("answered", json.dumps({
+            "user_summary": "Have Savi finish the crusher before the Player Mode test.",
+            "findings": "The gates now connect the two areas. " * 30,
+            "remaining_work": ["Add the stationary crusher.", "Playtest both gate routes and the boss encounter."],
+        }), stage="Answer")
+        self.assertTrue(task_result(saved).startswith("Next: Have Savi finish the crusher"))
+        answer = final_answer_text(saved)
+        self.assertTrue(answer.startswith("Next steps\n1. Add the stationary crusher."))
+        self.assertLess(answer.index("Playtest both gate routes"), answer.index("What Astral found"))
+
     def test_success_summarizes_json_without_code_or_file_names(self):
         saved = attempt("success", '{"findings":"Changed `const active = true` in game.js to fix the warning. '
                                    'The lane is clearer.","affected_files":["game.js"]}',

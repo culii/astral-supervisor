@@ -98,6 +98,34 @@ class DesktopTests(unittest.TestCase):
         open_attempt.assert_called_once_with(task_id, 1)
         self.assertFalse(notification.winfo_exists())
 
+    def test_final_answer_shows_saved_next_steps_at_both_window_sizes(self):
+        guidance = json.dumps(dict(
+            user_summary="Have Savi finish the crusher and then playtest the lane.",
+            findings="The expanded area is connected. " * 30,
+            remaining_work=["Add the stationary crusher.", "Playtest the lane and boss encounter."],
+        ))
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id,workspace,prompt) VALUES ('next',?,'What should I do next?')",
+                       (str(self.repo),))
+            db.execute("""INSERT INTO attempts(task_id,number,started_at,outcome,objective_stage,final_answer)
+                          VALUES ('next',1,'2026-01-01','answered','Answer',?)""", (guidance,))
+        self.open_window(self.fail)
+        self.window.open_saved_attempt("next", 1)
+        answer = self.window.answer
+        self.window.result_tabs.select(answer.master)
+        self.root.deiconify()
+        for size in ("1220x850", "900x730"):
+            self.root.geometry(size)
+            self.root.update()
+            self.assertTrue(answer.winfo_viewable())
+            self.assertIsNotNone(answer.bbox("2.0"))
+            self.assertEqual(answer.get("2.0", "2.end"), "1. Add the stationary crusher.")
+            self.assertLessEqual(answer.winfo_rooty() + answer.winfo_height(),
+                                 self.root.winfo_rooty() + self.root.winfo_height())
+        answer.yview_moveto(1)
+        self.root.update()
+        self.assertEqual(answer.yview()[1], 1.0)
+
     def test_memory_search_reopens_exact_spawn_attempt_and_refreshes(self):
         from astral.storage import active_world
 
@@ -378,8 +406,9 @@ class DesktopTests(unittest.TestCase):
         self.pump_until(lambda: enlarged.winfo_children()[0].image is not None)
         self.assertEqual(enlarged.winfo_children()[0].image.get(20, 20), (34, 68, 238))
         enlarged.destroy()
-        with patch("astral.spawn_panel.copy_image", return_value=True) as copy:
+        with patch("astral.ui.copy_image", return_value=True) as copy:
             page.copy_image.invoke()
+            self.pump_until(lambda: not self.window.image_copy_active)
             copy.assert_called_once_with(paths[1])
         self.window.open_saved_attempt("art", 1)
         text = self.window.history_images.get("1.0", "end")
@@ -572,8 +601,9 @@ class DesktopTests(unittest.TestCase):
                 self.pump_until(lambda: larger.winfo_children()[0].image is not None)
                 self.assertGreater(larger.winfo_children()[0].image.width(), page.preview_photo.width())
                 larger.destroy()
-                with patch("astral.spawn_panel.copy_image", return_value=True) as native_copy:
+                with patch("astral.ui.copy_image", return_value=True) as native_copy:
                     page.copy_image.invoke()
+                    self.pump_until(lambda: not self.window.image_copy_active)
                 native_copy.assert_called_once_with(images[1])
                 self.assertEqual(copy.call_count, 2)
             self.assertEqual(page.references.set("0", "status"), "Missing")
@@ -901,7 +931,46 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("first pass", copy.call_args.args[0])
             with patch("astral.ui.copy_image", return_value=True) as native_copy:
                 self.window.copy_references.invoke()
+                self.pump_until(lambda: not self.window.image_copy_active)
             native_copy.assert_called_once_with(reference.resolve())
+
+    def test_image_copy_keeps_navigation_responsive_and_reports_completion(self):
+        self.open_window(self.fail)
+        path = self.app / "reference.png"
+        path.touch()
+        started, release = Event(), Event()
+
+        def slow_copy(source):
+            started.set()
+            return release.wait(5)
+
+        page = self.window.spawn_page
+        self.window.show_page(page)
+        page.paths = [path]
+        page.show_references()
+        with patch("astral.ui.copy_image", side_effect=slow_copy) as copy:
+            try:
+                page.copy_image.invoke()
+                self.assertTrue(started.wait(1))
+                self.assertEqual(page.copy_image.cget("text"), "Copying…")
+                self.assertIn("Copying", self.window.status.get())
+                self.assertTrue(page.copy_image.instate(["disabled"]))
+                self.window.show_page(self.window.command)
+                self.window.savi_images = (str(path),)
+                self.window.copy_reference_image()
+                tick = Event()
+                self.root.after(0, tick.set)
+                self.pump_until(tick.is_set)
+            finally:
+                release.set()
+            self.pump_until(lambda: not self.window.image_copy_active)
+            self.assertIn("Copied reference.png", self.window.status.get())
+            self.assertFalse(page.copy_image.instate(["disabled"]))
+            copy.assert_called_once_with(path)
+        with patch("astral.ui.copy_image", return_value=False):
+            self.window.copy_reference_image()
+            self.pump_until(lambda: not self.window.image_copy_active)
+            self.assertEqual(self.window.status.get(), "Could not copy reference.png.")
 
     def test_reopened_command_centre_uses_saved_spawn_world(self):
         from astral.storage import list_tasks
