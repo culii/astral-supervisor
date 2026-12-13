@@ -168,8 +168,8 @@ def answer_sections(attempt, plan=None, *, historical=False):
             add("Checks to complete", _numbered(phase.checks))
             revision = plan.playtest_revision if phase.kind == "playtest" else None
             if not plan.world or phase.kind != "playtest" or revision:
-                add("After all checks pass", "In Your feedback, enter the following line and one passing "
-                    "observation per check in order. Select Continue task.\nSign off checks"
+                add("After all checks pass", "Enter “all good” in Your feedback and select Continue task. "
+                    "For individual observations, use this line followed by one observation per check in order.\nSign off checks"
                     + (f" at {revision}" if revision else ""))
             checks = [item for item in checks if item not in phase.checks]
     elif outcome == "handoff_recommended":

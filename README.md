@@ -177,7 +177,7 @@ Use **Continue task** to ask *“What next?”* or *“How did it go?”* for a 
 
 After Savi finishes, use the [delivery controls](#check-a-savi-delivery) or describe the result through **Continue task**. A checked checkout cannot establish that an Astral push succeeded or that gameplay works.
 
-When the plan is waiting for creator checks, run them first. If all pass, copy the **Sign off checks** line from **Attempt details** into **Your feedback**, followed by one passing observation per check, in order. Choose **Continue task**. For example, a two-check playtest on a confirmed dev revision might read
+When the plan is waiting for creator checks and all have passed, enter **all good** in **Your feedback** and choose **Continue task**. Astral records one creator confirmation for the whole list and uses the saved dev revision for a Spawn playtest. To record individual observations, copy the **Sign off checks** line from **Attempt details** and add one observation per check in order. A two-check playtest might read
 
 ```text
 Sign off checks at abcdef123456

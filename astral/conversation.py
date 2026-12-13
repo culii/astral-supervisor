@@ -8,7 +8,7 @@ from .recall import scoped_anchor, select_evidence
 from .references import reference_context
 from .mission import CONTINUE
 from .spawn import WORLD
-from .progression import APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, delivery_report, status_question
+from .progression import ALL_CHECKS_PASSED, APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, delivery_report, status_question
 
 
 FOLLOW_UP = re.compile(
@@ -56,7 +56,8 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     documents = reference_context(references)
     # Resolve short replies before routing a new objective or inheriting a brief.
     # Only the selected project/world can supply an implicit task identity.
-    reply = (APPROVAL.fullmatch(request.strip()) or STOP.fullmatch(request.strip()) or CONTINUE.fullmatch(request.strip())
+    reply = (ALL_CHECKS_PASSED.fullmatch(request.strip()) or APPROVAL.fullmatch(request.strip())
+             or STOP.fullmatch(request.strip()) or CONTINUE.fullmatch(request.strip())
              or re.match(r"^savi(?:'s|’s)? (?:response|reply)\s*:", request, re.I)
              or status_question(request) or READ_PLAN.fullmatch(request.strip()) or delivery_report(request)
              or HANDOFF_ACTION.fullmatch(request.strip())

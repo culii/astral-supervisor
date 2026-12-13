@@ -371,6 +371,6 @@ def describe_plan(plan, attempt):
     if (plan.current and plan.current.worker == "creator" and not plan.hold
             and (not plan.world or plan.current.kind != "playtest" or plan.playtest_revision)):
         revision = f" at {plan.playtest_revision}" if plan.world and plan.current.kind == "playtest" else ""
-        lines.extend(["After all checks pass, use Continue task with the following line and one passing "
-                      "observation per check in order.", "Sign off checks" + revision])
+        lines.extend(["After all checks pass, reply “all good” using Continue task. For individual observations, "
+                      "use this line followed by one observation per check in order.", "Sign off checks" + revision])
     return "\n".join(lines)

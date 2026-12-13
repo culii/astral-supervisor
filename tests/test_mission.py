@@ -286,6 +286,8 @@ class MissionTests(unittest.TestCase):
                 blocked = get_task(self.app, task)
                 self.assertIsNone(blocked.plan.mission)
                 self.assertEqual(blocked.attempts[-1]["model_calls"], 0)
+                with self.assertRaisesRegex(ValueError, "revision changed"):
+                    continue_task(self.app, task, "all good", expected_attempt=3, runner=self.fail)
                 replay_task(self.app, task, objective_runner=self.audit)
         restored = get_task(self.app, task).plan
         self.assertTrue(restored.mission.done)
@@ -295,6 +297,38 @@ class MissionTests(unittest.TestCase):
         self.assertNotEqual(restored.playtest_revision, original.playtest_revision)
         self.assertEqual(len(self.calls), 3)
         self.assertIn('"focus": "Pass 2/2', self.calls[-1])
+
+    def test_all_good_recovers_misrouted_confirmation_on_same_revision(self):
+        self.spawn_repo()
+        with patch("astral.objectives.refresh_world", return_value="Fake dev verified"):
+            task = objective(self.app, self.repo, REQUEST, self.audit, documents=DOCS)
+            prior = get_task(self.app, task).plan
+            with patch("astral.budget.ExecutionBudget.task_limit", new_callable=PropertyMock, return_value=2):
+                objective(self.app, self.repo, REQUEST, self.fail, task_id=task,
+                          review_feedback="all good continue", expected_attempt=2, documents=DOCS)
+        self.assertIsNone(get_task(self.app, task).plan.mission)
+        continue_task(self.app, task, "its all good", expected_attempt=3, runner=self.fail)
+        saved = get_task(self.app, task)
+        self.assertTrue(saved.plan.signed_off)
+        self.assertEqual(saved.plan.mission.reports, prior.mission.reports)
+        self.assertEqual(saved.plan.phases[-1].checks, prior.current.checks)
+        self.assertEqual(saved.plan.phases[-1].dev_revision, prior.playtest_revision)
+        self.assertEqual(saved.attempts[-1]["model_calls"], 0)
+        self.assertEqual(saved.attempts[-1]["user_feedback"], "its all good")
+
+    def test_single_confirmation_covers_all_checks_and_is_idempotent(self):
+        def audit(root, prompt, output, timeout, **kwargs):
+            self.calls.append(prompt)
+            return answer(output, pass_number=len(self.calls), milestone_complete=True,
+                          proposed_checks=["Walk the route", "Check touch controls"])
+
+        task = objective(self.app, self.repo, REQUEST, audit, documents=DOCS)
+        continue_task(self.app, task, "All good continue", expected_attempt=2, runner=self.fail)
+        saved = get_task(self.app, task)
+        self.assertTrue(saved.plan.signed_off)
+        self.assertIn("all 2 checks together", saved.attempts[-1]["final_answer"])
+        continue_task(self.app, task, "It’s all good!", expected_attempt=3, runner=self.fail)
+        self.assertEqual(len(get_task(self.app, task).attempts), 3)
 
     def test_expired_connection_during_second_pass_resumes_same_pass(self):
         path = self.spawn_repo()

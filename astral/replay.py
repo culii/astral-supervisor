@@ -18,7 +18,7 @@ from .planned_edit import implementation_paused
 from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
 from .plans import get_plan, read_plan, save_plan
-from .progression import (APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, Information, continuation_notice, delivery_report,
+from .progression import (ALL_CHECKS_PASSED, APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, Information, continuation_notice, delivery_report,
                           replay_barrier, report, saved_plan, saved_status, status_question)
 
 
@@ -85,16 +85,15 @@ def _interrupted_signoff(app, history):
             or plan.current.kind != "work" or plan.current.status != "blocked"
             or latest["objective_stage"] != "Inspect" or latest["outcome"] != "blocked"
             or latest["model_calls"] != 0 or latest["diff"] or replay_barrier(history)
-            or not SIGN_OFF.search(latest["user_feedback"] or "")):
+            or not (SIGN_OFF.search(latest["user_feedback"] or "")
+                    or ALL_CHECKS_PASSED.fullmatch(latest["user_feedback"] or ""))):
         return None
     prior = get_plan(app, plan.task_id, plan.version - 1)
     if (not prior or not prior.mission or not prior.mission.done or not prior.mission.reports
             or prior.world != plan.world or not prior.current or prior.current.kind != "playtest"
             or prior.current.status != "awaiting_creator_input"):
         return None
-    # The old revision may have moved. Recheck the last pass before offering sign-off.
-    prior.mission.reports.pop()
-    return prior.mission
+    return prior
 
 
 def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner=run_codex,
@@ -129,6 +128,21 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     waiting = phase and phase.kind == "build"
     delivery = delivery_report(feedback) and not question and not revise
     barrier = replay_barrier(history)
+    if not revise and ALL_CHECKS_PASSED.fullmatch(feedback):
+        if images or documents:
+            raise ValueError("Send the confirmation on its own, or describe what needs reviewing in the attachments.")
+        prior = _interrupted_signoff(app, history)
+        checks = prior.current if prior else phase
+        if not checks or checks.worker != "creator" or checks.kind not in ("review", "playtest"):
+            notify(saved_status(history))
+            return task_id
+        record_checks(app, task_id, checks.phase_id, None, expected_attempt=expected_attempt,
+                      dev_revision=(prior or plan).playtest_revision if checks.kind == "playtest" else None,
+                      confirmation=feedback, recover_version=prior.version if prior else None)
+        if on_started:
+            on_started(task_id)
+        notify(f"Creator confirmed all {len(checks.checks)} checks. Plan complete.")
+        return task_id
     if phase and phase.worker == "creator" and SIGN_OFF.search(feedback) and not SIGN_OFF.match(feedback):
         raise ValueError("Start with the sign-off line from Attempt details on its own line, "
                          f"then supply {len(phase.checks)} passing observations, one per check in order.")
@@ -140,8 +154,9 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
                            and phase.status in ("awaiting_creator_input", "blocked")
                            and choose_work_route(feedback).mode != "read_only")):
             mission = resume_mission(history, feedback)
-            if not mission and continuing:
-                mission = _interrupted_signoff(app, history)
+            if not mission and continuing and (prior := _interrupted_signoff(app, history)):
+                mission = prior.mission
+                mission.reports.pop()
             if mission and not implementation_paused(feedback):
                 decision = next((e for e in reversed(phase.evidence) if e.kind == "decision"), None)
                 if continuing and decision:

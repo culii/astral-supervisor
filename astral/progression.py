@@ -32,6 +32,11 @@ def saved_plan(history):
     return Information(CREDENTIAL.sub("[redacted]", "\n".join([*lines, plan.next_action[1]])))
 
 
+ALL_CHECKS_PASSED = re.compile(
+    r"(?:(?:it['’]?s|it is|we['’]?re)\s+)?all good(?:[,!. ]+continue)?[.! ]*"
+    r"|(?:all (?:the )?checks|everything) (?:passed|passes|is good)[.! ]*", re.I)
+
+
 APPROVAL = re.compile(
     r"(?:(?:yes|ok(?:ay)?|sounds good|looks good)[, ]+)?(?:please )?"
     r"(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|continue|proceed|resume|"

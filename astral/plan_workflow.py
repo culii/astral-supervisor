@@ -350,7 +350,8 @@ def finish_phase(db, plan, number, outcome, verification, *, deployment=None, lo
     save_plan(db, plan)
 
 
-def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revision=None):
+def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revision=None,
+                  confirmation=None, recover_version=None):
     """Explicit creator sign-off. Ordinary feedback and model text cannot complete checks."""
     db = connect(app)
     if db is None:
@@ -359,6 +360,20 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
         db.execute("BEGIN IMMEDIATE")
         plan = read_plan(db, task_id)
         phase = plan.current if plan else None
+        if recover_version is not None:
+            prior = read_plan(db, task_id, recover_version)
+            if (not confirmation or not prior or not prior.current or prior.current.phase_id != phase_id
+                    or not phase or plan.version != recover_version + 1 or plan.hold
+                    or phase.status != "blocked" or phase.kind != "work" or plan.world != prior.world
+                    or not dev_revision or phase.dev_revision != dev_revision or prior.playtest_revision != dev_revision):
+                raise ValueError("The saved dev revision changed. Reply Continue to recheck the final pass before sign-off.")
+            plan.revise("Restore creator checks after a misrouted sign-off")
+            plan.mission = prior.mission
+            plan.effective_objective = prior.effective_objective
+            _route(plan, WorkRoute.from_plan(prior))
+            plan.append("playtest", "creator", prior.current.deliverable, *prior.current.checks)
+            phase = plan.current
+            phase_id = phase.phase_id
         if (not phase or plan.hold or phase.phase_id != phase_id or phase.kind not in ("playtest", "review")
                 or phase.status != "awaiting_creator_input"):
             raise ValueError("These checks are not ready for sign-off.")
@@ -366,7 +381,11 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
                             (task_id,)).fetchone()
         if latest["number"] != expected_attempt or latest["outcome"] == "running":
             raise ValueError("Refresh the latest attempt before signing off.")
-        if not isinstance(results, dict) or set(results) != set(phase.checks) or not all(
+        if confirmation is not None:
+            from .progression import ALL_CHECKS_PASSED
+            if not ALL_CHECKS_PASSED.fullmatch(confirmation) or not phase.checks:
+                raise ValueError("Confirm all pending checks or provide individual observations.")
+        elif not isinstance(results, dict) or set(results) != set(phase.checks) or not all(
                 isinstance(note, str) and note.strip() for note in results.values()):
             raise ValueError("Supply a passing observation for every outstanding check.")
         dependency = next(p for p in plan.phases if p.phase_id in phase.dependencies)
@@ -376,10 +395,21 @@ def record_checks(app, task_id, phase_id, results, *, expected_attempt, dev_revi
                 raise ValueError("Playtest evidence must match the confirmed dev revision.")
         elif dev_revision:
             raise ValueError("No dev revision is required for these checks.")
-        detail = "\n".join(f"{check} — {CREDENTIAL.sub('[redacted]', note)}" for check, note in results.items())
+        attempt = dependency.attempts[-1]
+        if confirmation:
+            from .tasks import utc_now
+            detail = f"Creator confirmed all {len(phase.checks)} checks together — {confirmation}"
+            attempt = expected_attempt + 1
+            now = utc_now()
+            db.execute("""INSERT INTO attempts(task_id, number, started_at, finished_at, objective_stage,
+                          outcome, user_feedback, final_answer, verification, savi_world, model_calls, prompt_chars)
+                          VALUES (?, ?, ?, ?, 'Creator sign-off', 'success', ?, ?, 'Creator confirmed', ?, 0, 0)""",
+                       (task_id, attempt, now, now, confirmation, detail, plan.world))
+        else:
+            detail = "\n".join(f"{check} — {CREDENTIAL.sub('[redacted]', note)}" for check, note in results.items())
         kind = "gameplay_checked" if phase.kind == "playtest" else "checks_reviewed"
         plan.transition(phase, "running")
-        plan.transition(phase, "completed", Evidence(plan.version, dependency.attempts[-1], kind, detail, dev_revision))
+        plan.transition(phase, "completed", Evidence(plan.version, attempt, kind, detail, dev_revision))
         if plan.mission and plan.mission.done:
             plan.mission.pending.clear()
         save_plan(db, plan)
