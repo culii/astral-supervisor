@@ -9,6 +9,7 @@ import tempfile
 import zlib
 
 from .codex_catalog import available_models, cached_models
+from .budget import ExecutionBudget
 from .effort import codex_effort, effort_reason
 from .models import pick_model
 from .quota import current_quota
@@ -26,11 +27,11 @@ class ImageResult:
         return self.success
 
 
-def generate_reference(path, prompt, *, images=(), runner=None):
+def generate_reference(path, prompt, *, images=(), runner=None, before_call=None):
     runner = runner or run_codex
     model = pick_model(available_models() if runner is run_codex else cached_models(), "visual")
     quota = current_quota() if runner is run_codex else None
-    if quota and quota.ordinary_usage_allowed is False:
+    if ExecutionBudget.for_scope("Savi image", prompt, quota).exhausted:
         return ImageResult(False, "Codex reports that ordinary subscription usage is unavailable.")
     effort = codex_effort(model, "low", quota) if runner is run_codex else None
     result = None
@@ -52,6 +53,8 @@ def generate_reference(path, prompt, *, images=(), runner=None):
                    if images else "")
                 + prompt
             )
+            if before_call and (problem := before_call(instruction)):
+                return ImageResult(False, problem)
             result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model,
                             **({"images": images} if images else {}),
                             **({"effort": effort} if effort else {}))

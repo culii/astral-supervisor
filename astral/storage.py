@@ -62,7 +62,8 @@ def active_world(app, world=None):
 ATTEMPT_COLUMNS = ("requested_model", "model_reason", "actual_model", "objective_stage", "model_provider",
                    "savi_world", "savi_references", "reference_context", "request_text",
                    "conversation_context", "image_details", "savi_attachments", "user_feedback", "work_route",
-                   "creator_note")
+                   "creator_note", "execution_phase", "inspection_tree", "inspection_key",
+                   "model_calls", "prompt_chars")
 
 TASK_SCHEMA = """
 CREATE TABLE tasks (
@@ -102,6 +103,11 @@ CREATE TABLE attempts (
     user_feedback TEXT,
     work_route TEXT,
     creator_note TEXT,
+    execution_phase TEXT,
+    inspection_tree TEXT,
+    inspection_key TEXT,
+    model_calls INTEGER,
+    prompt_chars INTEGER,
     PRIMARY KEY (task_id, number)
 )
 """
@@ -162,7 +168,8 @@ def migrate(connection: sqlite3.Connection) -> None:
         else:
             for column in ATTEMPT_COLUMNS:
                 if column not in columns:
-                    connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} TEXT")
+                    kind = "INTEGER" if column in ("model_calls", "prompt_chars") else "TEXT"
+                    connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} {kind}")
         for statement in PLAN_SCHEMA:
             connection.execute(statement)
 
@@ -253,7 +260,8 @@ def list_attempts(workspace: Path) -> list[sqlite3.Row]:
         return connection.execute(
             """
             SELECT task_id, number, started_at, outcome, requested_model,
-                   actual_model, model_reason, token_usage, objective_stage, model_provider, image_details, work_route
+                   actual_model, model_reason, token_usage, objective_stage, model_provider, image_details, work_route,
+                   model_calls, prompt_chars
             FROM attempts
             ORDER BY started_at DESC, number DESC, task_id
             """

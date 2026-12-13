@@ -25,6 +25,8 @@ OUTPUT_TOKENS = "output_tokens"
 def attempt_provider(attempt):
     if attempt["model_provider"]:
         return attempt["model_provider"], "Recorded"
+    if "model_calls" in attempt.keys() and attempt["model_calls"] == 0:
+        return "Local", "No model invocation recorded"
     if attempt["objective_stage"] in ("Trail spacing", "Spawn dev", "Savi handoff"):
         return "Local", "Recorded stage"
     reason = attempt["model_reason"] or ""
@@ -468,6 +470,8 @@ class UsageTab(ttk.Frame):
             f"Input tokens: {tokens.get(INPUT_TOKENS, UNKNOWN)}  ·  Output tokens: {tokens.get(OUTPUT_TOKENS, UNKNOWN)}\n"
             f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
             f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"
+            + (f"\nWorker invocations: {attempt['model_calls']}  ·  Prompt characters: {attempt['prompt_chars']}"
+               if attempt["model_calls"] is not None else "")
             + ("\nIncludes reported image-generation usage; see attempt details for each call."
                if attempt["image_details"] else "")
         )

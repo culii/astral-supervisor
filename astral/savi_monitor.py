@@ -236,7 +236,8 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
             current.current.evidence.append(Evidence(current.version, history.attempts[-1]["number"],
                                                      "creator_confirmation", proof))
             delivery = replace(delivery, proof=proof)
-        elif delivery.fingerprint in saved.inspections or len(saved.inspections) >= 3:
+        elif (not delivery.proof or plan.direct_scope) and (
+                delivery.fingerprint in saved.inspections or len(saved.inspections) >= 3):
             saved.checked = saved.review = ref.revision
             saved.message = "No new inspection available. Review the changes and confirm construction or revise the handoff."
             return Information(saved.message)

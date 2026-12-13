@@ -10,13 +10,14 @@ from typing import Callable
 
 from .edit import EditError, git, target_file
 from .models import ModelSettingsError, model_id, pick_model
-from .runner import ProcessResult, run_codex
+from .runner import ProcessResult, resolve_codex, run_codex
 from .spawn import CREDENTIAL
 from .settings_io import save_preferences
 
 
 SETTINGS = Path(".astral") / "supervisor.json"
 DEFAULT_ASTRA = "gpt-6.3-astra"
+SUPERVISOR_CONTEXT_LIMIT = 16_000
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,12 @@ class Provider:
 def provider_availability(provider):
     if provider.executable is None:
         return "Unchecked"
+    if provider.run is run_codex:
+        try:
+            resolve_codex()
+        except OSError:
+            return "Unavailable · CLI not found"
+        return "CLI found · Sign-in unchecked"
     return "CLI found · Sign-in unchecked" if shutil.which(provider.executable) else "Unavailable · CLI not found"
 
 
@@ -38,23 +45,28 @@ def claude_context(workspace, prompt):
     """Limit the tool-free supervisor to tracked filenames, named files and the active diff."""
     try:
         names = git(workspace, "ls-files", "-z").decode("utf-8", errors="replace").split("\0")
-        diff = git(workspace, "diff", "--no-ext-diff", "--no-textconv").decode("utf-8", errors="replace")
+        diff = git(workspace, "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--",
+                   allowed=(0, 128)).decode("utf-8", errors="replace")
     except EditError:
         return ""
     allowed = (".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".yml", ".yaml", ".html", ".css")
     public_names = [name for name in names if name.endswith(allowed) and not name.startswith(".")]
+    objective = prompt.partition("\n")[0]
+    named = sorted((entry for entry in public_names if entry in prompt), key=lambda name: name not in objective)
     excerpts = []
-    for name in [entry for entry in public_names if entry in prompt][:5]:
+    for name in named[:5]:
         try:
             with target_file(workspace, name).open(encoding="utf-8") as file:
-                excerpts.append(name + "\n" + file.read(4500))
+                value = file.read(2201)
+                excerpts.append(name + "\n" + value[:2200] + ("\n[excerpt]" if len(value) > 2200 else ""))
         except (OSError, ValueError):
             continue
-    context = "\nTracked files\n" + "\n".join(public_names)[:6000]
-    context += "\n\nNamed-file excerpts\n" + "\n\n".join(excerpts)
+    context = "\n\nNamed-file excerpts\n" + "\n\n".join(excerpts) if excerpts else ""
     if diff:
-        context += "\n\nWorking diff\n" + diff[:10000]
-    return CREDENTIAL.sub("[redacted]", context)
+        context = "\n\nWorking diff\n" + diff[:3500] + ("\n[excerpt]" if len(diff) > 3500 else "") + context
+    paths = "\n".join(public_names)
+    context += "\n\nTracked paths\n" + paths[:1400] + ("\n[excerpt]" if len(paths) > 1400 else "")
+    return CREDENTIAL.sub("[redacted]", context[:SUPERVISOR_CONTEXT_LIMIT])
 
 
 def run_claude(workspace, prompt, output, timeout, *, sandbox, model):

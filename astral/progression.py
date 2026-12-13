@@ -11,6 +11,27 @@ class Information(str):
     """Display inline without announcing a completed run."""
 
 
+READ_PLAN = re.compile(
+    r"(?:please )?(?:(?:can|could|would) you )?(?:(?:show|read|display|summarize|tell) (?:me )?|"
+    r"what(?:'s| is) )?(?:the |my |our )?(?:saved |current |task ){0,3}(?:plan|objective plan)[?.! ]*", re.I)
+
+
+def saved_plan(history):
+    plan = history.plan
+    if not plan:
+        return Information("There is no saved phase plan for this task.\n" + saved_status(history))
+    names = {phase.phase_id: index for index, phase in enumerate(plan.phases, 1)}
+    lines = [f"Saved plan · version {plan.version}", plan.effective_objective]
+    for phase in plan.phases:
+        dependencies = ", ".join(str(names[dep]) for dep in phase.dependencies if dep in names)
+        lines.append(f"{names[phase.phase_id]}. {phase.deliverable} · {phase.status.replace('_', ' ')}"
+                     + (f" · depends on {dependencies}" if dependencies else ""))
+    if plan.outstanding_checks:
+        lines.append("Outstanding checks")
+        lines.extend(f"- {check}" for check in plan.outstanding_checks)
+    return Information(CREDENTIAL.sub("[redacted]", "\n".join([*lines, plan.next_action[1]])))
+
+
 APPROVAL = re.compile(
     r"(?:(?:yes|ok(?:ay)?|sounds good|looks good)[, ]+)?(?:please )?"
     r"(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|continue|proceed|resume|"
@@ -121,6 +142,8 @@ def replay_barrier(history):
 
 def continuation_notice(history, feedback):
     """Return an inline result when this reply cannot advance the current phase."""
+    if READ_PLAN.fullmatch(feedback):
+        return saved_plan(history)
     if status_question(feedback):
         return saved_status(history)
     plan = history.plan

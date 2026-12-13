@@ -213,19 +213,35 @@ Open **Settings** to preview routing examples. Use **Refresh available models**,
 | --- | --- |
 | **Supervisor** | Inspection and review, with Astra 6.3 preferred when discovered. Astral falls back to an available model if 6.3 is absent from the catalog. Focused inspections can use the everyday worker when there's no explicit Codex supervisor model. |
 | **Everyday worker** | Routine Codex edits and focused work. Clear it to allow automatic selection. |
-| **Stronger worker** | Optional preference for CLI `run --complex`. Without it, Astral falls back to the everyday preference, automatic selection or the CLI default. |
+| **Stronger worker** | Optional preference for CLI `run --complex` and automatic edits across three or more approved files when allowance permits. |
 
 A running objective keeps its settings. Claude Code supervision requires a separately installed, signed-in CLI. Codex handles edits and image processing.
 
-Astral chooses **Light**, **Medium**, **High** or **Extra high** reasoning effort for Codex from the task scope and the model's advertised settings. It uses the lower remaining percentage of the five-hour and weekly windows when both are known. With limited or unknown allowance, it prefers lower effort. The attempt's model selection reason shows the requested effort or whether Codex chose it.
+Astral selects reasoning effort from the task scope, active phase, approved file set and scope of verification. It sends an effort setting only when the selected model advertises it. Lightweight questions normally use low effort. A complex task can use high effort when both windows have room. A reported window at 40% or less favours a focused automatic route. At 15% or less, Astral also skips automatic recovery calls. Unknown or stale allowance uses conservative limits. A fresh report that usage is unavailable stops Codex dispatch. A fresh zero balance also stops dispatch unless the provider explicitly reports ordinary usage is available.
+
+| Allowance | Simple task | Standard task | Complex task |
+| --- | ---: | ---: | ---: |
+| Both windows above 40% | 9 calls | 16 calls | 32 calls |
+| Limited, unknown or stale | 7 calls | 12 calls | 22 calls |
+| Either window at 15% or less | 4 calls | 7 calls | 12 calls |
+
+These ceilings count worker dispatches in the saved task, including unsuccessful calls. Editing is bounded to three calls per phase, inspection to two for simple or standard work and four for complex work. The first required review immediately after an edit has a reserved slot. A Savi brief gets up to two draft calls and up to three image calls per attempt within the phase and task limits. When a ceiling stops work, the saved attempt lists the remaining checks and ways to continue. Plan status, saved results and local checks remain available.
+
+### Context passed to workers
+
+- The current objective, creator corrections, approved paths and unresolved plan checks take priority. Explicit text attachments retain their existing 24,000-character combined content limit. Duplicate attachment content is supplied once, with the other filenames saved as aliases.
+- Optional project history has a 6,000-character prompt budget. A continuation rebuilds its handover from saved attempts. It preserves a short slice of the original background, the newest distinct findings and the most recent diff, capped at 2,000 characters. It discards older repeated findings and any nested copy of a previous handover first. A Savi repair receives the specific validation error and at most 4,000 characters from its previous draft.
+- Tool-free Claude supervision adds up to 16,000 characters from the checkout. It puts the active diff and files named in the objective ahead of the tracked-path listing.
+- A repeated named-file inspection can reuse its saved result when the local Git tree is clean and its request, project and source context still match. File changes trigger a fresh inspection with a changed-path hint where Git can supply one. **Start fresh** bypasses recall and reuse. Spawn delivery evidence stays tied to its linked dev revision.
+- Status questions, saved plans, syntax-only checks, repeat approvals with no pending action, and unchanged Savi revision probes run locally. The default workflow can apply an unambiguous literal replacement or append in a tracked Markdown or text file locally, then verify the exact result and Git diff. Wider edits and semantic acceptance checks keep their existing worker or creator verification. A checkout guide that requires the complete Spawn reference still receives it for applicable worker calls.
 
 ### What actually ran?
 
 In **Agents**, select an attempt and choose **Open task & attempt** for the original result.
 
 - **Workforce and routing** distinguish saved preferences, discovered models and models reported by runs. **Codex CLI default** means the CLI chose the model. **Unknown** means the actual value wasn't reported.
-- **Five-hour and weekly allowances** show remaining percentages and reset times when Codex reports them. They refresh on opening Agents, every minute while visible and after a task. Low allowance can favour a lighter automatic route.
-- **Attempt usage** shows reported input, output, cached and reasoning tokens. A reported zero is different from missing data. Token totals do not measure subscription allowance.
+- **Five-hour and weekly allowances** show remaining percentages, reset times and stale status from the last Codex report. They refresh on opening Agents, every minute while visible and after a task. Routing treats a snapshot older than two minutes, a failed refresh, or an elapsed reset as unknown for the affected windows.
+- **Attempt usage** shows reported input, output, cached and reasoning tokens. New runs also record worker dispatches and the number of characters Astral handed to those workers. Missing provider figures remain unknown. Prompt characters, provider token counts and subscription windows are independent measurements.
 
 ## CLI
 

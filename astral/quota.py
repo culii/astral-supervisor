@@ -1,7 +1,7 @@
 """Read signed-in Codex allowance without model calls or credential storage."""
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from queue import Empty, Queue
@@ -24,6 +24,23 @@ class Quota:
     weekly: Allowance
     checked_at: datetime
     ordinary_usage_allowed: bool | None = None
+    stale: bool = False
+
+
+MAX_SNAPSHOT_AGE = timedelta(minutes=2)
+
+
+def allowance_state(quota, *, now=None):
+    """Return usable window values independently, retaining the original snapshot."""
+    now = now or datetime.now(timezone.utc)
+    if quota is None or quota.stale or now - quota.checked_at >= MAX_SNAPSHOT_AGE:
+        return None, None, None
+    windows = (quota.five_hour, quota.weekly)
+    values = tuple(window.remaining if window.resets_at is None or window.resets_at > now.timestamp()
+                   else None for window in windows)
+    # A reset that should already have happened needs a fresh provider read.
+    expired = any(window.resets_at is not None and window.resets_at <= now.timestamp() for window in windows)
+    return *values, None if expired else quota.ordinary_usage_allowed
 
 
 _lock = Lock()
@@ -36,12 +53,11 @@ def _window(value):
         return Allowance()
     used = value.get("usedPercent")
     duration = value.get("windowDurationMins")
-    if type(used) is not int or not 0 <= used <= 100:
-        return Allowance()
     if type(duration) is not int:
         return Allowance()
     reset = value.get("resetsAt")
-    return Allowance(100 - used, reset if type(reset) is int and reset > 0 else None)
+    remaining = 100 - used if type(used) is int and 0 <= used <= 100 else None
+    return Allowance(remaining, reset if type(reset) is int and reset > 0 else None)
 
 
 def parse_quota(result):
@@ -115,15 +131,18 @@ def read_quota():
 
 
 def current_quota(*, refresh=False):
-    """Short lived cache; an unavailable read is unknown, never estimated."""
+    """Keep the last reported windows, even when a subsequent read fails."""
     global _cached, _expires
     with _lock:
         if refresh or monotonic() >= _expires:
             try:
                 _cached = read_quota()
             except (OSError, ValueError, TypeError, Empty, RuntimeError):
-                _cached = None
-            _expires = monotonic() + (60 if _cached else 20)
+                if _cached:
+                    _cached = replace(_cached, stale=True)
+                _expires = monotonic() + 20
+                return _cached
+            _expires = monotonic() + 60
         return _cached
 
 
@@ -142,7 +161,11 @@ def format_allowance(label, window):
 def quota_text(quota):
     if quota is None:
         return "5-hour: Unknown\nWeekly: Unknown\nSource: signed-in Codex account · unavailable"
+    now = datetime.now(timezone.utc)
     return (format_allowance("5-hour", quota.five_hour) + "\n" +
             format_allowance("Weekly", quota.weekly) + "\n" +
-            "Source: signed-in Codex account · updated " +
+            "Source: signed-in Codex account · " +
+            ("stale · " if quota.stale or now - quota.checked_at >= MAX_SNAPSHOT_AGE else "") +
+            ("reset elapsed · " if any(w.resets_at and w.resets_at <= now.timestamp()
+                                       for w in (quota.five_hour, quota.weekly)) else "") + "updated " +
             quota.checked_at.strftime("%d %b %H:%M UTC"))

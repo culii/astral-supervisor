@@ -93,6 +93,10 @@ def select_evidence(app, project, world, request, *, follow_up, reuse_reference)
                     fallback = row
                 if source is None and row["task_id"] == anchor["task_id"]:
                     source = row
+            if (not explicit and not follow_up and row["inspection_key"] and row["prompt"] == request
+                    and row["outcome"] == "answered" and not row["user_feedback"]):
+                # Exact inspection reuse checks the tree and its other context independently.
+                continue
             fields = evidence_fields(row)
             objective_matches = terms(row["prompt"]) & keywords
             field_matches = set().union(*(terms(value) & keywords for _, value in fields))
@@ -132,7 +136,9 @@ def select_evidence(app, project, world, request, *, follow_up, reuse_reference)
         lines = []
         for label, value in fields:
             quoted = snippet(value, keywords)
-            key = row["task_id"], label, quoted
+            if label == "Saved reference requirements" and source and row["reference_context"] == source["reference_context"]:
+                continue
+            key = " ".join(quoted.casefold().split())
             if key not in seen:
                 lines.append(f"{label}: {json.dumps(quoted, ensure_ascii=False)}")
                 seen.add(key)
@@ -147,3 +153,15 @@ def select_evidence(app, project, world, request, *, follow_up, reuse_reference)
             remaining -= len(block)
     selected.sort(key=lambda item: item[0], reverse=True)
     return anchor, source, HEADER + "".join(block for _, block in selected) if selected else ""
+
+
+def scoped_anchor(app, project, world, request):
+    explicit = TASK_ID.search(request)
+    db = connect(app) if project or world else None
+    row = None
+    if db:
+        with closing(db):
+            row = next(iter(memory_rows(db, app, project, world, task_id=explicit[0] if explicit else None)), None)
+    if explicit and row is None:
+        raise ValueError("That task ID is not in the selected project or Spawn world.")
+    return row

@@ -9,13 +9,15 @@ import re
 import tempfile
 from uuid import uuid4
 
-from .edit import DIFF_FLAGS, git, git_paths, head_tree, prepare_edit, status, target_file, verify_edit
-from .models import ModelSelection, objective_route
+from .edit import DIFF_FLAGS, git, git_paths, head_tree, prepare_edit, replace_file_text, status, target_file, verify_edit
+from .models import ModelSelection
+from .budget import ExecutionBudget, reserve_call
+from .execution_context import BACKGROUND_LIMIT, changed_paths, clean_tree, clipped, inspection_key, tracked_file
 from .runner import run_codex
 from .codex_catalog import available_models
-from .providers import PROVIDERS
+from .providers import PROVIDERS, provider_availability
 from .settings import load_execution
-from .references import reference_context
+from .references import reference_context, unique_documents
 from .savi import lock_in_balance, record_handoff
 from .workers import Resources, inspected_route, inspection_policy
 from .spawn import WORLD, saved_worlds
@@ -50,6 +52,13 @@ FORMAT = ('Return JSON with user_summary (one plain sentence, under 180 characte
           '(arrays of strings). Put your answer or summary in findings. For standard checks '
           'use "git diff", "exact replacement", or "python syntax". Describe other checks in plain English.')
 STAGE_TIMEOUTS = {"Answer": 300, "Edit": 600, "Inspect": 900, "Review": 900}
+SYNTAX_ONLY = re.compile(
+    r"(?:please )?(?:check|verify|validate) (?:the )?(?:(python|json|javascript) )?syntax (?:of|in) "
+    r"([\w./-]+\.(?:py|json|js|mjs|cjs))[.?!]?", re.I)
+TEXT_REPLACE = re.compile(
+    r"""(?:replace|change|rename) (["'])[^"'\r\n]+\1 (?:to|with) (["'])[^"'\r\n]+\2 in [\w./-]+\.(?:md|txt)\.?""", re.I)
+LOCAL_INSPECT = re.compile(r"(?:please )?inspect [\w./-]+(?: for [^\n.!?]+)?[.?!]?", re.I)
+EXTERNAL_EVIDENCE = re.compile(r"\b(?:history|commits?|remote|dev|latest|runtime|live|online|network)\b", re.I)
 
 
 def outstanding_checks(previous, data, remaining, performed):
@@ -76,8 +85,10 @@ def deploy_verified(db, app, workspace, paths, base, plan, number, diff, verifie
 def objective(app, project, request, runner=run_codex, notify=lambda message: None, task_id=None,
               connection_context=None, *, resume=False, images=(), on_started=None, savi_writer=None, references=(),
               conversation="", documents="", reattempt=False, review_feedback=None, expected_attempt=None,
-              handoff_return=False, delivery=None, mission=None, chained=False, mission_feedback=None):
+              handoff_return=False, delivery=None, mission=None, chained=False, mission_feedback=None,
+              start_fresh=False):
     request = request.strip()
+    images = tuple(dict.fromkeys(images))
     if not request:
         raise ValueError("What would you like to build?")
     if task_id and review_feedback is None and not (resume or reattempt or handoff_return):
@@ -110,6 +121,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                   writer=savi_writer, references=references, conversation=conversation,
                                   documents=documents, on_started=on_started, work_route=work_route)
     first = 1
+    plan = None
     feedback_is_approval = False
     verify_handoff_only = False
     after_build = False
@@ -262,6 +274,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     if mission:
         allow_push = allow_push and not NO_PUSH.search("\n".join(mission.instructions).replace("’", "'"))
     answer = work_route.action == "answer"
+    syntax = SYNTAX_ONLY.fullmatch(request) if not (images or documents or handoff_return or mission) else None
+    if syntax and syntax[1] and Path(syntax[2]).suffix.lower() not in {
+            "python": {".py"}, "json": {".json"}, "javascript": {".js", ".mjs", ".cjs"}
+    }[syntax[1].lower()]:
+        syntax = None
     pair = None if mission else PAIR.search(request.rsplit("\nUpdated scope: ", 1)[-1])
     append = APPEND.fullmatch(request)
     files = FILE.findall(request)
@@ -310,22 +327,36 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             notify(workspace_evidence)
         except (ValueError, OSError) as error:
             preflight_error = str(error)
-    supervisor, (everyday, _) = load_execution(app)
+    supervisor, (everyday, stronger) = load_execution(app)
+    documents = unique_documents(documents)
+    previous_inspection = None
+    if first > 1:
+        previous_inspection = next((row for row in reversed(history.attempts) if row["inspection_tree"]), None)
     task_id = task_id or uuid4().hex
     stage = "Inspect"
     edit_plan = None
+    findings_before = ""
     inspection_checks = []
     multi_names = None
     multi_target = None
+    snapshot = clean_tree(workspace) if project and not (syntax or answer) else None
+    prior_snapshot = previous_inspection["inspection_tree"] if previous_inspection is not None else None
     if (not mission and not handoff_return and (feedback_is_approval or (reattempt and prior_outcome == "stage_complete"))
-            and work_route.mode in ("direct", "mixed") and work_route.order != "savi_first"
-            and not paused and reusable_inspection(history.attempts[-1])):
-        prior = report(history.attempts[-1])
-        edit_plan = prior.get("edit_plan")
-        if not edit_plan:
-            multi_names = prior["affected_files"]
-        inspection_checks = prior.get("proposed_checks") or []
-        stage = "Edit"
+            and work_route.mode in ("direct", "mixed") and work_route.order != "savi_first" and not paused and not images):
+        saved = history.attempts[-1]
+        if reusable_inspection(saved) and unique_documents(saved["reference_context"] or "") == documents:
+            if saved["model_calls"] is None or (snapshot and saved["inspection_tree"] == snapshot):
+                # Older plans have no tree fingerprint. The edit preflight still validates
+                # the clean checkout, named files and any exact replacement before dispatch.
+                prior = report(saved)
+                findings_before = prior.get("findings", "")
+                edit_plan = prior.get("edit_plan")
+                if not edit_plan:
+                    multi_names = prior["affected_files"]
+                inspection_checks = prior.get("proposed_checks") or []
+                stage = "Edit"
+            elif snapshot is None and status(workspace):
+                preflight_error = preflight_error or "The Git working tree must be clean before applying the saved plan."
     if answer:
         stage = "Answer"
     elif stage != "Edit" and not handoff_return and work_route.mode == "direct" and not paused and (append or (
@@ -348,13 +379,37 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     if local_spacing:
         stage = "Trail spacing"
         reason = "Calculate nearby jumps from the world’s movement settings."
-    supervisor = supervisor if not local_spacing else None
-    catalog = available_models() if runner is run_codex and not local_spacing and not preflight_error else ()
-    quota = current_quota() if runner is run_codex and not local_spacing and not preflight_error else None
+    local_text_edit = bool(stage == "Edit" and first == 1 and runner is run_codex
+                           and not (images or documents or conversation)
+                           and (TEXT_REPLACE.fullmatch(request) or append))
+    cache_key = (inspection_key(request, work_route.action, documents, conversation, connection_context)
+                 if stage == "Inspect" and work_route.mode == "read_only"
+                 and work_route.action == "inspect" and relative and not (images or managed_world or WORLD.search(request))
+                 and not (first > 1 or paused) and LOCAL_INSPECT.fullmatch(request)
+                 and not EXTERNAL_EVIDENCE.search(request) and tracked_file(workspace, relative) else None)
+    cached = None
+    if cache_key and not start_fresh:
+        saved_db = connect(app)
+        if saved_db is not None:
+            with closing(saved_db) as lookup:
+                candidate = lookup.execute("""SELECT a.* FROM attempts a JOIN tasks t USING(task_id)
+                                              WHERE t.workspace=? AND a.inspection_key=? AND a.outcome='answered'
+                                                AND a.model_calls>0 AND a.inspection_tree IS NOT NULL
+                                                AND a.savi_world IS NULL
+                                              ORDER BY a.finished_at DESC LIMIT 1""",
+                                           (str(workspace), cache_key)).fetchone()
+                if candidate is not None:
+                    if snapshot and candidate["inspection_tree"] == snapshot:
+                        cached = candidate
+                    else:
+                        prior_snapshot = candidate["inspection_tree"]
+    local_stage = local_spacing or local_text_edit or syntax or cached is not None
+    catalog = available_models() if runner is run_codex and not local_stage and not preflight_error else ()
+    quota = current_quota() if runner is run_codex and not local_stage and not preflight_error else None
     target = WORLD.search(linked_world or "") or WORLD.search(original_request) or WORLD.search(connection_context or "")
     balance = lock_in_balance(app, target[0][1:].split("/")[0].lower()) if target and stage == "Inspect" else None
     resources = Resources(allowance=allowance_remaining(quota), lock_ins=balance.remaining if balance else None)
-    if stage == "Inspect":
+    if stage == "Inspect" and not local_stage:
         facts = [*work_route.evidence, *resources.describe()]
         if conversation:
             facts.append("Scoped project context supplied for inspection")
@@ -379,29 +434,47 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     next_savi_scope = ""
     with closing(connect(app, create=True)) as db:
         for number in range(first, last_stage + 1):
-            remaining = allowance_remaining(quota)
-            limited = remaining is not None and remaining <= 40
-            provider, model, route_reason = objective_model(
+            local = bool(local_stage and number == first)
+            if number > first and runner is run_codex:
+                quota = current_quota()
+            risk = bool(mission or handoff_return or consumers or work_route.action == "verify"
+                        or plan and plan.current and plan.current.kind in ("verify", "integrate", "review", "deploy"))
+            budget = ExecutionBudget.for_scope(stage, request, quota,
+                                               files=max(len(consumers), len(multi_names or []), 3 if mission else 0),
+                                               risk=risk)
+            scope_budget = ExecutionBudget.for_scope("Inspect", original_request, quota)
+            if scope_budget.task_limit > budget.task_limit:
+                budget = scope_budget
+            provider, model, route_reason = ("codex", None, "") if local else objective_model(
                 stage, request, supervisor, everyday, catalog, shared_count=len(consumers),
-                images=bool(images and number == first), limited=limited, local_spacing=local_spacing,
+                images=bool(images and number == first), limited=budget.limited,
+                stronger=stronger if stage == "Edit" and len(multi_names or []) >= 3 else None,
             )
             active_provider = PROVIDERS[provider]
-            if provider == "codex" and quota and quota.ordinary_usage_allowed is False:
+            stage_runner = runner if provider == "codex" else active_provider.run
+            if not local and provider == "codex" and budget.exhausted:
                 preflight_error = ("Codex reports that ordinary subscription usage is unavailable. "
                                    "Wait for an allowance reset or choose an available provider.")
-            stage_runner = runner if provider == "codex" else active_provider.run
+            if (not local and not preflight_error and stage_runner is active_provider.run
+                    and provider_availability(active_provider).startswith("Unavailable")):
+                preflight_error = (f"{active_provider.label} is unavailable. Restore the configured provider "
+                                   "or choose an available supervisor, then resume the saved phase.")
             effort_options = {}
-            if stage_runner is run_codex and not local_spacing and not preflight_error:
-                complexity = objective_route(stage, request, len(consumers))
-                desired = {"focused": "low", "standard": "medium", "visual": "medium", "deep": "high"}[complexity]
-                if complexity == "deep" and len(consumers) >= 3 and remaining is not None and remaining > 60:
-                    desired = "xhigh"
-                if stage == "Edit" and multi_names:
-                    desired = "high" if len(multi_names) >= 3 else "medium"
-                effort = codex_effort(model, desired, quota)
+            if stage_runner is run_codex and not local and not preflight_error:
+                effort = codex_effort(model, budget.desired_effort(stage, images=bool(images and number == first)), quota)
                 if effort:
                     effort_options["effort"] = effort
                 route_reason += effort_reason(effort)
+            if local_text_edit:
+                route_reason += " Applied by the local exact-text workflow."
+            elif syntax:
+                route_reason += " Requested syntax is checked locally."
+            elif cached is not None:
+                route_reason += f" Reused tracked inspection {cached['task_id']} · {cached['number']} on the same clean tree."
+            elif not local:
+                route_reason += f" {budget.tier.capitalize()} execution budget." + budget.allowance_reason
+                if stage == "Edit" and feedback_is_approval:
+                    route_reason += " Revalidated the saved bounded plan against the checkout."
             selection = ModelSelection(model, f"{stage}: {reason}{route_reason}")
             with db:
                 if number == 1:
@@ -417,7 +490,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",
                            (work_route.saved(), task_id, number))
                 db.execute("UPDATE attempts SET objective_stage=?, model_provider=? WHERE task_id=? AND number=?",
-                           (stage, None if local_spacing else active_provider.label, task_id, number))
+                           (stage, None if local else active_provider.label, task_id, number))
+                db.execute("UPDATE attempts SET model_calls=0,prompt_chars=0 WHERE task_id=? AND number=?",
+                           (task_id, number))
                 db.execute("UPDATE attempts SET reference_context=? WHERE task_id=? AND number=?",
                            (documents or None, task_id, number))
                 db.execute("UPDATE attempts SET request_text=?, conversation_context=? WHERE task_id=? AND number=?",
@@ -454,7 +529,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 finish_spacing(db, app, workspace, task_id, number, notify, deploy_base if allow_push else None, plan)
                 return task_id
             timeout = 180 if delivery and stage == "Inspect" else STAGE_TIMEOUTS[stage]
-            notify(f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
+            if not local and stage_runner is PROVIDERS["codex"].run:
+                ceiling = {"simple": 180, "standard": 480, "complex": timeout}[budget.tier]
+                timeout = min(timeout, ceiling)
+            notify(f"{stage} · Local\n{selection.reason}" if local else
+                   f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
             checks = [workspace_evidence] if workspace_evidence else []
             diff = final = result = next_stage = None
             findings = ""
@@ -465,9 +544,17 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             deployment = None
             outstanding = []
             try:
-                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{documents}{conversation}"
+                prior_context = clipped(conversation, BACKGROUND_LIMIT)
+                if stage == "Review" or (stage == "Edit" and not mission and (edit_plan is not None or feedback_is_approval)):
+                    prior_context = ""
+                if stage == "Inspect" and (repair or focus):
+                    prior_context = ""
+                stage_documents = "" if stage == "Edit" and edit_plan is not None and not mission else documents
+                prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{stage_documents}{prior_context}"
                 if mission:
                     prompt += plan.mission.prompt()
+                if plan.outstanding_checks and not handoff_return and (number > 1 or work_route.mode == "mixed"):
+                    prompt += "\nOutstanding plan checks: " + json.dumps(plan.outstanding_checks, ensure_ascii=False)
                 prompt += ("\nStay within the creator's authorised objective. Never commit, deploy, publish live, "
                            "contact Savi or change permissions. Report external blockers to Astral.")
                 if stage == "Inspect" and repair:
@@ -485,6 +572,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if prior_deployment:
                         prompt += "\n" + prior_deployment
                 if stage == "Inspect":
+                    if cache_key:
+                        prompt += ("\nBase reusable local findings on tracked files only. If other evidence is needed, "
+                                   "explain why and return needs_external_evidence:true.")
+                    changed = changed_paths(workspace, prior_snapshot, snapshot)
+                    if changed:
+                        prompt += ("\nChanged paths since the earlier inspection: " +
+                                   clipped(json.dumps(changed, ensure_ascii=False), 1500) +
+                                   ". Start with these paths and their dependencies. Reuse earlier findings only where their inputs still apply.")
                     if not guidance and work_route.mode != "read_only":
                         inspection_tree = head_tree(workspace)
                     if work_route.mode != "read_only" or work_route.action == "review":
@@ -528,6 +623,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                    "Report actual findings for the brief. Never claim Savi's portion is built or verified.")
                 elif stage == "Edit":
                     prompt += "\nThis is the implementation stage with workspace-write permissions. Apply the scoped edit now."
+                    if findings_before and not mission:
+                        prompt += (" Use the inspected findings and approved paths below. Do not repeat broad discovery.\n" +
+                                   clipped(json.dumps({"findings": findings_before, "checks": inspection_checks},
+                                                      ensure_ascii=False), 3000))
                     if mission:
                         prompt += ("\nComplete only the inspected slice. Describe later production work in findings. "
                                    "Reserve remaining_work for incomplete parts of this specific edit. "
@@ -582,10 +681,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         prompt += f"\nEdit only {relative}. Preserve all surrounding text."
                 elif stage == "Review":
                     prompt += (f"\nReview the existing diff and its effects on {sorted(consumers)!r}. "
-                               f"Previous findings and outstanding checks: {json.dumps(data)}. Leave files untouched.")
+                               f"Previous findings: {clipped(findings_before, 1800)}. "
+                               f"Outstanding checks: {json.dumps(manual_checks)}. Leave files untouched.")
                 with tempfile.TemporaryDirectory(prefix="astral-") as temp:
                     output = Path(temp) / "result"
-                    if managed_world and spawn_layout.requires_reference(workspace):
+                    if not local and managed_world and spawn_layout.requires_reference(workspace):
                         if reference is None:
                             try:
                                 reference = spawn_layout.fetch_reference()
@@ -608,11 +708,45 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             schema = Path(temp) / "inspection.json"
                             schema.write_text(json.dumps(inspection_schema(pass_number)), encoding="utf-8")
                             attachments["output_schema"] = schema
-                    result = stage_runner(workspace, prompt, output, timeout, model=model,
-                                    sandbox="workspace-write" if stage == "Edit" else "read-only", **attachments,
-                                    **effort_options)
-                    final = output.read_text(encoding="utf-8") if output.exists() else None
-                if result.tool_failure or result.exit_code or result.timed_out or result.model_rejected:
+                    if cached is not None and local:
+                        if clean_tree(workspace) != snapshot:
+                            outcome = "blocked"
+                            raise ValueError("The project changed before reuse. Request a fresh inspection.")
+                        final = cached["final_answer"]
+                        checks.append(f"Reused tracked inspection {cached['task_id']} · {cached['number']} on the same clean tree.")
+                    elif local and syntax:
+                        candidate = target_file(workspace, syntax[2])
+                        if not candidate.is_file() or candidate.stat().st_size > 512000:
+                            raise ValueError("Syntax check requires an existing file of at most 512 KB.")
+                        verified = "failed"
+                        syntax_results, _ = syntax_checks(candidate, candidate.read_text(encoding="utf-8"))
+                        checks.extend(syntax_results)
+                        verified = "requested syntax check passed"
+                        final = json.dumps(dict(findings=" ".join(syntax_results), affected_files=[syntax[2]],
+                                                remaining_work=[], proposed_checks=[]))
+                    elif local and local_text_edit:
+                        raw = path.read_bytes()
+                        newline = "\r\n" if b"\r\n" in raw else "\n"
+                        normal = raw.decode("utf-8").replace("\r\n", "\n")
+                        if (normal != before or "\r" in normal or
+                                (newline == "\r\n" and b"\n" in raw.replace(b"\r\n", b"")) or
+                                status(workspace) or head_tree(workspace) != target.baseline):
+                            raise ValueError("Exact edit requires unchanged UTF-8 text with consistent line endings.")
+                        replace_file_text(path, expected, newline)
+                        final = json.dumps(dict(findings=f"Applied the exact text change in {relative}.",
+                                                affected_files=[relative], remaining_work=[], proposed_checks=[]))
+                    else:
+                        phase = plan.current or plan.phases[-1]
+                        problem = reserve_call(db, task_id, number, phase.phase_id, stage, budget, prompt,
+                                               retry=stage == "Inspect" and bool(repair or focus))
+                        if problem:
+                            outcome = "blocked"
+                            raise ValueError(problem)
+                        result = stage_runner(workspace, prompt, output, timeout, model=model,
+                                              sandbox="workspace-write" if stage == "Edit" else "read-only",
+                                              **attachments, **effort_options)
+                        final = output.read_text(encoding="utf-8") if output.exists() else None
+                if result and (result.tool_failure or result.exit_code or result.timed_out or result.model_rejected):
                     outcome = "blocked"
                     if stage == "Edit":
                         try:
@@ -629,7 +763,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if stage == "Edit":
                     checked = verify_multi_edit(multi_target) if multi_target else verify_edit(target)
                     diff = checked.diff
-                if active_provider is PROVIDERS["codex"] and model and result.actual_model and model != result.actual_model:
+                if result and active_provider is PROVIDERS["codex"] and model and result.actual_model and model != result.actual_model:
                     raise ValueError("Codex reported a different model from the requested route.")
                 data = json.loads(final or "")
                 if not isinstance(data, dict) or not isinstance(data.get("findings"), str) or not data["findings"].strip():
@@ -638,6 +772,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if not isinstance(data.get(key), list) or not all(isinstance(v, str) for v in data[key]):
                         raise ValueError(f"Worker field {key} requires review.")
                 findings = data["findings"]
+                findings_before = findings
                 if stage == "Inspect" and inspection_tree and head_tree(workspace) != inspection_tree:
                     outcome = "blocked"
                     raise ValueError("The working revision changed during inspection. Review the new revision.")
@@ -702,7 +837,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     outcome = "needs_clarification"
                     plan.current.evidence.append(Evidence(plan.version, number, "decision", question))
                     checks.append(question)
-                elif stage == "Answer":
+                elif stage == "Answer" or (local and syntax):
                     outcome = "answered"
                 elif stage == "Inspect":
                     if work_route.action == "review" or paused:
@@ -972,6 +1107,16 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                            (utc_now(), outcome, result.exit_code if result else None, final, diagnostic,
                             verified, diff, result.actual_model if result else None,
                             json.dumps(result.usage) if result and result.usage else None, task_id, number))
+                saved_key = cache_key if outcome == "answered" and not report({"final_answer": final}).get(
+                    "needs_external_evidence") else None
+                if stage == "Inspect" and snapshot and (cached is not None or result) and final and (
+                        outcome in ("answered", "stage_complete", "needs_review", "needs_clarification")):
+                    if clean_tree(workspace) == snapshot:
+                        db.execute("UPDATE attempts SET inspection_tree=?,inspection_key=? WHERE task_id=? AND number=?",
+                                   (snapshot, saved_key, task_id, number))
+                if saved_key:
+                    db.execute("UPDATE attempts SET inspection_key=? WHERE task_id=? AND number=?",
+                               (saved_key, task_id, number))
                 if stage == "Inspect" or (handoff_ready and next_savi_scope):
                     db.execute("UPDATE attempts SET work_route=? WHERE task_id=? AND number=?",
                                (work_route.saved(), task_id, number))

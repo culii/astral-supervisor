@@ -17,6 +17,7 @@ from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
 from .codex_catalog import available_models
 from .effort import codex_effort, effort_reason
+from .budget import ExecutionBudget, reserve_call
 from .quota import current_quota
 from .storage import TaskHistory, connect, read_history, workspace_operation
 
@@ -189,13 +190,15 @@ def execute_attempt(
 ) -> str:
     effort = None
     quota_blocked = False
+    quota = None
     if runner is EDIT_RUNNER or runner is run_codex:
         available_models()
         quota = current_quota()
-        quota_blocked = bool(quota and quota.ordinary_usage_allowed is False)
+        quota_blocked = ExecutionBudget.for_scope("Edit", request, quota).exhausted
         if not quota_blocked:
             effort = codex_effort(selection.model_id, desired_effort, quota)
-            selection = ModelSelection(selection.model_id, selection.reason + effort_reason(effort))
+            allowance_reason = ExecutionBudget.for_scope("Edit", request, quota).allowance_reason
+            selection = ModelSelection(selection.model_id, selection.reason + effort_reason(effort) + allowance_reason)
             with connection:
                 connection.execute("UPDATE attempts SET model_reason=? WHERE task_id=? AND number=?",
                                    (selection.reason, task_id, number))
@@ -226,7 +229,10 @@ def execute_attempt(
             if quota_blocked:
                 result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
             else:
-                result = runner(workspace, prompt, last_message, timeout, **kwargs)
+                budget = ExecutionBudget.for_scope("Edit", request, quota, files=3 if desired_effort == "high" else 0)
+                problem = reserve_call(connection, task_id, number, "cli", "CLI work", budget, prompt)
+                result = (ProcessResult(1, tool_failure=problem) if problem else
+                          runner(workspace, prompt, last_message, timeout, **kwargs))
             try:
                 answer = last_message.read_text(encoding="utf-8")
             except FileNotFoundError:

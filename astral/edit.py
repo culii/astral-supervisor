@@ -1,8 +1,11 @@
 """Validate and inspect the Git working tree for a single-file edit."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
+from shutil import copymode
 import subprocess
+from tempfile import NamedTemporaryFile
 
 
 class EditError(ValueError):
@@ -76,6 +79,21 @@ def contains_line(path: Path, line: str) -> bool:
         return False
     except (OSError, UnicodeError) as error:
         raise EditError("Could not read the expected file as UTF-8 text.") from error
+
+
+def replace_file_text(path: Path, text: str, newline: str):
+    """Publish the exact UTF-8 replacement only after its full contents are written."""
+    staged = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, encoding="utf-8", newline=newline,
+                                mode="w", delete=False) as file:
+            staged = Path(file.name)
+            file.write(text)
+        copymode(path, staged)
+        os.replace(staged, path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)

@@ -158,7 +158,7 @@ def answer_sections(attempt, plan=None, *, historical=False):
         add("Deployment unconfirmed", "Compare the saved Git diff with Spawn dev before retrying or playtesting.")
     elif outcome in ("blocked", "timeout", "launch_failure", "brief_failed"):
         add("Why Astral stopped", fields.get("blocker") or diagnostic or task_result(attempt))
-        if re.search(r"\b(?:quota|allowance|usage limit)\b", diagnostic, re.I):
+        if "subscription usage is unavailable" in diagnostic.casefold():
             add("Your next step", "Retry after your usage resets or select an available provider.")
         elif phase:
             add("Your next step", plan.next_action[1])
@@ -274,7 +274,9 @@ def task_result(attempt):
             return (issue + "\n" if issue else "") + "Inspection inconclusive. Reply Continue to retry this pass."
         if "planning stopped after" in cause:
             return "Astral could not produce a bounded patch after one retry. Provide a missing detail or a narrower scope."
-        if "allowance" in cause or "quota" in cause:
+        if match := re.search(r"Stopped before [^\n]+", diagnostic, re.I):
+            return finding + match[0]
+        if "subscription usage is unavailable" in cause or "usage limit" in cause or "quota exceeded" in cause:
             return finding + "Astral stopped because the signed-in model allowance is unavailable.\nNext: Retry after the allowance resets."
         if "sandbox" in cause or "approval" in cause or "runtime provisioning" in cause:
             return finding + "Astral could not use the workspace because execution or approval was blocked. No completed change was confirmed.\nNext: Resolve the execution blocker, then retry."

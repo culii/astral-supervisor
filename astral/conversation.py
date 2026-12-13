@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 import re
 
-from .recall import select_evidence
+from .recall import scoped_anchor, select_evidence
 from .references import reference_context
 from .mission import CONTINUE
 from .spawn import WORLD
-from .progression import APPROVAL, HANDOFF_ACTION, STOP, delivery_report, status_question
+from .progression import APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, delivery_report, status_question
 
 
 FOLLOW_UP = re.compile(
@@ -54,14 +54,20 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     follow_up = not fresh and bool(FOLLOW_UP.search(request))
     reuse_reference = not fresh and bool(REUSE_REFERENCE.search(request))
     documents = reference_context(references)
-    previous, source, background = (None, None, "") if fresh else select_evidence(
-        app, project, world, request, follow_up=follow_up, reuse_reference=reuse_reference and not documents)
     # Resolve short replies before routing a new objective or inheriting a brief.
     # Only the selected project/world can supply an implicit task identity.
     reply = (APPROVAL.fullmatch(request.strip()) or STOP.fullmatch(request.strip()) or CONTINUE.fullmatch(request.strip())
              or re.match(r"^savi(?:'s|’s)? (?:response|reply)\s*:", request, re.I)
-             or status_question(request) or delivery_report(request) or HANDOFF_ACTION.fullmatch(request.strip())
+             or status_question(request) or READ_PLAN.fullmatch(request.strip()) or delivery_report(request)
+             or HANDOFF_ACTION.fullmatch(request.strip())
              or re.fullmatch(r"resume task[.! ]*", request, re.I))
+    previous, source, background = None, None, ""
+    if not fresh and (reply or task_id):
+        if not task_id:
+            previous = scoped_anchor(app, project, world, request)
+    elif not fresh:
+        previous, source, background = select_evidence(
+            app, project, world, request, follow_up=follow_up, reuse_reference=reuse_reference and not documents)
     correction = re.match(r"^(?:instead\b|i meant\b|(?:also|actually)[, ]+(?:add|fix|change|remove|use)\b|"
                           r"(?:change|make|update|fix) (?:it|that|this)\b)", request, re.I)
     if not fresh and (task_id or reply or (previous and correction and previous["objective_stage"] != "Savi handoff")):
@@ -117,4 +123,4 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     return objective(app, project, request, runner, notify, task_id,
                      connection_context=world, references=references, images=images,
                      savi_writer=savi_writer, on_started=on_started,
-                     conversation=background, documents=documents)
+                     conversation=background, documents=documents, start_fresh=fresh)

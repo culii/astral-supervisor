@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from .models import retry_model
+from .execution_context import continuation_context
 from .objectives import can_resume_spawn, objective
 from .runner import run_codex
 from .savi import record_handoff
@@ -17,8 +18,8 @@ from .planned_edit import implementation_paused
 from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
 from .plans import read_plan, save_plan
-from .progression import (APPROVAL, HANDOFF_ACTION, STOP, Information, continuation_notice, delivery_report,
-                          replay_barrier, report, saved_status, status_question)
+from .progression import (APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, Information, continuation_notice, delivery_report,
+                          replay_barrier, report, saved_plan, saved_status, status_question)
 
 
 def continue_block_reason(history):
@@ -87,6 +88,9 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     phase = plan.current if plan else None
     if not revise and status_question(feedback):
         notify(saved_status(history))
+        return task_id
+    if not revise and READ_PLAN.fullmatch(feedback):
+        notify(saved_plan(history))
         return task_id
     blocked = continue_block_reason(history)
     if blocked:
@@ -176,15 +180,10 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
             on_started(task_id)
         notify("Creator sign-off saved with the checked result.")
         return task_id
-    evidence = [{"attempt": row["number"], "stage": row["objective_stage"], "outcome": row["outcome"],
-                 "result": (row["final_answer"] or row["diagnostic"] or "")[:10000],
-                 "diagnostic": (row["diagnostic"] or "")[:2400],
-                 "verification": row["verification"], "diff": (row["diff"] or "")[:10000]}
-                for row in history.attempts[-3:]]
-    context = ((latest["conversation_context"] or "")[:8000] +
-               "\n\nSaved results of this same task for review continuation:\n" + json.dumps(evidence))
+    context = continuation_context(history)
+    image_source = next((row for row in reversed(history.attempts) if row["savi_references"]), latest)
     try:
-        paths = json.loads(latest["savi_references"] or "[]")
+        paths = json.loads(image_source["savi_references"] or "[]")
         saved_images = tuple(Path(path).resolve() for path in paths if isinstance(path, str) and Path(path).is_file())
     except (ValueError, TypeError):
         saved_images = ()
@@ -226,8 +225,10 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
             on_started=on_started, work_route=route, continuation_attempt=expected_attempt,
             user_feedback=feedback, inherit_image_assignments=True,
         )
+    use_saved_images = handoff_return or approval or re.search(
+        r"\b(?:images?|screenshots?|references?|visuals?|pictures?)\b", feedback, re.I)
     return objective(app, history.task["workspace"], history.task["prompt"], runner, notify,
-                     task_id, latest["savi_world"], images=images, on_started=on_started,
+                     task_id, latest["savi_world"], images=images if use_saved_images else new_images, on_started=on_started,
                      documents=documents, conversation=CREDENTIAL.sub("[redacted]", context),
                      review_feedback=feedback, expected_attempt=expected_attempt, savi_writer=savi_writer,
                      handoff_return=handoff_return)

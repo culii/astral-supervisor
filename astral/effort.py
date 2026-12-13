@@ -1,6 +1,7 @@
 """Choose a supported reasoning effort without making an inference call."""
 
 from .codex_catalog import supported_efforts
+from .quota import allowance_state
 
 
 LEVELS = ("minimal", "low", "medium", "high", "xhigh")
@@ -9,18 +10,16 @@ LABELS = {"minimal": "Minimal", "low": "Light", "medium": "Medium",
 
 
 def allowance_remaining(quota):
-    if quota is None:
-        return None
-    known = [window.remaining for window in (quota.five_hour, quota.weekly)
-             if window.remaining is not None]
+    known = [remaining for remaining in allowance_state(quota)[:2] if remaining is not None]
     return min(known, default=None)
 
 
 def codex_effort(model, requested, quota):
     """Clamp effort to the allowance and to settings the model advertises."""
-    remaining = allowance_remaining(quota)
+    windows = allowance_state(quota)[:2]
+    remaining = min((window for window in windows if window is not None), default=None)
     target = LEVELS.index(requested)
-    if remaining is None or remaining <= 40:
+    if None in windows or remaining <= 40:
         target = min(target, LEVELS.index("medium"))
     if remaining is not None and remaining <= 15:
         target = min(target, LEVELS.index("low"))

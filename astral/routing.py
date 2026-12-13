@@ -15,7 +15,7 @@ SAVI_RULE = "Prefer Savi for substantial game content, art, level design and eng
 
 
 def objective_model(stage, request, supervisor, everyday, catalog, *, shared_count=0, images=False,
-                    limited=False, local_spacing=False):
+                    limited=False, local_spacing=False, stronger=None):
     """Select the provider, model and reason for an Overview stage."""
     route = "visual" if images else objective_route(stage, request, shared_count)
     if limited and route in ("standard", "deep") and not (supervisor and supervisor.model):
@@ -23,6 +23,9 @@ def objective_model(stage, request, supervisor, everyday, catalog, *, shared_cou
     provider = "codex"
     model = None if local_spacing else everyday or pick_model(catalog, route)
     reason = f" Automatic {route} route." if model and not everyday else ""
+    if stronger and not limited and not local_spacing:
+        model = stronger
+        reason = " Configured stronger worker for a coordinated edit."
     if supervisor and stage in ("Inspect", "Review"):
         if images and not PROVIDERS[supervisor.provider].accepts_images:
             model = pick_model(catalog, "visual")

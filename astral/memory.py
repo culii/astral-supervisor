@@ -60,7 +60,7 @@ def memory_rows(db, app, project, world, *, task_id=None, references=False):
         SELECT t.prompt, a.task_id, a.number, a.outcome, a.objective_stage,
                a.request_text, COALESCE(a.creator_note || char(10) || a.user_feedback,
                                         a.creator_note, a.user_feedback) AS user_feedback,
-               a.final_answer, a.work_route,
+               a.final_answer, a.work_route, a.inspection_key,
                a.model_reason, a.verification, a.diagnostic,
                COALESCE(a.finished_at, a.started_at) AS entry_date {reference_columns}
         FROM attempts a JOIN tasks t USING(task_id)
