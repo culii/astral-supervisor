@@ -149,7 +149,7 @@ Open **Tasks**, select the saved task and choose the action that matches your in
 
 For example, to fix a sequence, write *“Build the rooms in prompt one. Create the guardian in prompt two and test the full route only after it exists.”*
 
-Earlier attempts remain available. Select one to inspect **Attempt details**, **Worker output**, checks and diffs. Ordinary feedback cannot confirm a deployment or pass a check.
+Open **Final answer** to see what needs your attention, the full findings, remaining work and checks. **Expand final answer** opens a larger, scrollable view with **Copy full answer**. Selecting an earlier attempt shows its saved result. Return to the latest attempt for current instructions. **Attempt details** includes the plan history and **Worker output** preserves the original response. Ordinary feedback cannot confirm a deployment or pass a check.
 
 ### Autonomous production from a game design document
 

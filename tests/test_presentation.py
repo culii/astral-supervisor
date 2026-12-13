@@ -2,6 +2,8 @@ import json
 import unittest
 
 from astral.presentation import final_answer_text, task_result
+from astral.mission import Mission
+from astral.plans import Evidence, Phase, TaskPlan
 
 
 def attempt(outcome, answer=None, *, diff=None, diagnostic="", references=None, stage="Edit",
@@ -12,6 +14,48 @@ def attempt(outcome, answer=None, *, diff=None, diagnostic="", references=None, 
 
 
 class PresentationTests(unittest.TestCase):
+    def test_only_latest_answer_has_live_mission_recovery_instructions(self):
+        reason = "Planning stopped after one recovery attempt. No bounded patch was supplied."
+        phase = Phase("work", "astral", "Baseline", [], status="blocked",
+                      evidence=[Evidence(1, 11, "review_required", reason)])
+        plan = TaskPlan("fixture", "Build", "Build", ".", None, "direct", "Test",
+                        phases=[phase], mission=Mission(["Baseline", "Economy"]))
+        saved = attempt("blocked", json.dumps(dict(findings="The offer may be empty.",
+                        remaining_work=["Trace all offers."])), diagnostic=reason, stage="Inspect")
+        result = final_answer_text(saved, plan)
+        self.assertTrue(result.startswith("How to resume"))
+        self.assertIn("Continue task", result)
+        self.assertIn("Pass 1/2", result)
+        self.assertIn("Trace all offers.", result)
+        self.assertNotIn("How to resume", final_answer_text(saved, plan, historical=True))
+
+    def test_full_answer_preserves_long_findings_questions_and_all_items(self):
+        question = "Which save format should survive? " + ("Context. " * 60) + "Keep both?"
+        details = "First. Second. Third. " * 50 + "\nLast line with picker.js and [tier]."
+        saved = attempt("needs_clarification", json.dumps(dict(
+            findings=details, clarification_question=question, remaining_work=["Check A", "Check B"],
+            proposed_checks=["Touch", "Keyboard"], user_summary="Choose a format.")))
+        result = final_answer_text(saved)
+        self.assertTrue(result.startswith("Your input is needed\n" + question))
+        self.assertIn(details, result)
+        self.assertIn("1. Check A\n2. Check B", result)
+        self.assertIn("1. Touch\n2. Keyboard", result)
+        self.assertLess(len(task_result(saved)), len(result))
+
+    def test_full_answer_reports_blocker_without_leaking_credentials(self):
+        saved = attempt("blocked", json.dumps(dict(blocker="Connection expired.", findings="No changes.")),
+                        diagnostic="Could not refresh sbk_sensitive123.")
+        result = final_answer_text(saved)
+        self.assertIn("Connection expired.", result)
+        self.assertIn("Could not refresh [redacted]", result)
+        self.assertNotIn("sensitive123", result)
+        self.assertTrue(final_answer_text(saved, historical=True).startswith("Earlier attempt"))
+
+    def test_plain_text_and_savi_prompts_preserve_line_breaks_and_endings(self):
+        text = "One. Two. Three.\n" * 50 + "Final instruction."
+        for outcome in ("answered", "handoff_recommended"):
+            self.assertIn(text, final_answer_text(attempt(outcome, text)))
+
     def test_local_spawn_edit_does_not_offer_player_mode_before_dev_push(self):
         saved = attempt("needs_review", json.dumps({
             "findings": "Changed both gates.", "proposed_checks": ["Playtest both gates in Player Mode."],

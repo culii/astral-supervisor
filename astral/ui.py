@@ -31,7 +31,7 @@ from .settings_panel import SettingsPanel
 from .conversation import converse
 from .routing import work_route_label
 from .references import TEXT_FORMATS, read_references
-from .presentation import DEV_CONFIRMATION, dev_confirmed, final_answer_text, playtest_pending, task_result
+from .presentation import DEV_CONFIRMATION, answer_sections, dev_confirmed, playtest_pending, task_result
 from .memory_panel import MemoryPanel
 from .plan_recovery import recover_interrupted
 from .plans import describe_plan
@@ -52,6 +52,20 @@ def set_text(widget: tk.Text, value: str) -> None:
     widget.delete("1.0", "end")
     widget.insert("1.0", value)
     widget.configure(state="disabled")
+
+
+def show_answer(widget, sections):
+    widget.configure(state="normal", spacing2=2, spacing3=2, undo=False)
+    widget.delete("1.0", "end")
+    widget.tag_configure("heading", foreground=ACCENT, font=("Segoe UI", 11, "bold"))
+    for index, (heading, body) in enumerate(sections):
+        if index:
+            widget.insert("end", "\n\n")
+        if heading:
+            widget.insert("end", heading + "\n", "heading")
+        widget.insert("end", body, ())
+    widget.configure(state="disabled")
+    widget.yview_moveto(0)
 
 
 def text_area(parent, *, height: int, wrap: str = "word"):
@@ -401,10 +415,11 @@ class AstralWindow:
         self.tasks.bind("<<TreeviewSelect>>", self.task_selected)
 
         ttk.Label(panel, text="Latest result", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(panel, text="Expand final answer", command=self.expand_answer).grid(row=0, column=0, sticky="e")
         result = ttk.Frame(panel)
         result.grid(row=1, column=0, sticky="ew", pady=(5, 8))
         self.latest_result = tk.StringVar(self.root, "Select a saved task.")
-        latest_frame, latest_text = text_area(result, height=5)
+        latest_frame, latest_text = text_area(result, height=4)
         latest_frame.pack(fill="x")
         set_text(latest_text, self.latest_result.get())
         self.latest_result.trace_add("write", lambda *_: set_text(latest_text, self.latest_result.get()))
@@ -1341,6 +1356,35 @@ class AstralWindow:
             self.retry_entry.configure(state=state)
             self.retry_button.configure(state=state)
 
+    def expand_answer(self):
+        selected = self.attempts.selection()
+        if not self.history or not selected:
+            self.status.set("Select an attempt to read its answer.")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"Astral · Final answer · Attempt {selected[0]}")
+        dialog.geometry(f"{min(900, dialog.winfo_screenwidth()-80)}x{min(760, dialog.winfo_screenheight()-110)}")
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
+        frame, text = text_area(dialog, height=10)
+        frame.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+        text.configure(font=("Segoe UI", 11), padx=18, pady=14)
+        show_answer(text, self.answer_sections)
+        actions = ttk.Frame(dialog)
+        actions.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text.get("1.0", "end-1c"))
+            button.configure(text="Copied")
+
+        button = ttk.Button(actions, text="Copy full answer", command=copy)
+        button.pack(side="left")
+        ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        text.focus_set()
+        return dialog
+
     def show_attempt(self, _event=None):
         selected = self.attempts.selection()
         if self.history is None or not selected:
@@ -1381,11 +1425,11 @@ class AstralWindow:
         set_text(self.summary, summary)
         self.link_context_sources(summary, attempt["conversation_context"])
         answer = attempt["final_answer"]
-        result = final_answer_text(attempt)
-        if self.history.plan and self.history.plan.mission and attempt["number"] == self.history.attempts[-1]["number"]:
-            result = result + "\n\n" + self.history.plan.mission.summary()
-        set_text(self.answer, result)
-        self.answer.yview_moveto(0)
+        sections = answer_sections(attempt, self.history.plan,
+                                   historical=attempt["number"] != self.history.attempts[-1]["number"])
+        if sections != getattr(self, "answer_sections", None) or not self.answer.get("1.0", "end-1c"):
+            self.answer_sections = sections
+            show_answer(self.answer, sections)
         set_text(self.worker_output, answer if answer is not None else "Worker output unavailable.")
         diff = attempt["diff"]
         set_text(self.diff, "Git diff unavailable." if diff is None else diff or "No Git changes.")

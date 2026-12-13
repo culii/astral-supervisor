@@ -3,6 +3,8 @@
 import json
 import re
 
+from .spawn import CREDENTIAL
+
 
 FILE = re.compile(r"(?<!\w)[\w./\\-]+\.(?:py|js|jsx|ts|tsx|json|md|txt|html|css|ya?ml|png|jpe?g|webp)\b", re.I)
 PATH = re.compile(r"\b[A-Za-z]:\\[^\s,;]+")
@@ -108,22 +110,124 @@ def _remaining_work(fields):
                  if isinstance(item, str) and item.strip()), "")
 
 
-def final_answer_text(attempt):
-    """Keep saved action items visible before the explanation."""
+def _lines(value):
+    items = value if isinstance(value, list) else [value]
+    return list(dict.fromkeys(s.strip() for s in items if isinstance(s, str) and s.strip()))
+
+
+def _numbered(items):
+    return "\n".join(f"{n}. {item}" for n, item in enumerate(items, 1))
+
+
+def answer_sections(attempt, plan=None, *, historical=False):
+    """Full saved response. Only the latest attempt may advertise live plan actions."""
     fields = _worker_fields(attempt)
-    items = fields.get("remaining_work")
-    if attempt["outcome"] != "answered" or not isinstance(items, list):
-        return task_result(attempt)
-    steps = list(dict.fromkeys(step for item in items if (step := plain_excerpt(item, 300, 2))))
-    if not steps:
-        return task_result(attempt)
-    advice = "\n".join([*steps, plain_excerpt(fields.get("user_summary"))])
-    guard = DEV_FIRST + "\n\n" if _wait_for_dev(attempt, advice) else ""
-    result = guard + "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
-    findings = plain_excerpt(fields.get("findings"), 450, 3)
-    if findings:
-        result += "\n\nWhat Astral found\n" + findings
-    return result
+    raw = (_field(attempt, "final_answer") or "").strip()
+    outcome = attempt["outcome"]
+    diagnostic = _field(attempt, "diagnostic") or ""
+    sections = []
+
+    def add(title, body):
+        if isinstance(body, str) and body.strip():
+            body = CREDENTIAL.sub("[redacted]", body.strip())
+            if not any(text == body for _, text in sections):
+                sections.append((title, body))
+
+    steps = _lines(fields.get("remaining_work"))
+    checks = _lines(fields.get("proposed_checks"))
+    question = fields.get("clarification_question") or next(
+        (q for q in (SCOPE_QUESTION, EXPANSION_QUESTION, PREPARATION_QUESTION) if diagnostic.endswith(q)), "")
+    phase = plan.current if plan and not historical else None
+    if historical:
+        add("Earlier attempt", "This is a saved result. Select the latest attempt for the current action.")
+    elif plan and plan.hold:
+        add("Task paused", plan.next_action[1])
+    elif plan and plan.signed_off:
+        add("Task complete", "Creator checks were recorded.")
+    elif plan and plan.retry_production_inspection:
+        add("How to resume", "In Your feedback, enter Continue and select Continue task.")
+        add("Why Astral stopped", "The inspection could not verify this pass or identify a safe edit. "
+            "Astral can retry the inspection without you choosing a file.")
+    elif phase and phase.handoff:
+        owner, action = plan.next_action
+        add("Monitoring" if owner == "astral" else "Your next step", action)
+    elif outcome == "needs_clarification":
+        add("Your input is needed", question or (plan.next_action[1] if phase else diagnostic))
+        add("How to reply", "Enter your answer in Your feedback and select Continue task.")
+    elif outcome == "dev_push_failed":
+        add("Deployment unconfirmed", "Compare the saved Git diff with Spawn dev before retrying or playtesting.")
+    elif outcome in ("blocked", "timeout", "launch_failure", "brief_failed"):
+        add("Why Astral stopped", fields.get("blocker") or diagnostic or task_result(attempt))
+        if re.search(r"\b(?:quota|allowance|usage limit)\b", diagnostic, re.I):
+            add("Your next step", "Retry after your usage resets or select an available provider.")
+        elif phase:
+            add("Your next step", plan.next_action[1])
+    elif phase and phase.worker == "creator":
+        add("Your next step", plan.next_action[1])
+        if phase.kind in ("review", "playtest"):
+            add("Checks to complete", _numbered(phase.checks))
+            revision = plan.playtest_revision if phase.kind == "playtest" else None
+            if not plan.world or phase.kind != "playtest" or revision:
+                add("After all checks pass", "In Your feedback, enter the following line and one passing "
+                    "observation per check in order. Select Continue task.\nSign off checks"
+                    + (f" at {revision}" if revision else ""))
+            checks = [item for item in checks if item not in phase.checks]
+    elif outcome == "handoff_recommended":
+        add("Your next step", "Send the prompts and assigned images to Savi. Then choose Savi has started.")
+    elif outcome == "running" or (phase and phase.status == "running"):
+        add("In progress", "Astral is working. No reply is needed.")
+    elif phase and outcome != "answered":
+        owner, action = plan.next_action
+        add("Your next step" if owner == "creator" else "Astral’s next step", action)
+
+    if plan and not historical and plan.mission:
+        add("Production progress", plan.mission.focus)
+    guard = not historical and not (plan and (plan.signed_off or plan.playtest_revision)) and (
+        _wait_for_dev(attempt, raw) or (spawn_result(attempt) and _field(attempt, "diff")
+                                       and not dev_confirmed(attempt)))
+    if guard and outcome != "blocked":
+        add("", DEV_FIRST)
+    if steps and outcome == "answered":
+        add("Next steps", _numbered(steps))
+    add("Summary", fields.get("user_summary"))
+    if steps and outcome != "answered":
+        add("Remaining work", _numbered(steps))
+    add("Question at this point" if historical else "Question", question)
+    add("Reported blocker", fields.get("blocker"))
+    findings = fields.get("findings")
+    if not fields and raw:
+        findings = task_result(attempt) if raw == "ASTRAL_OK" else raw
+    elif fields and not findings:
+        findings = fields.get("answer") or fields.get("message") or fields.get("result")
+    if outcome == "success" and isinstance(findings, str):
+        findings = re.sub(r"\bREADME\b(?!\.\w)", "project documentation", findings)
+    add("Savi prompts" if outcome == "handoff_recommended" else "What Astral found", findings)
+    if guard and outcome == "blocked" and checks:
+        add("Before playtesting", DEV_FIRST)
+    add("Previously suggested checks" if plan and plan.signed_off else "Suggested checks", _numbered(checks))
+    if outcome != "success":
+        add("Files mentioned", "\n".join(_lines(fields.get("affected_files"))))
+    add("Verification", _field(attempt, "verification"))
+    if dev_confirmed(attempt):
+        add("Confirmed deployment", "Spawn dev updated to " + DEV_CONFIRMATION.search(diagnostic)[1])
+    if outcome in ("blocked", "needs_review", "dev_push_failed", "timeout", "launch_failure", "brief_failed"):
+        add("Supervisor details", diagnostic)
+    if plan and not historical and plan.mission:
+        m = plan.mission
+        add("Checked passes", "\n\n".join(m.reports))
+        if not m.done:
+            add("Deferred checks", _numbered(m.pending))
+        if m.routes:
+            add("Work history", "See Attempt details for the production history. "
+                "Select an attempt in the timeline to read its full findings.")
+    if not sections or (not raw and not diagnostic and outcome != "running"):
+        add("Result", task_result(attempt))
+    return sections
+
+
+def final_answer_text(attempt, plan=None, *, historical=False):
+    return "\n\n".join((title + "\n" if title else "") + body
+                       for title, body in answer_sections(attempt, plan, historical=historical))
 
 
 def task_result(attempt):

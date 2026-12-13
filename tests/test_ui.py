@@ -125,6 +125,15 @@ class DesktopTests(unittest.TestCase):
         answer.yview_moveto(1)
         self.root.update()
         self.assertEqual(answer.yview()[1], 1.0)
+        self.assertEqual(answer.get("1.0", "end").count("The expanded area is connected."), 30)
+        self.assertTrue(answer.tag_ranges("heading"))
+        dialog = self.window.expand_answer()
+        self.root.update()
+        expanded = next(child for frame in dialog.winfo_children() for child in frame.winfo_children()
+                        if child.winfo_class() == "Text")
+        self.assertEqual(expanded.get("1.0", "end"), answer.get("1.0", "end"))
+        self.assertGreater(expanded.winfo_height(), answer.winfo_height())
+        dialog.destroy()
 
     def test_memory_search_reopens_exact_spawn_attempt_and_refreshes(self):
         from astral.storage import active_world
