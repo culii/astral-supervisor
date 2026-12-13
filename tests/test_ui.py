@@ -1242,7 +1242,7 @@ class DesktopTests(unittest.TestCase):
         usage.open_button.invoke()
         self.root.update()
         self.assertEqual(self.window.current_page, self.window.history_page)
-        self.assertEqual(self.window.page_title.get(), "Task History")
+        self.assertEqual(self.window.page_title.get(), "Task Orchestrator")
         self.assertEqual(self.window.tasks.selection(), ("retried",))
         self.assertEqual(self.window.attempts.selection(), ("1",))
         self.assertIn("First answer", self.window.answer.get("1.0", "end"))

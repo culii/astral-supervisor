@@ -238,18 +238,38 @@ def list_tasks(workspace: Path) -> list[sqlite3.Row]:
     if connection is None:
         return []
     with closing(connection):
-        return connection.execute(
+        return read_task_rows(connection)
+
+
+def read_task_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    return connection.execute(
             """
+            WITH latest_plans AS (
+                SELECT task_id, MAX(version) AS version FROM task_plans GROUP BY task_id
+            )
             SELECT tasks.task_id, tasks.prompt, tasks.workspace, attempts.outcome, attempts.diagnostic,
                    attempts.number, attempts.requested_model, attempts.model_reason,
                    attempts.actual_model, attempts.objective_stage, attempts.model_provider,
                    attempts.final_answer, attempts.verification, attempts.diff, attempts.work_route,
-                   COALESCE(attempts.finished_at, attempts.started_at) AS updated_at
+                   COALESCE(attempts.finished_at, attempts.started_at) AS updated_at,
+                   CASE
+                       WHEN attempts.outcome = 'running' THEN 'running'
+                       WHEN plan.version IS NULL THEN NULL
+                       WHEN json_extract(plan.metadata, '$.hold') <> '' THEN 'paused'
+                       ELSE COALESCE((
+                           SELECT json_extract(phase.definition, '$.status') FROM plan_phases AS phase
+                           WHERE phase.task_id = tasks.task_id AND phase.version = plan.version
+                             AND json_extract(phase.definition, '$.status') NOT IN ('completed', 'superseded')
+                           ORDER BY phase.position LIMIT 1
+                       ), 'completed')
+                   END AS plan_state
             FROM tasks JOIN attempts ON attempts.task_id = tasks.task_id
               AND attempts.number = (SELECT MAX(number) FROM attempts WHERE task_id = tasks.task_id)
+            LEFT JOIN latest_plans ON latest_plans.task_id = tasks.task_id
+            LEFT JOIN task_plans AS plan ON plan.task_id = tasks.task_id AND plan.version = latest_plans.version
             ORDER BY updated_at DESC, tasks.task_id
             """
-        ).fetchall()
+    ).fetchall()
 
 
 def list_attempts(workspace: Path) -> list[sqlite3.Row]:

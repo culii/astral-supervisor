@@ -144,7 +144,12 @@ class SpawnPanel(ttk.Frame):
         except (OSError, sqlite3.Error):
             self.brief_status.set("Could not read saved Spawn or Savi records.")
 
-    def show_world(self, _event=None):
+    def show_handoff(self, attempt, objective):
+        """Open the requested saved brief even when the world has a newer handoff."""
+        self.world.set(attempt["savi_world"] or UNASSIGNED)
+        self.show_world(handoff={**dict(attempt), "prompt": objective})
+
+    def show_world(self, _event=None, *, handoff=None):
         world = self.world.get()
         if _event is not None and world.startswith("@"):
             self.select_world(world)
@@ -163,7 +168,9 @@ class SpawnPanel(ttk.Frame):
                          f"Source: {balance.source}\nUpdated: {balance.checked_at[:19].replace('T', ' ')} UTC"
                          + (" · Refresh before use" if balance.remaining and not balance.fresh else "")
                          if balance else "Remaining: Unknown\nSource: No creator report\nUpdated: Unknown")
-        handoff = self.handoff = self.handoffs.get(None if world == UNASSIGNED else world)
+        if handoff is None:
+            handoff = self.handoffs.get(None if world == UNASSIGNED else world)
+        self.handoff = handoff
         self.attachments = handoff["savi_attachments"] if handoff else None
         ready = handoff is not None and handoff["outcome"] == "handoff_recommended"
         self.brief_status.set("Draft ready to copy · Delivery unconfirmed" if ready else
