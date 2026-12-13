@@ -17,7 +17,7 @@ from .mission import CONTINUE, resume_mission
 from .planned_edit import implementation_paused
 from .routing import WorkRoute, choose_work_route, delegated_split, feedback_question
 from .plan_workflow import record_checks
-from .plans import read_plan, save_plan
+from .plans import get_plan, read_plan, save_plan
 from .progression import (APPROVAL, HANDOFF_ACTION, READ_PLAN, STOP, Information, continuation_notice, delivery_report,
                           replay_barrier, report, saved_plan, saved_status, status_question)
 
@@ -74,6 +74,29 @@ def _set_hold(app, task_id, expected_attempt, reason):
             save_plan(db, plan)
 
 
+SIGN_OFF = re.compile(r"\bsign off checks\b", re.I)
+
+
+def _interrupted_signoff(app, history):
+    """Recover a completed mission displaced by a misrouted sign-off before dispatch."""
+    plan = history.plan
+    latest = history.attempts[-1]
+    if (not plan or plan.mission or plan.version < 2 or not plan.current
+            or plan.current.kind != "work" or plan.current.status != "blocked"
+            or latest["objective_stage"] != "Inspect" or latest["outcome"] != "blocked"
+            or latest["model_calls"] != 0 or latest["diff"] or replay_barrier(history)
+            or not SIGN_OFF.search(latest["user_feedback"] or "")):
+        return None
+    prior = get_plan(app, plan.task_id, plan.version - 1)
+    if (not prior or not prior.mission or not prior.mission.done or not prior.mission.reports
+            or prior.world != plan.world or not prior.current or prior.current.kind != "playtest"
+            or prior.current.status != "awaiting_creator_input"):
+        return None
+    # The old revision may have moved. Recheck the last pass before offering sign-off.
+    prior.mission.reports.pop()
+    return prior.mission
+
+
 def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner=run_codex,
                   notify=lambda message: None, on_started=None, savi_writer=None, documents="", revise=False):
     """Resume the selected saved objective with explicit feedback, never new-task routing."""
@@ -106,6 +129,9 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     waiting = phase and phase.kind == "build"
     delivery = delivery_report(feedback) and not question and not revise
     barrier = replay_barrier(history)
+    if phase and phase.worker == "creator" and SIGN_OFF.search(feedback) and not SIGN_OFF.match(feedback):
+        raise ValueError("Start with the sign-off line from Attempt details on its own line, "
+                         f"then supply {len(phase.checks)} passing observations, one per check in order.")
     if revise and (not waiting or plan.hold or any(e.kind == "interrupted" for e in phase.evidence)):
         raise ValueError("Select an active handoff before revising.")
     if not revise and not question and not delivery and not (images or documents):
@@ -114,6 +140,8 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
                            and phase.status in ("awaiting_creator_input", "blocked")
                            and choose_work_route(feedback).mode != "read_only")):
             mission = resume_mission(history, feedback)
+            if not mission and continuing:
+                mission = _interrupted_signoff(app, history)
             if mission and not implementation_paused(feedback):
                 decision = next((e for e in reversed(phase.evidence) if e.kind == "decision"), None)
                 if continuing and decision:
@@ -276,7 +304,7 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
     selection = retry_model(override, latest["requested_model"], latest["number"])
     context = latest["savi_world"]
     plan = history.plan
-    if plan and plan.mission and plan.current and plan.current.kind == "work":
+    if (plan and plan.mission and plan.current and plan.current.kind == "work") or _interrupted_signoff(app, history):
         return continue_task(app, task_id, latest["creator_note"] or "continue",
                              expected_attempt=latest["number"], runner=objective_runner,
                              notify=notify, on_started=on_started, savi_writer=savi_writer)

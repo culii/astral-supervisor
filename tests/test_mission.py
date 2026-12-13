@@ -267,6 +267,35 @@ class MissionTests(unittest.TestCase):
         git(path, "remote", "add", "origin", "https://git.spawn.co/@fixture/test.git")
         return path
 
+    def test_prefixed_signoff_preserves_checks_and_legacy_retry_rechecks_current_dev(self):
+        self.spawn_repo()
+        with patch("astral.objectives.refresh_world", return_value="Fake dev verified"):
+            task = objective(self.app, self.repo, REQUEST, self.audit, documents=DOCS)
+            original = get_task(self.app, task).plan
+            message = f"all good continue Sign off checks at {original.playtest_revision}"
+            with self.assertRaisesRegex(ValueError, "sign-off line"):
+                continue_task(self.app, task, message, expected_attempt=2, runner=self.fail)
+            self.assertEqual(get_task(self.app, task).plan.version, original.version)
+
+            # Reproduce the prior direct-work route after a new dev save.
+            (self.repo / "game.py").write_text("score = 2\n")
+            self.commit()
+            with patch("astral.budget.ExecutionBudget.task_limit", new_callable=PropertyMock, return_value=2):
+                objective(self.app, self.repo, REQUEST, self.fail, task_id=task,
+                          review_feedback=message, expected_attempt=2, documents=DOCS)
+                blocked = get_task(self.app, task)
+                self.assertIsNone(blocked.plan.mission)
+                self.assertEqual(blocked.attempts[-1]["model_calls"], 0)
+                replay_task(self.app, task, objective_runner=self.audit)
+        restored = get_task(self.app, task).plan
+        self.assertTrue(restored.mission.done)
+        self.assertEqual(restored.current.kind, "playtest")
+        self.assertEqual(restored.current.checks, original.current.checks)
+        self.assertEqual(restored.playtest_revision, git(self.repo, "rev-parse", "HEAD").decode().strip())
+        self.assertNotEqual(restored.playtest_revision, original.playtest_revision)
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn('"focus": "Pass 2/2', self.calls[-1])
+
     def test_expired_connection_during_second_pass_resumes_same_pass(self):
         path = self.spawn_repo()
         with patch("astral.objectives.refresh_world", side_effect=[
