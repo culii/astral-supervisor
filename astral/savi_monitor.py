@@ -129,6 +129,7 @@ def _probe(app, task, phase_id, now, policy, manual=False):
     with _update(app, task, phase_id) as (_, h):
         if h.next_poll != claim:
             raise StaleHandoff("The monitoring state changed during the check.")
+        h.last_check = now
         if not ref or replace(ref, revision=None) != expected or not ref.revision:
             h.failures = min(h.failures + 1, 6)
             h.since = h.candidate = h.review = None
@@ -279,7 +280,7 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
 
 
 @workspace_operation
-def handoff_action(app, task, action, *, phase_id, text="", revision=None, now=None, policy=None,
+def handoff_action(app, task, action, *, phase_id, text="", revision=None, expected_brief=None, now=None, policy=None,
                    runner=run_codex, savi_writer=None, notify=lambda message: None, on_started=None):
     """Explicit creator actions. Copying or viewing a prompt never calls this."""
     from .replay import clean_feedback, continue_task
@@ -291,6 +292,8 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, now=N
     if not history:
         raise StaleHandoff("This task could not be found.")
     h = _waiting(history.plan, phase_id)
+    if expected_brief is not None and h.attempt != expected_brief:
+        raise StaleHandoff("The selected handoff has been replaced. Refresh before acting.")
     latest = history.attempts[-1]["number"]
     if action == "revise":
         return continue_task(app, task, clean_feedback(text), expected_attempt=latest, revise=True, **options)
@@ -330,6 +333,8 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, now=N
             else:
                 h.message = "Started. No verified dev baseline. Report the result manually to check the current files."
             return Information(h.message)
+        if not h.baseline:
+            h.last_check = now
     if not h.baseline:
         from .objectives import objective
         brief = history.attempts[h.attempt - 1]

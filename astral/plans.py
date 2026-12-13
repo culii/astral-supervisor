@@ -65,6 +65,7 @@ class Handoff:
     inspections: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     state_revision: str | None = None
+    last_check: float | None = None
 
 
 @dataclass

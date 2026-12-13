@@ -1,9 +1,11 @@
 """All refs, identities, deployments, model calls and time are private fixtures."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -11,10 +13,10 @@ from astral.edit import git
 from astral.plans import get_plan
 from astral.replay import continue_task
 from astral.runner import ProcessResult
-from astral.savi import available_prompt, record_handoff
+from astral.savi import available_prompt, record_handoff, save_lock_in_balance
 from astral.savi_monitor import Policy, StaleHandoff, handoff_action, probe_due, verify_probe
 from astral.spawn import Identity
-from astral.storage import WorkspaceBusy, workspace_operation
+from astral.storage import WorkspaceBusy, active_world, connect, workspace_operation
 from astral.tasks import get_task
 from astral.workers import WorkRoute
 
@@ -72,17 +74,22 @@ class MonitorTests(unittest.TestCase):
             "commit", "-m", "Simulated save")
         return git(self.server, "rev-parse", "HEAD").decode().strip()
 
-    def prepare(self, scope="Build a gate named NorthGate", *, direct="", phases=None, order="savi_first"):
+    def prepare(self, scope="Build a gate named NorthGate", *, direct="", phases=None, order="savi_first",
+                images=(), assignments=()):
         def writer(root, prompt, output, timeout, **kwargs):
-            output.write_text(json.dumps({"prompts": phases or [{"text": scope, "phase": {
-                "provides": ["gate"], "object_names": ["NorthGate"]}}]}))
+            draft = {"prompts": phases or [{"text": scope, "phase": {
+                "provides": ["gate"], "object_names": ["NorthGate"]}}]}
+            if assignments:
+                draft["stage_reason"] = "Place the gate before checking it in the lane."
+                draft["input_images"] = assignments
+            output.write_text(json.dumps(draft))
             return ProcessResult(0)
 
         self.writer = writer
         route = WorkRoute("mixed" if direct else "savi", "Fake build", direct, scope,
                           order=order if direct else "")
         self.task = record_handoff(self.app, None, scope, route.reason, WORLD, lambda _: None,
-                                   writer=writer, work_route=route)
+                                   writer=writer, work_route=route, images=images)
         self.phase = self.plan.current.phase_id
 
     @property
@@ -124,6 +131,187 @@ class MonitorTests(unittest.TestCase):
             self.assertIn("No change", self.probe(120).message)
         self.assertEqual((self.fetches, self.reads), (0, 3))
         self.assertEqual(len(get_task(self.app, self.task).attempts), 1)
+
+    def test_spawn_screen_drives_persistent_monitoring_and_saved_versions(self):
+        import tkinter as tk
+
+        from astral.savi_image import write_flower_reference
+        from astral.ui import AstralWindow
+
+        arena = "@other/arena"
+        links = [(WORLD, "Codex", "@@tester", "editor", "2026-12-12T15:00:00+00:00"),
+                 (arena, "Claude", "@@builder", "owner", "2026-12-12T16:00:00+00:00")]
+        missing = self.app / "layout.png"
+        image = self.app / "lighting.png"
+        for fixture in (missing, image):
+            write_flower_reference(fixture)
+        self.prepare(phases=[
+            {"text": "Build the gate named NorthGate.", "phase": {
+                "provides": ["gate"], "object_names": ["NorthGate"]}},
+            {"text": "Check the gate in the lane.", "phase": {"requires": ["gate"]}},
+        ], images=(missing, image), assignments=[
+            {"image_index": 1, "prompt_numbers": [1], "purpose": "Place the gate"},
+            {"image_index": 2, "prompt_numbers": [2], "purpose": "Check the lighting"},
+        ])
+        missing.unlink()
+        save_lock_in_balance(self.app, "owner", 0)
+        save_lock_in_balance(self.app, "other", 3, source="Fixture report")
+        active_world(self.app, WORLD)
+        with closing(connect(self.app, create=True)) as db, db:
+            db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES ('legacy', ?, 'Refine the arena')",
+                       (str(self.app),))
+            db.execute("""INSERT INTO attempts(task_id, number, started_at, outcome, objective_stage, final_answer)
+                          VALUES ('legacy', 1, '2026-01-01', 'handoff_recommended', 'Savi handoff', ?)""",
+                       (f"Target world: {arena}\nRefine the arena",))
+
+        now = 100
+        self.enterContext(patch("astral.ui.saved_worlds", return_value={WORLD, arena}))
+        self.enterContext(patch("astral.spawn_panel.saved_links", return_value=links))
+        self.enterContext(patch("astral.ui.handoff_action", side_effect=lambda *args, **kwargs: handoff_action(
+            *args, **kwargs, now=now, policy=POLICY)))
+        self.enterContext(patch("astral.ui.probe_due", side_effect=lambda app: self.probe(now)))
+        image_copy = self.enterContext(patch("astral.ui.copy_image", return_value=True))
+
+        def inspect(root, prompt, output, timeout, **kwargs):
+            self.assertEqual(kwargs["sandbox"], "read-only")
+            return self.report(output, delivery_ready=False, remaining_work=["Review the gate in the lane."])
+
+        def settle(root):
+            for _ in range(2000):
+                if not root.tk.dooneevent(tk._tkinter.DONT_WAIT):
+                    return
+            self.fail("The Spawn screen kept scheduling Tk events without settling.")
+
+        def open_window():
+            try:
+                root = tk.Tk()
+            except tk.TclError as error:
+                self.skipTest(f"Tk display unavailable: {error}")
+            root.withdraw()
+            window = AstralWindow(root, self.app, self.fail, objective_runner=inspect, savi_writer=self.writer)
+            window.next_probe = float("inf")
+            window.show_page(window.spawn_page)
+            settle(root)
+            return root, window, window.spawn_page
+
+        def pump(done):
+            deadline = time.monotonic() + 10
+            while not done():
+                settle(root)
+                if time.monotonic() >= deadline:
+                    self.fail(f"Timed out waiting for the Spawn screen. {window.status.get()}")
+                time.sleep(0.01)
+            settle(root)
+
+        def select(world):
+            page.world.set(world)
+            page.world_picker.event_generate("<<ComboboxSelected>>")
+            settle(root)
+
+        def poll(at):
+            nonlocal now
+            now = at
+            window.next_probe = 0
+            pump(lambda: window.probing)
+            pump(lambda: not window.probing and not window.active)
+            window.next_probe = float("inf")
+
+        root, window, page = open_window()
+        try:
+            self.assertIn("@owner · 0 last reported", page.balance.get())
+            self.assertIn(f"{WORLD}@dev", page.destination.cget("text"))
+            self.assertEqual(page.references.set("0", "status"), "Missing")
+            self.assertEqual(page.references.set("1", "status"), "Available")
+            self.assertEqual(page.state_badge.cget("text"), "Ready to copy")
+            page.prompt_picker.current(1)
+            page.show_prompt(object())
+            self.assertEqual(page.preview_path, image)
+            self.assertIn("Requires gate", page.ordering.cget("text"))
+            with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as clipboard:
+                page.copy_prompt.invoke()
+                clipboard.assert_called_once_with(page.prompt_text(1))
+            page.copy_image.invoke()
+            pump(lambda: not window.image_copy_active)
+            image_copy.assert_called_once_with(image)
+            self.assertIsNone(self.handoff.started)
+            page.primary.invoke()
+            pump(lambda: not window.active)
+            self.assertEqual(page.state_badge.cget("text"), "Monitoring dev")
+            self.assertEqual(page.prompt_picker.current(), 1)
+        finally:
+            root.after_cancel(window.poll_job)
+            root.destroy()
+
+        root, window, page = open_window()
+        try:
+            self.assertEqual(page.state_badge.cget("text"), "Monitoring dev")
+            with patch("astral.spawn_panel.HandoffText") as dialog:
+                dialog.return_value.result = "Savi has begun placing the gate."
+                page.invoke("note")
+                pump(lambda: not window.active)
+            self.assertEqual(self.handoff.notes, ["Savi has begun placing the gate."])
+            page.invoke("pause")
+            pump(lambda: not window.active)
+            self.assertIsNone(self.handoff.next_poll)
+            page.invoke("start")
+            pump(lambda: not window.active)
+            self.assertIsNotNone(self.handoff.next_poll)
+
+            (self.server / "game.py").write_text("score = 1\n")
+            unrelated = self.save()
+            select(arena)
+            self.assertEqual(window.spawn_context, arena)
+            self.assertIn("@other · 3 last reported", page.balance.get())
+            self.assertIn("Fixture report", page.balance.get())
+            self.assertIn("Lifecycle unrecorded", page.state_badge.cget("text"))
+            self.assertIsNone(page.preview_path)
+            poll(110)
+            self.assertIn("Lifecycle unrecorded", page.state_badge.cget("text"))
+            self.assertNotIn(unrelated[:12], page.monitor_detail.cget("text"))
+            select(WORLD)
+            self.assertEqual(page.state_badge.cget("text"), "Changes detected")
+            self.assertIn(unrelated[:12], page.monitor_detail.cget("text"))
+            self.assertEqual(self.handoff.last_check, 110)
+            poll(130)
+            self.assertIn("No relevant construction", page.monitor_message.cget("text"))
+            self.assertIsNone(self.plan.playtest_revision)
+
+            revision = self.save([self.gate])
+            now = 140
+            page.finish.invoke()
+            pump(lambda: not window.active)
+            self.assertEqual(page.state_badge.cget("text"), "Changes detected")
+            now = 160
+            page.primary.invoke()
+            pump(lambda: not window.active)
+            self.assertEqual(page.state_badge.cget("text"), "Verification required")
+            self.assertEqual(self.handoff.review, revision)
+            with patch("astral.spawn_panel.messagebox.askyesno", return_value=True):
+                page.invoke("confirm")
+                pump(lambda: not window.active)
+            self.assertEqual(self.plan.playtest_revision, revision)
+            self.assertEqual(page.state_badge.cget("text"), "Verified")
+            self.assertEqual(page.handoff["number"], 1)
+
+            self.prepare("Build a gate named NorthGate on the eastern path")
+            page.refresh()
+            with patch("astral.spawn_panel.HandoffText") as dialog:
+                dialog.return_value.result = "Put the gate beside the eastern path instead."
+                page.invoke("revise")
+                pump(lambda: not window.active)
+            self.assertEqual(page.handoff["number"], 2)
+            historical = next(i for i, label in enumerate(page.handoff_picker["values"])
+                              if label.startswith("Superseded · Attempt 1"))
+            page.handoff_picker.current(historical)
+            page.select_handoff()
+            self.assertEqual(page.state_badge.cget("text"), "Superseded")
+            self.assertFalse(page.actionable)
+            page.open_task.invoke()
+            self.assertEqual(window.tasks.selection(), (self.task,))
+            self.assertEqual(window.attempts.selection(), ("1",))
+        finally:
+            root.after_cancel(window.poll_job)
+            root.destroy()
 
     def test_different_world_and_expired_identity_back_off_and_timeout(self):
         self.prepare()

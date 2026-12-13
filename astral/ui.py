@@ -38,7 +38,7 @@ from .memory_panel import MemoryPanel
 from .plan_recovery import recover_interrupted
 from .plans import describe_plan
 from .progression import Information
-from .savi_monitor import handoff_action, probe_due, verify_probe
+from .savi_monitor import Probe, handoff_action, probe_due, verify_probe
 from .workflow_view import (
     PHASE_NAMES, STATE_COLORS, activity_sections, available_handoff, confirmed_dev, next_step,
     phase_outcome, phase_sections, progress, state_label, worker_label, workflow_state,
@@ -57,7 +57,13 @@ BORDER = "#36455d"
 
 def wrapped_label(parent, **options):
     label = ttk.Label(parent, justify="left", **options)
-    label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width)))
+
+    def wrap(event):
+        width = max(1, event.width)
+        if int(label.cget("wraplength") or 0) != width:
+            label.configure(wraplength=width)
+
+    label.bind("<Configure>", wrap)
     return label
 
 
@@ -215,6 +221,8 @@ class AstralWindow:
         self.pinned_attempts = {}
         self.displayed_attempt = None
         self.running_task = None
+        self.spawn_worker_scope = None
+        self.spawn_footer = None
         self.follow_worker = False
         self.overview_history = None
         self.status = tk.StringVar(root, "Ready")
@@ -346,8 +354,11 @@ class AstralWindow:
         self.route.trace_add("write", lambda *_: self.update_overview_workflow())
         self.show_overview_allowance()
         self.spawn_page = SpawnPanel(content, app_root, self.open_saved_attempt, self.update_lock_ins,
-                                     self.copy_to_clipboard, text_area, set_text,
-                                     copy_reference=self.copy_image_in_background,
+                                     self.copy_spawn_prompt, text_area, set_text,
+                                     copy_reference=self.copy_spawn_image,
+                                     scroll_page=ScrollPage,
+                                     dispatch=self.submit_spawn_handoff,
+                                     scope_changed=self.clear_spawn_result,
                                      selected_world=self.spawn_context, select_world=self.select_spawn_world)
         self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor, self.check_models)
         self.memory_page = MemoryPanel(content, app_root, self.open_saved_attempt, text_area, set_text)
@@ -426,16 +437,27 @@ class AstralWindow:
         )):
             panel.grid(row=0, column=index, sticky="nsew", padx=(0, 6) if index < 2 else 0)
             ttk.Label(panel, text=title, style="Heading.TLabel").pack(anchor="w")
-        self.allowance_summary = wrapped_label(allowance)
+        self.allowance_summary = ttk.Label(allowance, justify="left", wraplength=200)
         self.allowance_summary.pack(fill="x", pady=(4, 5))
         ttk.Button(allowance, text="Refresh allowance",
                    command=lambda: self.usage_tab.refresh_quota()).pack(anchor="w")
         self.lock_in_status = tk.StringVar(self.root)
-        wrapped_label(lock_ins, textvariable=self.lock_in_status).pack(fill="x", pady=(4, 5))
+        lock_in_summary = ttk.Label(lock_ins, textvariable=self.lock_in_status, justify="left", wraplength=200)
+        lock_in_summary.pack(fill="x", pady=(4, 5))
         ttk.Button(lock_ins, text="Update Lock-ins…", command=self.update_lock_ins).pack(anchor="w")
         self.show_lock_ins()
-        self.activity_summary = wrapped_label(activity)
+        self.activity_summary = ttk.Label(activity, justify="left", wraplength=200)
         self.activity_summary.pack(fill="x", pady=(4, 0))
+
+        def wrap_resources(event):
+            # The equal-width cards share the viewport. Wrapping from a
+            # label's measured width can shift the requested width of the row.
+            width = max(1, (event.width - 7) // 3 - 30)
+            for label in (self.allowance_summary, lock_in_summary, self.activity_summary):
+                if int(label.cget("wraplength")) != width:
+                    label.configure(wraplength=width)
+
+        self.command.canvas.bind("<Configure>", wrap_resources, add="+")
 
     def show_overview_allowance(self):
         self.allowance_summary.configure(text=self.usage_tab.quota.get())
@@ -588,6 +610,8 @@ class AstralWindow:
         if self.current_page is not None:
             if self.current_page == self.usage_tab:
                 self.usage_tab.stop_quota_polling()
+            elif self.current_page == self.spawn_page:
+                self.spawn_page.close_preview()
             self.current_page.grid_remove()
             self.nav_buttons[self.current_page].state(["!selected"])
         self.current_page = view
@@ -860,6 +884,31 @@ class AstralWindow:
             self.events.put(("feedback_saved", task))
         return result
 
+    def submit_spawn_handoff(self, scope, phase, action, text, revision):
+        if self.active or self.spawn_page.scope != scope:
+            return
+        _, (task, attempt), _ = scope
+        self.start_worker("Updating the saved Savi handoff…", self.run_spawn_handoff,
+                          task, attempt, phase, action, text, revision, spawn_scope=scope)
+
+    def run_spawn_handoff(self, task, attempt, phase, action, text, revision):
+        result = handoff_action(self.app_root, task, action, phase_id=phase, text=text, revision=revision,
+                                expected_brief=attempt, runner=self.objective_runner, savi_writer=self.savi_writer,
+                                notify=self.stage_update, on_started=self.started)
+        if action == "revise" and result == task:
+            self.events.put(("brief_revised", (task, attempt)))
+        return result
+
+    def spawn_worker_visible(self):
+        if self.current_page != self.spawn_page or self.spawn_worker_scope is None:
+            return True
+        if isinstance(self.spawn_worker_scope, Probe):
+            probe = self.spawn_worker_scope
+            key = self.spawn_page.scope[1]
+            phase = self.spawn_page.phase
+            return key is not None and key[0] == probe.task and phase is not None and phase.phase_id == probe.phase
+        return self.spawn_page.scope == self.spawn_worker_scope
+
     def probe_handoffs(self):
         probe = None
         try:
@@ -957,8 +1006,9 @@ class AstralWindow:
         self.pause_production.set()
         self.pause_button.configure(state="disabled", text="Pausing after this step")
 
-    def start_worker(self, status, operation, *args):
+    def start_worker(self, status, operation, *args, spawn_scope=None):
         self.active = True
+        self.spawn_worker_scope = spawn_scope
         self.follow_worker = operation == self.run_objective
         self.pause_production.clear()
         self.pause_button.configure(state="normal", text="Pause after this step")
@@ -967,10 +1017,14 @@ class AstralWindow:
         self.overview_history = None
         self.copy_brief.pack_forget()
         self.copy_references.pack_forget()
-        self.workflow.set(status)
-        self.route.set("Waiting for the next stage.")
         self.set_form_state("disabled")
-        self.status.set(status)
+        if self.spawn_worker_visible():
+            self.workflow.set(status)
+            self.route.set("Waiting for the next stage.")
+            if spawn_scope is not None and self.current_page == self.spawn_page:
+                self.set_spawn_result(status)
+            else:
+                self.status.set(status)
         Thread(target=self.run_in_worker, args=(operation, *args)).start()
 
     def submit_objective(self):
@@ -1099,6 +1153,21 @@ class AstralWindow:
         self.status.set(message)
         return True
 
+    def set_spawn_result(self, message):
+        self.spawn_footer = self.spawn_page.scope, message
+        self.status.set(message)
+
+    def clear_spawn_result(self, scope):
+        if self.spawn_footer and self.spawn_footer[0] != scope:
+            if self.status.get() == self.spawn_footer[1]:
+                self.status.set("Ready")
+            self.spawn_footer = None
+
+    def copy_spawn_prompt(self, value, message):
+        copied = self.copy_to_clipboard(value, message)
+        self.spawn_footer = self.spawn_page.scope, self.status.get()
+        return copied
+
     def copy_savi_brief(self):
         if self.savi_brief:
             prompts = self.savi_brief.split(PROMPT_SEPARATOR)
@@ -1118,17 +1187,23 @@ class AstralWindow:
             path = Path(self.savi_images[0])
             self.copy_image_in_background(path, f"Copied {path.name} as an image.")
 
-    def copy_image_in_background(self, path, success_message):
+    def copy_spawn_image(self, path, success_message):
+        self.copy_image_in_background(path, success_message, scope=self.spawn_page.scope)
+
+    def copy_image_in_background(self, path, success_message, *, scope=None):
         if self.image_copy_active:
             return
         self.image_copy_active = True
         self.spawn_page.set_copying_image(True)
-        self.status.set(f"Copying {path.name}…")
+        if scope is not None:
+            self.set_spawn_result(f"Copying {path.name}…")
+        else:
+            self.status.set(f"Copying {path.name}…")
 
         def copy_reference():
             copied = path.is_file() and copy_image(path)
             message = success_message if copied else f"Could not copy {path.name}."
-            self.events.put(("image_copied", message))
+            self.events.put(("image_copied", (scope, message)))
 
         Thread(target=copy_reference, daemon=True).start()
 
@@ -1175,6 +1250,7 @@ class AstralWindow:
         if self.spawn_context != world:
             self.pending_objective = None
         self.spawn_context = world
+        self.spawn_page.world.set(world)
         self.spawn_status.set(f"Active Spawn world: {world}")
         self.show_lock_ins()
         self.spawn_build = True
@@ -1236,6 +1312,7 @@ class AstralWindow:
 
     def set_form_state(self, state: str):
         self.objective_button.configure(state=state)
+        self.spawn_page.set_busy(state == "disabled")
         self.update_retry_controls()
 
     def poll_events(self):
@@ -1247,9 +1324,11 @@ class AstralWindow:
                     if self.active or not value:
                         continue
                     if value.ready:
-                        self.start_worker(value.message, self.check_stable_dev, value)
+                        self.start_worker(value.message, self.check_stable_dev, value, spawn_scope=value)
                     else:
                         self.refresh_history(keep_selection=True)
+                        if self.current_page == self.spawn_page:
+                            self.spawn_page.refresh(keep_brief=True)
                 elif event == "probe_error":
                     self.next_probe = time.monotonic() + 90
                     if not self.active:
@@ -1259,7 +1338,8 @@ class AstralWindow:
                     self.usage_tab.update_discovery("codex", cached_models())
                     self.settings_page.refresh_choices()
                 elif event == "stage":
-                    self.workflow.set(value)
+                    if self.spawn_worker_visible():
+                        self.workflow.set(value)
                     if self.active:
                         self.refresh_history(keep_selection=True)
                 elif event == "feedback_saved":
@@ -1296,7 +1376,19 @@ class AstralWindow:
                 elif event == "image_copied":
                     self.image_copy_active = False
                     self.spawn_page.set_copying_image(False)
-                    self.status.set(value)
+                    scope, message = value
+                    if scope is not None and self.current_page == self.spawn_page and scope == self.spawn_page.scope:
+                        self.set_spawn_result(message)
+                    elif scope is None or self.current_page != self.spawn_page:
+                        self.status.set(message)
+                elif event == "brief_revised":
+                    if self.current_page == self.spawn_page and self.spawn_worker_visible():
+                        task, previous = value
+                        history = get_task(self.app_root, task)
+                        latest = history.attempts[-1]
+                        if latest["number"] > previous:
+                            self.spawn_page.refresh(keep_brief=True)
+                            self.spawn_page.show_handoff(latest, history.task["prompt"])
                 elif event == "spawn_finished":
                     self.active = False
                     self.running_task = None
@@ -1316,29 +1408,45 @@ class AstralWindow:
                         self.objective_input.delete("1.0", "end")
                 elif event == "running":
                     self.running_task = value
-                    self.refresh_after_worker(value)
+                    self.refresh_after_worker(value, announce=self.spawn_worker_visible(),
+                                              keep_spawn_brief=self.spawn_worker_scope is not None)
                     plan = get_task(self.app_root, value).plan
                     if plan and plan.mission and not plan.mission.done:
                         self.pause_button.grid(row=0, column=2, sticky="e", padx=8)
                 else:
+                    visible = self.spawn_worker_visible()
+                    scoped = self.spawn_worker_scope is not None
+                    self.spawn_worker_scope = None
                     self.active = False
                     self.running_task = None
                     self.pause_button.grid_remove()
                     self.set_form_state("normal")
                     if event == "information":
                         self.refresh_history(keep_selection=True)
-                        self.workflow.set(value)
-                        self.status.set(value)
+                        if self.current_page == self.spawn_page:
+                            self.spawn_page.refresh(keep_brief=scoped)
+                        if visible:
+                            self.workflow.set(value)
+                            if scoped and self.current_page == self.spawn_page:
+                                self.set_spawn_result(value)
+                            else:
+                                self.status.set(value)
                         if self.current_page == self.history_page:
                             self.feedback_info.set(value)
                     elif event == "error":
                         self.refresh_history(keep_selection=True)
-                        self.route.set("Execution stopped. See the message below.")
-                        self.status.set(value)
-                        self.workflow.set(value)
+                        if self.current_page == self.spawn_page:
+                            self.spawn_page.refresh(keep_brief=scoped)
+                        if visible:
+                            self.route.set("Execution stopped. See the message below.")
+                            if scoped and self.current_page == self.spawn_page:
+                                self.set_spawn_result(value)
+                            else:
+                                self.status.set(value)
+                            self.workflow.set(value)
                     else:
-                        self.refresh_after_worker(value)
-                        if event == "finished":
+                        self.refresh_after_worker(value, announce=visible, keep_spawn_brief=scoped)
+                        if event == "finished" and (not scoped or visible):
                             self.notify_finished(value)
         except Empty:
             pass
@@ -1403,19 +1511,20 @@ class AstralWindow:
                 self.root.deiconify()
                 self.root.lift()
                 self.show_page(self.spawn_page)
+                self.spawn_page.show_handoff(attempt, history.task["prompt"])
 
             ttk.Button(content, text="Open Spawn & Savi", command=open_handoff).pack(side="left", padx=6)
         ttk.Button(content, text="Dismiss", command=notification.destroy).pack(side="right")
         self.root.bell()
 
-    def refresh_after_worker(self, task_id):
+    def refresh_after_worker(self, task_id, *, announce=True, keep_spawn_brief=False):
         if self.current_page == self.memory_page:
             self.memory_page.refresh()
         if self.current_page == self.spawn_page:
-            self.spawn_page.refresh()
+            self.spawn_page.refresh(keep_brief=keep_spawn_brief)
         if self.current_page == self.usage_tab:
             self.usage_tab.refresh_quota()
-        self.refresh_history(task_id, announce=True,
+        self.refresh_history(task_id, announce=announce,
                              keep_selection=not self.follow_worker or self.current_page == self.history_page)
 
     def refresh_overview(self, rows, focus):

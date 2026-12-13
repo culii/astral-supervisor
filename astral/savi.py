@@ -245,7 +245,8 @@ def save_lock_in_balance(app, account, remaining, *, source="Creator report"):
         db.execute("INSERT OR REPLACE INTO savi_creator_balances VALUES (?, ?, ?, ?)", (account, remaining, utc_now(), source))
 
 
-def saved_handoffs(app):
+def handoff_history(app):
+    """Return saved briefs grouped by world, newest first."""
     connection = connect(app)
     if connection is None:
         return {}
@@ -254,13 +255,17 @@ def saved_handoffs(app):
                              WHERE objective_stage='Savi handoff' AND outcome IN ('handoff_recommended', 'brief_failed')
                                AND final_answer IS NOT NULL
                              ORDER BY COALESCE(finished_at, started_at) DESC, a.task_id, a.number DESC""")
-        latest = {}
+        history = {}
         for row in rows:
             first_line = row["final_answer"].split("\n", 1)[0].removeprefix("/lock-in ")
             world = row["savi_world"] or first_line.removeprefix("Target world: ")
             world = world.lower() if WORLD.fullmatch(world) and not CREDENTIAL.search(world) else None
-            latest.setdefault(world, row)
-        return latest
+            history.setdefault(world, []).append(row)
+        return history
+
+
+def saved_handoffs(app):
+    return {world: rows[0] for world, rows in handoff_history(app).items()}
 
 
 def savi_route(request, connection_context, *, use_saved_world=False, project=None, app=None):
