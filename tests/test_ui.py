@@ -904,6 +904,37 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.settings_page.everyday.get(), "")
         self.assertEqual(self.window.usage_tab.header_model.get(), "Astra (Default)")
 
+    def test_automation_form_rejects_invalid_interval_and_preserves_unsaved_edits(self):
+        from astral.preferences import Behavior, load_behavior
+        from astral.providers import load_supervisor
+
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.window.show_page(settings)
+        settings.switches["automatic_workers"].set(False)
+        settings.switches["monitor_savi"].set(False)
+        settings.effort.set("High")
+        settings.supervisor_model.set("custom")
+        settings.monitor_seconds.set("29")
+        settings.save_button.invoke()
+        self.assertIn("Could not save", settings.message.get())
+        self.assertEqual(load_behavior(self.app), Behavior())
+        self.assertIsNone(load_supervisor(self.app).model)
+        self.assertEqual(settings.monitor_seconds.get(), "29")
+        self.assertTrue(settings.tie_toggle.instate(["disabled"]))
+        settings.monitor_seconds.set("45")
+        settings.save_button.invoke()
+        self.assertEqual(load_supervisor(self.app).model, "custom")
+        self.destroy()
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.assertFalse(settings.switches["monitor_savi"].get())
+        self.assertEqual(settings.monitor_seconds.get(), "45")
+        self.assertEqual(settings.effort.get(), "High")
+        settings.monitor_seconds.set("120")
+        settings.discard()
+        self.assertEqual(settings.monitor_seconds.get(), "45")
+
     def test_worker_dropdowns_use_discovery_save_clear_and_reopen(self):
         from astral.models import load_models
         self.open_window(self.fail)

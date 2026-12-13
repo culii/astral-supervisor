@@ -11,6 +11,7 @@ from .edit import git
 from .models import ModelSelection
 from .plan_workflow import check_delivery, finish_phase
 from .plans import Evidence, read_plan, save_plan
+from .preferences import load_behavior
 from .progression import Information
 from .runner import run_codex
 from .savi_evidence import compare_delivery
@@ -27,13 +28,13 @@ class Policy:
     timeout: int = 6 * 3600
 
     @classmethod
-    def configured(cls):
+    def configured(cls, interval=None):
         def seconds(name, default, low, high):
             try:
                 return min(high, max(low, int(os.getenv("ASTRAL_SAVI_" + name, default))))
             except ValueError:
                 return default
-        return cls(seconds("POLL_SECONDS", cls.interval, 30, 900),
+        return cls(interval if interval is not None else seconds("POLL_SECONDS", cls.interval, 30, 900),
                    seconds("STABLE_SECONDS", cls.quiet, 30, 1800),
                    seconds("TIMEOUT_SECONDS", cls.timeout, 600, 86400))
 
@@ -75,6 +76,9 @@ def _update(app, task, phase_id):
 
 def probe_due(app, *, now=None, policy=None):
     """Claim at most one due ref read across all windows. Never perform inference."""
+    behavior = load_behavior(app)
+    if not behavior.monitor_savi:
+        return
     now = time.time() if now is None else now
     db = connect(app)
     if db is None:
@@ -86,7 +90,7 @@ def probe_due(app, *, now=None, policy=None):
             ORDER BY due LIMIT 1""", (now,)).fetchone()
     if row:
         try:
-            return _probe(app, row[0], row[1], now, policy or Policy.configured())
+            return _probe(app, row[0], row[1], now, policy or Policy.configured(behavior.monitor_seconds))
         except StaleHandoff:
             return None
 
@@ -186,6 +190,8 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
     """Recheck ownership and head under the same workspace exclusion used by objectives."""
     from .objectives import objective
 
+    if not probe.manual and not load_behavior(app).monitor_savi:
+        return Information("Automatic Savi monitoring is off. Use Check dev to verify manually.")
     task, phase_id, ref = probe.task, probe.phase, probe.ready
     history = get_task(app, task)
     plan = history.plan
@@ -286,7 +292,8 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, expec
     from .replay import clean_feedback, continue_task
 
     now = time.time() if now is None else now
-    policy = policy or Policy.configured()
+    behavior = load_behavior(app)
+    policy = policy or Policy.configured(behavior.monitor_seconds)
     options = dict(runner=runner, savi_writer=savi_writer, notify=notify, on_started=on_started)
     history = get_task(app, task)
     if not history:
@@ -328,7 +335,9 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, expec
             h.next_poll = now + policy.interval
             h.deadline = now + policy.timeout
         if action == "start":
-            if h.baseline:
+            if h.baseline and not behavior.monitor_savi:
+                h.message = "Handoff started. Automatic dev monitoring is off. Use Check dev manually."
+            elif h.baseline:
                 h.message = f"Monitoring {h.world} dev for handoff {h.attempt}. Delivery is unverified."
             else:
                 h.message = "Started. No verified dev baseline. Report the result manually to check the current files."

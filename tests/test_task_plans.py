@@ -410,6 +410,25 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(get_plan(self.app, task).current.status, "awaiting_savi")
         self.assertEqual(self.calls, ["Inspect", "draft"])
 
+    def test_disabled_progression_saves_preparation_and_continue_drafts_with_new_model(self):
+        from astral.preferences import Behavior
+        from astral.settings import save_execution
+
+        behavior = Behavior(advance_phases=False)
+        save_execution(self.app, "codex", "", "before", "", behavior=behavior)
+        task = objective(self.app, self.repo, self.mixed, runner=self.worker, savi_writer=self.fail)
+        history = get_task(self.app, task)
+        before = dict(history.attempts[0])
+        self.assertEqual((history.plan.current.kind, history.plan.current.status), ("brief", "ready"))
+        self.assertEqual(self.calls, ["Inspect"])
+        save_execution(self.app, "codex", "", "after", "", behavior=behavior)
+        continue_task(self.app, task, "Continue", expected_attempt=1, runner=self.fail, savi_writer=self.writer)
+        history = get_task(self.app, task)
+        self.assertEqual(self.calls, ["Inspect", "draft"])
+        self.assertEqual(dict(history.attempts[0]), before)
+        self.assertEqual(history.attempts[1]["requested_model"], "after")
+        self.assertEqual(history.plan.current.status, "awaiting_savi")
+
     def test_failed_brief_cannot_release_construction(self):
         def failure(*args, **kwargs):
             return ProcessResult(1)

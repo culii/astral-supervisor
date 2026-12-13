@@ -114,6 +114,29 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNotNone(result.ready)
         return result
 
+    def test_saved_monitoring_toggle_and_interval_control_real_polling(self):
+        from astral.preferences import Behavior
+        from astral.settings import save_execution
+
+        self.prepare()
+        save_execution(self.app, "codex", "", "", "",
+                       behavior=Behavior(monitor_savi=False, monitor_seconds=45))
+        start = handoff_action(self.app, self.task, "start", phase_id=self.phase, now=100)
+        self.assertIn("monitoring is off", start)
+        self.assertEqual(self.handoff.next_poll, 145)
+        reads = self.reads
+        self.assertIsNone(probe_due(self.app, now=150))
+        self.assertEqual(self.reads, reads)
+        self.assertIn("No change", self.act("check", now=150))
+        self.assertEqual(self.reads, reads + 1)
+
+        save_execution(self.app, "codex", "", "", "", behavior=Behavior(monitor_seconds=60))
+        due = self.handoff.next_poll
+        self.assertIsNone(probe_due(self.app, now=due - 1))
+        self.assertIn("No change", probe_due(self.app, now=due).message)
+        self.assertEqual(self.handoff.next_poll, due + 60)
+        self.assertEqual(self.fetches, 0)
+
     def test_copy_and_unchanged_polls_never_fetch_or_infer(self):
         self.prepare()
         brief = get_task(self.app, self.task).attempts[0]

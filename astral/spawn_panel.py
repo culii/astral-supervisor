@@ -12,6 +12,7 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 from .image_clipboard import open_image_preview, preview_image, windows_image
+from .preferences import load_behavior
 from .savi import PROMPT_SEPARATOR, available_prompt, handoff_history, handoff_image_paths, lock_in_balance
 from .savi_assets import image_assignment, image_prompt_numbers, image_purpose
 from .spawn import CREDENTIAL, saved_links
@@ -467,6 +468,16 @@ class SpawnPanel(ttk.Frame):
         handoff = phase.handoff if phase else None
         active = bool(handoff and plan and phase is plan.current and self.active_brief(
             self.handoff, None if self.world.get() == UNASSIGNED else self.world.get()))
+        monitoring = True
+        monitor_note = ""
+        if active and handoff.started is not None:
+            try:
+                monitoring = load_behavior(self.app).monitor_savi
+                if not monitoring:
+                    monitor_note = "Automatic monitoring is off in Settings. Check dev manually."
+            except (OSError, ValueError):
+                monitoring = False
+                monitor_note = "Monitoring settings unavailable. Check Settings before the next scheduled check."
         message = detail = ""
         if self.handoff is None:
             status = "No prepared brief for this world."
@@ -495,7 +506,7 @@ class SpawnPanel(ttk.Frame):
         elif handoff.candidate and handoff.candidate != handoff.checked:
             status = "Changes detected"
             message = handoff.message
-        elif handoff.next_poll is not None:
+        elif handoff.next_poll is not None and monitoring:
             status = "Monitoring dev"
             message = handoff.message
         elif handoff.started is not None:
@@ -509,7 +520,9 @@ class SpawnPanel(ttk.Frame):
             observations = [f"Last check  {local_time(handoff.last_check) if handoff.last_check is not None else 'None recorded'}"]
             if handoff.candidate:
                 observations.append(f"Observed dev  {handoff.candidate[:12]}")
-            if handoff.next_poll is not None and active:
+            if monitor_note:
+                observations.append(monitor_note)
+            elif handoff.next_poll is not None and active:
                 observations.append(f"Next check  {local_time(handoff.next_poll)}")
             elif active and handoff.started is not None:
                 observations.append("Next  Check dev or resume monitoring" if handoff.baseline

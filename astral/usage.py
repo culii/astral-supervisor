@@ -11,7 +11,7 @@ from queue import Empty, Queue
 from .models import ModelSettingsError, load_models
 from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor, provider_availability
 from .codex_catalog import cached_models
-from .storage import list_attempts
+from .storage import list_attempts, requested_model_label
 from .routing import route_report, work_route_label
 from .quota import current_quota, quota_text
 
@@ -63,6 +63,19 @@ def attempt_tokens(attempt):
     return totals
 
 
+def attempt_worker(attempt):
+    provider, evidence = attempt_provider(attempt)
+    if attempt["model_calls"] == 0 and attempt["model_provider"]:
+        return "No model dispatch recorded"
+    if provider == UNKNOWN:
+        return UNKNOWN
+    if attempt["objective_stage"] == "Savi handoff":
+        return ("Local brief for Savi" if provider == "Local" else f"{provider} drafting for Savi")
+    if provider == "Local":
+        return "Local Astral workflow"
+    return f"Astral via {provider}" + (" (inferred)" if evidence.startswith("Inferred") else "")
+
+
 class UsageTab(ttk.Frame):
     def __init__(self, parent, app_root: Path, open_attempt, refresh_catalog=None):
         super().__init__(parent, style="App.TFrame", padding=(0, 10, 0, 0))
@@ -87,19 +100,23 @@ class UsageTab(ttk.Frame):
         self.columnconfigure(0, weight=1, uniform="usage_summary")
         self.columnconfigure(1, weight=1, uniform="usage_summary")
         self.rowconfigure(2, weight=1)
-        allowance = ttk.Frame(self, padding=(12, 8))
+        allowance = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
         allowance.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         allowance.columnconfigure((0, 1), weight=1, uniform="allowance")
         ttk.Label(allowance, text="Codex subscription allowance", style="Heading.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w")
         self.allowance_windows = []
         for column in range(2):
-            label = ttk.Label(allowance, justify="left")
-            label.grid(row=1, column=column, sticky="ew", padx=(0, 8))
+            window = ttk.Frame(allowance, style="Card.TFrame", padding=(9, 4))
+            window.grid(row=1, column=column, sticky="nsew", padx=(0, 8) if not column else (8, 0), pady=4)
+            label = ttk.Label(window, style="Next.TLabel", justify="left")
+            label.pack(fill="x")
             label.bind("<Configure>", lambda event, widget=label: widget.configure(wraplength=event.width))
             self.allowance_windows.append(label)
         self.allowance_source = ttk.Label(allowance)
-        self.allowance_source.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.allowance_source.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.allowance_source.bind("<Configure>", lambda event: self.allowance_source.configure(
+            wraplength=event.width))
         self.quota.trace_add("write", self.show_allowance)
         self.show_allowance()
         top = ttk.Notebook(self, height=158)
@@ -136,7 +153,7 @@ class UsageTab(ttk.Frame):
         policy_scroll.grid(row=1, column=1, sticky="ns")
         self.routing_text.configure(yscrollcommand=policy_scroll.set)
         preferences = ttk.Frame(top)
-        top.add(preferences, text="Routing preferences & totals")
+        top.add(preferences, text="Supervisor & usage totals")
         top.bind("<<NotebookTabChanged>>", lambda _: top.configure(height=158 if top.index("current") == 0 else 176))
         preferences.columnconfigure(0, weight=1, uniform="preferences")
         preferences.columnconfigure(1, weight=1, uniform="preferences")
@@ -151,11 +168,11 @@ class UsageTab(ttk.Frame):
         ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
 
-        panel = ttk.Frame(self, padding=10)
+        panel = ttk.Frame(self, style="Card.TFrame", padding=10)
         panel.grid(row=2, column=0, columnspan=2, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
-        ttk.Label(panel, text="Task models & reported usage", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(panel, text="Recent attempts and routing decisions", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(panel, text="Refresh", command=self.refresh).grid(row=0, column=1, sticky="e")
         self.build_table(panel)
         detail_frame = ttk.Frame(panel)
@@ -183,6 +200,7 @@ class UsageTab(ttk.Frame):
         self.allowance_source.configure(text=source)
 
     def build_supervisor(self, parent):
+        self.supervisor_catalog = self.discovered.get("codex", ())
         try:
             selection = load_supervisor(self.app_root)
             status = ""
@@ -193,7 +211,6 @@ class UsageTab(ttk.Frame):
         self.saved_supervisor = selection
         self.supervisor_provider = tk.StringVar(self, PROVIDERS[selection.provider].label)
         self.supervisor_model = tk.StringVar(self, selection.model or "")
-        self.supervisor_catalog = ()
         ttk.Label(parent, textvariable=self.supervisor_status, wraplength=430).pack(anchor="w", pady=(8, 3))
         row = ttk.Frame(parent)
         row.pack(fill="x")
@@ -225,7 +242,7 @@ class UsageTab(ttk.Frame):
                 choices[f"{provider.label} (Default)"] = Supervisor(key)
         selection = self.saved_supervisor
         if selection not in choices.values():
-            label = selection.model if selection.provider == "codex" else f"Claude Code · {selection.model}"
+            label = selection.model if selection.provider == "codex" else f"{PROVIDERS[selection.provider].label} · {selection.model}"
             choices[label] = selection
         self.header_choices = choices
         self.header_picker.configure(values=tuple(choices))
@@ -278,7 +295,8 @@ class UsageTab(ttk.Frame):
     def update_discovery(self, provider, models):
         self.discovered[provider] = tuple(models)
         if provider == "codex":
-            self.update_supervisor_choices(models)
+            self.update_supervisor_choices(self.discovered[provider])
+            self.supervisor_status.set(self.supervisor_label(self.saved_supervisor))
         self.refresh()
 
     def refresh_workforce(self, attempts):
@@ -286,20 +304,21 @@ class UsageTab(ttk.Frame):
         for key, provider in PROVIDERS.items():
             discovered = self.discovered.get(key)
             state = provider_availability(provider)
-            if discovered:
-                state = f"Discovery returned {len(discovered)} models"
-            elif discovered is not None:
-                state += " · Discovery unavailable"
-            group = self.workforce.insert("", "end", text=provider.label, open=True, values=(state, ""))
+            discovery = (f"{len(discovered)} in catalog" if discovered else
+                         "Discovery unavailable" if discovered is not None else "Discovery unchecked")
+            group = self.workforce.insert("", "end", text=provider.label, open=key == self.saved_supervisor.provider,
+                                          values=(state, discovery))
             if self.saved_supervisor.provider == key:
-                self.workforce.insert(group, "end", text=self.saved_supervisor.model or "Provider default",
-                                      values=("Configured preference", "Supervisor · inspection and review"))
+                model = self.saved_supervisor.selected_model(self.discovered.get(key) or ())
+                self.workforce.insert(group, "end", text=model,
+                                      values=("Configured preference" if self.saved_supervisor.model else "Automatic default",
+                                              "Current supervisor"))
             if key == "codex":
                 for role, model in zip(("Everyday worker", "Stronger worker"), self.worker_preferences):
-                    self.workforce.insert(group, "end", text=model or (CLI_DEFAULT if role == "Everyday worker" else "Not configured"),
-                                          values=("Configured preference", role))
+                    self.workforce.insert(group, "end", text=model or "Automatic",
+                                          values=("Configured preference" if model else "Catalog / CLI default", role))
             for model in discovered or ():
-                self.workforce.insert(group, "end", text=model, values=("Discovered model", "Returned by model discovery"))
+                self.workforce.insert(group, "end", text=model, values=("Discovered model", "Available in catalog"))
             reported = sorted({attempt["actual_model"] for attempt in attempts
                                if attempt["actual_model"] and attempt_provider(attempt)[0] == provider.label})
             for model in reported:
@@ -385,13 +404,8 @@ class UsageTab(ttk.Frame):
                 missing += 1
             row_id = f"{attempt['task_id']}:{attempt['number']}"
             self.rows[row_id] = attempt, tokens
-            requested = attempt["requested_model"] or (CLI_DEFAULT if attempt["model_reason"] else UNKNOWN)
-            if attempt["objective_stage"] == "Savi handoff" and not attempt["model_provider"]:
-                requested = "Local brief"
-            if attempt["objective_stage"] == "Trail spacing":
-                requested = "Local calculation"
-            if attempt["objective_stage"] == "Spawn dev":
-                requested = "Git deployment"
+            requested = requested_model_label(attempt)
+            requested = {"CLI default": CLI_DEFAULT, "unknown": UNKNOWN}.get(requested, requested)
             self.table.insert("", "end", iid=row_id, values=(
                 attempt_provider(attempt)[0], requested, attempt["actual_model"] or UNKNOWN,
                 attempt["objective_stage"] or UNKNOWN, attempt["outcome"], attempt["number"], attempt["task_id"],
@@ -462,14 +476,17 @@ class UsageTab(ttk.Frame):
             return
         attempt, tokens = self.rows[selected[0]]
         self.detail.set(
-            f"Task {attempt['task_id']} · Attempt {attempt['number']} · {attempt['objective_stage'] or UNKNOWN}\n"
-            f"Provider: {attempt_provider(attempt)[0]} · {attempt_provider(attempt)[1]}\n"
+            f"Attempt {attempt['number']} · {attempt['objective_stage'] or UNKNOWN} · {attempt_worker(attempt)}\n"
             f"Requested: {self.table.set(selected[0], 'requested')} · Reported: {attempt['actual_model'] or UNKNOWN}\n"
-            f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
             f"Work route: {work_route_label(attempt['work_route'])}\n"
+            f"Selection reason: {attempt['model_reason'] or UNKNOWN}\n"
             f"Input tokens: {tokens.get(INPUT_TOKENS, UNKNOWN)}  ·  Output tokens: {tokens.get(OUTPUT_TOKENS, UNKNOWN)}\n"
             f"Cached input tokens: {tokens.get('cached_input_tokens', UNKNOWN)}  ·  "
-            f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}"
+            f"Reasoning tokens: {tokens.get('reasoning_output_tokens', UNKNOWN)}\n"
+            + (f"Cache write tokens: {tokens['cache_write_input_tokens']}\n"
+               if "cache_write_input_tokens" in tokens else "") +
+            f"Provider: {attempt_provider(attempt)[0]} · {attempt_provider(attempt)[1]}\n"
+            f"Task {attempt['task_id']}"
             + (f"\nWorker invocations: {attempt['model_calls']}  ·  Prompt characters: {attempt['prompt_chars']}"
                if attempt["model_calls"] is not None else "")
             + ("\nIncludes reported image-generation usage; see attempt details for each call."

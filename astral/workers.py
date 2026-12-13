@@ -23,6 +23,8 @@ class Resources:
     savi: Worker = SAVI
     allowance: int | None = None
     lock_ins: int | None = None
+    prefer_savi: bool = True
+    conserve_usage: bool = True
 
     def describe(self):
         facts = []
@@ -75,7 +77,7 @@ def assign(request, needs, resources, *, inspect=False):
     direct = [n for n in needs if n.capability in a - b]
     build = [n for n in needs if n.capability in b - a]
     shared = [n for n in needs if n.capability in a & b]
-    if build or (not direct and resources.savi.available):
+    if build or (not direct and resources.savi.available and (resources.prefer_savi or not resources.astral.available)):
         build.extend(shared)
     else:
         direct.extend(shared)
@@ -110,11 +112,16 @@ def inspection_policy(route, resources):
     return (
         "\nResolve worker selection during this inspection. Available specialties: " + json.dumps(workers) +
         ". Resources: " + json.dumps(resources.describe()) +
-        ". Unknown balances are not zero. Conserve low allowance by avoiding optional stages. Zero Lock-ins "
+        ". Unknown balances are not zero. " +
+        ("Conserve low allowance by avoiding optional stages. " if resources.conserve_usage else "") +
+        "Zero Lock-ins "
         "still allows ordinary Savi prompts. Use the current checkout, existing mechanics, scoped project "
         "memory and task dependencies. Check existing implementations before assuming construction is needed. "
         "Treat saved plans, quotes and earlier worker mentions as context only. Preserve current behavior. "
-        "Choose the simplest complete route. Savi wins comparable construction choices. Avoid a split for "
+        "Choose the simplest complete route. " +
+        ("Savi wins comparable shared work. " if resources.prefer_savi
+         else "Astral wins comparable shared work. ") +
+        "Avoid a split for "
         "routine checks, tweaking a value, or a single cohesive prototype. Only split substantial distinct "
         "deliverables when integration risk or dependencies justify coordination. "
         "Return work_route with reason (short), evidence (1-6 concrete observations), and requirements "

@@ -16,7 +16,7 @@ from .execution_context import BACKGROUND_LIMIT, changed_paths, clean_tree, clip
 from .runner import run_codex
 from .codex_catalog import available_models
 from .providers import PROVIDERS, provider_availability
-from .settings import load_execution
+from .settings import load_configuration
 from .references import reference_context, unique_documents
 from .savi import lock_in_balance, record_handoff
 from .workers import Resources, inspected_route, inspection_policy
@@ -29,7 +29,7 @@ from .routing import (WorkRoute, choose_work_route, delegated_split, project_wor
                       feedback_question, objective_model, verification_request)
 from .planned_edit import PLAN_FORMAT, implementation_paused, prepare_plan, syntax_checks
 from .quota import current_quota
-from .effort import allowance_remaining, codex_effort, effort_reason
+from .effort import allowance_remaining, configured_effort, effort_reason
 from .presentation import DEV_CONFIRMATION, EXPANSION_QUESTION, PREPARATION_QUESTION, SCOPE_QUESTION, task_result
 from .multi_edit import prepare_multi_edit, verify_multi_edit, check_multi_syntax
 from .plan_workflow import begin_phase, check_delivery, finish_phase, refine_scope, start_deployment
@@ -100,7 +100,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                              runner=runner, notify=notify, on_started=on_started, images=images,
                              savi_writer=savi_writer, documents=documents or reference_context(references))
     original_request = request
-    work_route = project_work_route(app, project, request, connection_context)
+    supervisor, (everyday, stronger), behavior = configuration = load_configuration(app)
+    work_route = project_work_route(app, project, request, connection_context, behavior=behavior)
     documents = documents or reference_context(references)
     if not task_id and work_route.mode != "read_only" and work_route.policy != "explicit":
         mission = new_mission(request, documents)
@@ -120,7 +121,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                   images=images, original_request=original_request,
                                   writer=savi_writer, references=references, conversation=conversation,
                                   documents=documents, on_started=on_started, work_route=work_route,
-                                  use_project_memory=not start_fresh)
+                                  use_project_memory=not start_fresh, configuration=configuration)
     first = 1
     plan = None
     feedback_is_approval = False
@@ -199,7 +200,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             if after_build:
                 request = history.attempts[-1]["request_text"] or request
     if review_feedback is not None or handoff_return:
-        feedback_route = choose_work_route(review_feedback or "", connection_context)
+        feedback_route = choose_work_route(review_feedback or "", connection_context,
+                                           automatic=behavior.automatic_workers,
+                                           resources=Resources(prefer_savi=behavior.prefer_savi))
         guidance = feedback_question(review_feedback or "")
         if guidance:
             request = "Explain the answer to the creator's question using the saved results. Creator feedback: " + review_feedback
@@ -238,7 +241,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             return record_handoff(app, project, review_feedback, work_route.reason, connection_context, notify,
                                   images=images, writer=savi_writer, task_id=task_id, documents=documents,
                                   conversation=conversation, on_started=on_started, work_route=work_route,
-                                  continuation_attempt=expected_attempt, user_feedback=review_feedback)
+                                  continuation_attempt=expected_attempt, user_feedback=review_feedback,
+                                  configuration=configuration)
         elif delegated_split(review_feedback):
             work_route = WorkRoute("direct", "Reassess ownership using the latest scope.", request, policy="inspect")
         elif work_route.mode == "read_only" and not feedback_is_approval:
@@ -328,7 +332,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             notify(workspace_evidence)
         except (ValueError, OSError) as error:
             preflight_error = str(error)
-    supervisor, (everyday, stronger) = load_execution(app)
     documents = unique_documents(documents)
     previous_inspection = None
     if first > 1:
@@ -409,7 +412,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     quota = current_quota() if runner is run_codex and not local_stage and not preflight_error else None
     target = WORLD.search(linked_world or "") or WORLD.search(original_request) or WORLD.search(connection_context or "")
     balance = lock_in_balance(app, target[0][1:].split("/")[0].lower()) if target and stage == "Inspect" else None
-    resources = Resources(allowance=allowance_remaining(quota),
+    resources = Resources(allowance=allowance_remaining(quota), prefer_savi=behavior.prefer_savi,
+                          conserve_usage=behavior.conserve_usage,
                           lock_ins=balance.remaining if balance and (balance.fresh or not balance.remaining) else None)
     if stage == "Inspect" and not local_stage:
         facts = [*work_route.evidence, *resources.describe()]
@@ -417,7 +421,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             facts.append("Scoped project context supplied for inspection")
         work_route = replace(work_route, evidence=tuple(dict.fromkeys(facts)))
     can_refine = (not mission and not handoff_return and not after_build and work_route.mode != "read_only"
-                  and work_route.policy not in ("explicit", "bounded"))
+                  and behavior.automatic_workers and work_route.policy not in ("explicit", "bounded"))
     reference = None
     # Inspect -> optional repair of a missing plan -> Edit -> Review.
     # No writable stage or external operation can use the recovery allowance.
@@ -443,8 +447,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         or plan and plan.current and plan.current.kind in ("verify", "integrate", "review", "deploy"))
             budget = ExecutionBudget.for_scope(stage, request, quota,
                                                files=max(len(consumers), len(multi_names or []), 3 if mission else 0),
-                                               risk=risk)
-            scope_budget = ExecutionBudget.for_scope("Inspect", original_request, quota)
+                                               risk=risk, conserve=behavior.conserve_usage)
+            scope_budget = ExecutionBudget.for_scope("Inspect", original_request, quota,
+                                                     conserve=behavior.conserve_usage)
             if scope_budget.task_limit > budget.task_limit:
                 budget = scope_budget
             provider, model, route_reason = ("codex", None, "") if local else objective_model(
@@ -463,10 +468,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                    "or choose an available supervisor, then resume the saved phase.")
             effort_options = {}
             if stage_runner is run_codex and not local and not preflight_error:
-                effort = codex_effort(model, budget.desired_effort(stage, images=bool(images and number == first)), quota)
+                desired = budget.desired_effort(stage, images=bool(images and number == first))
+                effort = configured_effort(model, desired, quota, behavior)
                 if effort:
                     effort_options["effort"] = effort
-                route_reason += effort_reason(effort)
+                route_reason += effort_reason(effort, preference=behavior.effort)
             if local_text_edit:
                 route_reason += " Applied by the local exact-text workflow."
             elif syntax:
@@ -792,7 +798,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if data.get("blocker") or data.get("blocked"):
                     outcome = "blocked"
                     raise ValueError(str(data.get("blocker") or findings)[:1000])
-                if data.get("scope_expansion") or data.get("requires_decision") or data.get("out_of_scope"):
+                if (mission and stage == "Inspect" and not behavior.automatic_workers
+                        and data.get("savi_followup")):
+                    question = "This phase needs construction. Assign Savi in feedback to authorize a handoff."
+                elif data.get("scope_expansion") or data.get("requires_decision") or data.get("out_of_scope"):
                     question = question or EXPANSION_QUESTION
                 elif mission and stage == "Inspect" and question and not repair:
                     # Reconsider routine questions once against the full design, without granting new authority.
@@ -982,7 +991,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 elif stage == "Edit":
                     verified = "failed"
                     remaining_work = data["remaining_work"]
-                    if ((work_route.mode == "mixed" or handoff_return)
+                    if (behavior.automatic_workers and (work_route.mode == "mixed" or handoff_return)
                             and plan.routing_policy != "explicit"):
                         followup = data.get("savi_followup") or "\n".join(
                             SAVI_FOLLOWUP.sub("", item) for item in remaining_work if SAVI_FOLLOWUP.match(item))
@@ -1135,6 +1144,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                     "workspace": workspace, "savi_world": world[0] if world else None}))
                 if (handoff_ready and work_route.mode in ("mixed", "savi") and work_route.savi_scope
                         and plan.current and plan.current.kind == "brief" and plan.current.status == "ready"):
+                    if not behavior.advance_phases:
+                        notify("The brief is ready to draft. Reply Continue to start the saved phase.")
+                        return task_id
                     preparation = (conversation + "\n\nAstral inspection before handoff:\n" +
                                    json.dumps({"creator_objective": plan.effective_objective,
                                                "astral_scope": work_route.direct_scope, "findings": findings,
@@ -1150,8 +1162,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                           context, notify, images=images, writer=savi_writer, task_id=task_id,
                                           documents=documents, conversation=preparation, on_started=on_started,
                                           work_route=work_route, preparation_attempt=number,
-                                          use_project_memory=not start_fresh)
+                                          use_project_memory=not start_fresh, configuration=configuration)
                 if plan.mission and not chained and (mission or handoff_return) and not guidance:
+                    if not behavior.advance_phases:
+                        return task_id
                     return run_pending(app, task_id, runner=runner, notify=notify, on_started=on_started,
                                        savi_writer=savi_writer)
                 return task_id

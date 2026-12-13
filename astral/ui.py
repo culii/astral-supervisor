@@ -252,7 +252,6 @@ class AstralWindow:
         orchestrator = ttk.Frame(header, style="Chrome.TFrame")
         orchestrator.grid(row=0, column=1, padx=(36, 12))
         ttk.Label(orchestrator, text="Orchestrator", style="Chrome.TLabel").pack(side="left", padx=(0, 8))
-        ttk.Label(header, text="Supervisor online", style="Badge.TLabel").grid(row=0, column=3)
         self.pause_production = Event()
         self.pause_button = ttk.Button(header, text="Pause after this step", command=self.pause_after_step)
 
@@ -360,9 +359,10 @@ class AstralWindow:
                                      dispatch=self.submit_spawn_handoff,
                                      scope_changed=self.clear_spawn_result,
                                      selected_world=self.spawn_context, select_world=self.select_spawn_world)
-        self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor, self.check_models)
+        self.settings_page = SettingsPanel(content, app_root, self.usage_tab.reload_supervisor, self.check_models,
+                                           scroll_page=ScrollPage)
         self.memory_page = MemoryPanel(content, app_root, self.open_saved_attempt, text_area, set_text)
-        self.usage_tab.bind("<<SupervisorSaved>>", lambda _: self.settings_page.discard())
+        self.usage_tab.bind("<<SupervisorSaved>>", lambda _: self.settings_page.supervisor_changed())
         destinations = {
             self.command: ("Overview", "Command Centre"),
             self.usage_tab: ("Agents", "Agents & Usage"),

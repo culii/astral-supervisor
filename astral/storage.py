@@ -307,4 +307,7 @@ def requested_model_label(attempt: sqlite3.Row) -> str:
         return "Local calculation"
     if attempt["objective_stage"] == "Spawn dev":
         return "Git deployment"
+    if ("model_calls" in attempt.keys() and attempt["model_calls"] == 0
+            and not (attempt["model_provider"] or attempt["requested_model"])):
+        return "Local workflow"
     return attempt["requested_model"] or ("CLI default" if attempt["model_reason"] else "unknown")

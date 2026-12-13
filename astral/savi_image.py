@@ -10,10 +10,11 @@ import zlib
 
 from .codex_catalog import available_models, cached_models
 from .budget import ExecutionBudget
-from .effort import codex_effort, effort_reason
+from .effort import configured_effort, effort_reason
 from .models import pick_model
 from .quota import current_quota
 from .runner import run_codex
+from .preferences import Behavior
 
 
 @dataclass(frozen=True)
@@ -27,13 +28,14 @@ class ImageResult:
         return self.success
 
 
-def generate_reference(path, prompt, *, images=(), runner=None, before_call=None):
+def generate_reference(path, prompt, *, images=(), runner=None, before_call=None, behavior=None):
     runner = runner or run_codex
+    behavior = behavior or Behavior()
     model = pick_model(available_models() if runner is run_codex else cached_models(), "visual")
     quota = current_quota() if runner is run_codex else None
     if ExecutionBudget.for_scope("Savi image", prompt, quota).exhausted:
         return ImageResult(False, "Codex reports that ordinary subscription usage is unavailable.")
-    effort = codex_effort(model, "low", quota) if runner is run_codex else None
+    effort = configured_effort(model, "low", quota, behavior) if runner is run_codex else None
     result = None
     try:
         path = Path(path).resolve()
@@ -82,7 +84,7 @@ def generate_reference(path, prompt, *, images=(), runner=None, before_call=None
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return ImageResult(False, "Could not retrieve a PNG from signed-in Codex image generation.",
                            result.actual_model if result else None, result.usage if result else None)
-    note = effort_reason(effort) if runner is run_codex else ""
+    note = effort_reason(effort, preference=behavior.effort) if runner is run_codex else ""
     return ImageResult(True, "Reference image generated through signed-in Codex." + note,
                        result.actual_model, result.usage)
 

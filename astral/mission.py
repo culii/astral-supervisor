@@ -250,6 +250,7 @@ def checkpoint(plan, number, outcome, detail, outstanding):
 
 def run_pending(app, task, *, runner, notify, on_started, savi_writer):
     from .objectives import objective
+    from .preferences import load_behavior
     from .tasks import get_task
     # Bound even a worker that returns an endless sequence of valid small edits.
     for _ in range(MAX_CONTINUATIONS):
@@ -257,6 +258,9 @@ def run_pending(app, task, *, runner, notify, on_started, savi_writer):
         plan = history.plan
         if (not plan or plan.hold or not plan.mission or plan.mission.done or not plan.current
                 or plan.current.kind != "work" or plan.current.status != "ready"):
+            return task
+        if not load_behavior(app).advance_phases:
+            notify("Production is ready for the next saved phase. Reply Continue when ready.")
             return task
         pause = pause_requested.get()
         if pause and pause.is_set():

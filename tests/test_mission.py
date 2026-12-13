@@ -70,6 +70,21 @@ class MissionTests(unittest.TestCase):
         continue_task(self.app, task, "continue", expected_attempt=2, runner=self.fail)
         self.assertFalse(get_task(self.app, task).plan.signed_off)
 
+    def test_disabled_progression_starts_one_authorized_pass_per_continue(self):
+        from astral.preferences import Behavior
+        from astral.settings import save_execution
+
+        save_execution(self.app, "codex", "", "", "", behavior=Behavior(advance_phases=False))
+        task = objective(self.app, self.repo, REQUEST, self.audit, documents=DOCS)
+        history = get_task(self.app, task)
+        self.assertEqual(len(history.attempts), 1)
+        self.assertEqual((history.plan.current.kind, history.plan.current.status), ("work", "ready"))
+        continue_task(self.app, task, "Continue", expected_attempt=1, runner=self.audit)
+        history = get_task(self.app, task)
+        self.assertEqual(len(history.attempts), 2)
+        self.assertEqual(history.plan.current.kind, "review")
+        self.assertFalse(history.plan.signed_off)
+
     def test_production_call_limit_resumes_in_bounded_batches(self):
         docs = reference_context([Reference("plan.md", "# Production plan\n" + "\n".join(
             f"## {i:02} | Stage {i}" for i in range(1, 6)))])

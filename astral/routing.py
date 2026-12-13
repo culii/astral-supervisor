@@ -6,12 +6,12 @@ import re
 from .workers import Need, Resources, WorkRoute, assign
 from .planned_edit import implementation_paused
 
-from .models import MODEL_PREFERENCES, edit_model, load_models, objective_route, pick_model
-from .providers import PROVIDERS, load_supervisor
+from .models import MODEL_PREFERENCES, edit_model, objective_route, pick_model
+from .providers import PROVIDERS
+from .preferences import load_behavior
 
 
 DIRECT_RULE = "An explicit Astral/Codex choice takes priority over Savi's default preference. Explicit assignments to each worker remain split."
-SAVI_RULE = "Prefer Savi for substantial game content, art, level design and engine construction. Prefer direct work for bounded code, debugging, integration and verification. Savi preference breaks ties; it is never a quota."
 
 
 def objective_model(stage, request, supervisor, everyday, catalog, *, shared_count=0, images=False,
@@ -197,7 +197,7 @@ def _needs(clauses):
             yield Need("bounded", part, "A named file bounds the change")
 
 
-def choose_work_route(request, context=None, *, bounded_edit=False, resources=None):
+def choose_work_route(request, context=None, *, bounded_edit=False, resources=None, automatic=True):
     """Classify the goal first. Only imperative worker instructions bind inspection."""
     resources = resources or Resources()
     clauses = list(_clauses(request))
@@ -227,6 +227,9 @@ def choose_work_route(request, context=None, *, bounded_edit=False, resources=No
         return WorkRoute("read_only", "Investigate the current implementation.", request, action="inspect")
     if bounded_edit or re.match(r"^(?:join|play|publish|deploy|push|append|replace|rename)\b", text):
         return WorkRoute("direct", "Existing bounded operation or direct session workflow.", request, policy="bounded")
+    if not automatic:
+        return WorkRoute("direct", "Automatic worker selection is off. Astral handles the request unless you assign Savi.",
+                         request, policy="configured")
     needs = list(_needs(clauses))
     # A change to an existing scene can be wiring, a prefab, or new geometry.
     complex_scope = (len(text.split()) > 60 or
@@ -235,13 +238,15 @@ def choose_work_route(request, context=None, *, bounded_edit=False, resources=No
     return assign(request, needs, resources, inspect=complex_scope)
 
 
-def project_work_route(app, project, request, context=None):
+def project_work_route(app, project, request, context=None, *, behavior=None):
     from pathlib import Path
     bounded = bool(project and (Path(project) / "trail.yml").is_file()
                    and Path(project).resolve().is_relative_to(Path(app).resolve() / ".astral/worlds")
                    and re.search(r"\b(?:parkour|sky trail)\b", request, re.I)
                    and re.search(r"\b(?:gaps?|spacing|distance)\b", request, re.I))
-    return choose_work_route(request, context, bounded_edit=bounded)
+    behavior = behavior or load_behavior(app)
+    return choose_work_route(request, context, bounded_edit=bounded, automatic=behavior.automatic_workers,
+                             resources=Resources(prefer_savi=behavior.prefer_savi))
 
 
 def work_route_label(raw):
@@ -283,15 +288,19 @@ def feedback_question(feedback):
 
 def route_report(app, catalog=()):
     """No discovery or inference. Resolve saved preferences against cached evidence."""
-    supervisor = load_supervisor(app)
-    models = load_models(app)
+    from .settings import load_configuration
+
+    supervisor, models, behavior = load_configuration(app)
     worker = edit_model(models, catalog=catalog)
     cli_strong = edit_model(models, complex_edit=True, catalog=catalog)
     label = lambda model: model or "Codex CLI default"
     rows = [
-        "ACTIVE ROUTING · local rules",
-        DIRECT_RULE, SAVI_RULE,
-        "Choosing a worker leaves all routes open. Inspection can revise provisional ownership using current implementation evidence. Read-only requests cannot trigger edits or briefs.",
+        "Automatic worker selection is " + ("on." if behavior.automatic_workers else "off. Astral handles unassigned work."),
+        DIRECT_RULE,
+        ("Astral handles bounded code, debugging and integration. Savi handles substantial construction. "
+         "Combined work splits distinct deliverables when the dependency warrants it. Shared work favors "
+         + ("Savi." if behavior.prefer_savi else "Astral.")),
+        "Inspection can refine provisional ownership using project evidence. Read-only requests stay read-only.",
         "Direct work starts with inspection when scope is uncertain. Focused inspections use the everyday worker unless a supervisor model is explicitly set. Independently verifiable literal edits can run directly.",
         "Inspection is read-only. A validated single-file inspection patch moves to an Edit worker with workspace-write permissions. Explicit review-only requests and real clarification questions wait for Your feedback.",
         f"Supervisor · Inspect / Review\n{PROVIDERS[supervisor.provider].label} · {supervisor.selected_model(catalog)}",
@@ -307,8 +316,12 @@ def route_report(app, catalog=()):
         f"Reference-image generation\nCodex · {label(pick_model(catalog, 'visual'))} requests the built-in image tool. Image-call models and usage are recorded separately when reported.",
         "Requested model records Astral's choice. Reported model comes from the run. Unknown means no model evidence was returned; historical choices are never inferred from today's settings.",
         "Shared code dependencies trigger supervisor review. Manual or Player Mode checks remain pending without another model call. Direct work allows inspection, one read-only planning recovery, an edit and review. Mixed work can then prepare one scoped Savi handoff. A prepared handoff is not delivered or verified construction.",
-        "Signed-in Codex allowance is checked separately from tokens. At 40% or less in either reported window, automatic standard/deep routes use a focused model unless the supervisor model was explicitly set. If Codex reports ordinary usage unavailable, a new stage is blocked. Unknown allowance is never estimated.",
-        "Explicit CLI model overrides win. Retry normally reuses its previous selection. Preferences apply to the next task/retry; running tasks keep their snapshot.",
-        "No automatic Claude worker fallback or independent-review queue is enabled. A configured Claude supervisor handles inspection/review only.",
+        ("Conservation is on. Low allowance can favor a focused model, lower effort or reduce call limits."
+         if behavior.conserve_usage else "Conservation is off. Astral uses standard call limits.")
+        + " A reported exhaustion still blocks new Codex calls.",
+        "Codex effort is " + ("automatic." if behavior.effort == "auto" else f"set to prefer {behavior.effort}.")
+        + " The effective level depends on advertised model support and the saved conservation policy.",
+        "Explicit CLI model overrides win. Retry normally reuses the previous CLI selection. "
+        "New operations read saved preferences.",
     ])
     return "\n\n".join(rows)

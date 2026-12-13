@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from .budget import ExecutionBudget, reserve_call
 from .execution_context import BACKGROUND_LIMIT, clipped
-from .models import ModelSelection, load_models
+from .models import ModelSelection
+from .settings import load_configuration
 from .runner import ProcessResult
 from .savi_image import ImageResult, generate_reference, write_flower_reference, write_voxel_reference
 from .spawn import CREDENTIAL, WORLD, PROVIDERS, HANDLE, saved_links, saved_worlds
@@ -672,7 +673,9 @@ def handoff_image_paths(attempt):
 def record_handoff(app, project, request, reason, connection_context, notify, *, images=(), writer=None,
                    references=(), task_id=None, documents="", conversation="", on_started=None, selection=None,
                    work_route=None, preparation_attempt=None, continuation_attempt=None, user_feedback=None,
-                   inherit_image_assignments=False, original_request=None, use_project_memory=True):
+                   inherit_image_assignments=False, original_request=None, use_project_memory=True,
+                   configuration=None):
+    _, models, behavior = configuration or load_configuration(app)
     request = CREDENTIAL.sub("[redacted]", request.replace("\\_", "_"))
     user_feedback = CREDENTIAL.sub("[redacted]", user_feedback) if user_feedback else None
     worlds = (set(WORLD.findall(request)) or set(WORLD.findall(connection_context or ""))
@@ -706,15 +709,16 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             conversation = conversation + memory
     from .runner import run_codex
     from .codex_catalog import available_models
-    from .effort import allowance_remaining, codex_effort, effort_reason
+    from .effort import allowance_remaining, configured_effort, effort_reason
     from .quota import current_quota
     catalog = available_models() if writer is run_codex else ()
     quota = current_quota() if writer is run_codex else None
     complex_brief = bool(SUBSTANTIAL_BUILD.search(scope))
     budget = ExecutionBudget.for_scope("Savi handoff", request, quota,
-                                       files=3 if complex_brief else 0, risk=bool(user_feedback or images))
+                                       files=3 if complex_brief else 0, risk=bool(user_feedback or images),
+                                       conserve=behavior.conserve_usage)
     if selection is None:
-        model = load_models(app)[0] if writer else None
+        model = models[0] if writer else None
         if writer is run_codex and not model:
             from .models import pick_model
             model = pick_model(catalog, "focused" if focused_brief(request) or budget.limited else "standard")
@@ -727,8 +731,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if writer is run_codex and not quota_blocked:
         desired = ("low" if focused_brief(request) and not (user_feedback or complex_brief)
                    else budget.desired_effort("Savi handoff"))
-        effort = codex_effort(model, desired, quota)
-        selection = ModelSelection(model, selection.reason + effort_reason(effort) + budget.allowance_reason)
+        effort = configured_effort(model, desired, quota, behavior)
+        selection = ModelSelection(model, selection.reason + effort_reason(effort, preference=behavior.effort)
+                                   + budget.allowance_reason)
     if work_route and not preparation_attempt:
         from .workers import Resources
         resources = Resources(allowance=allowance_remaining(quota),
@@ -888,6 +893,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             options = {"images": visual_inputs} if visual_inputs else {}
             if writer is run_codex:
                 options["before_call"] = reserve
+                options["behavior"] = behavior
             generated = generate_reference(path, prompt, **options)
             if isinstance(generated, ImageResult):
                 image_details.append({"file": path.name, "prompt_numbers": fields["prompt_numbers"],

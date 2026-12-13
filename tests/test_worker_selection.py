@@ -10,10 +10,12 @@ from unittest.mock import patch
 from astral.edit import git
 from astral.objectives import objective
 from astral.plans import get_plan
+from astral.preferences import Behavior
 from astral.replay import continue_task
 from astral.routing import choose_work_route
 from astral.runner import ProcessResult
 from astral.savi import save_lock_in_balance
+from astral.settings import save_execution
 from astral.tasks import get_task
 from astral.workers import Resources, SAVI
 
@@ -115,6 +117,29 @@ class InspectionTests(unittest.TestCase):
                     proposed_checks=[], remaining_work=[])
         output.write_text(json.dumps(dict(data, **fields)))
         return ProcessResult(0)
+
+    def test_saved_worker_preferences_change_dispatch_and_preserve_explicit_assignment(self):
+        self.commit("bounds = (20, 15)\n")
+        request = "Polish the arena visuals."
+        first = objective(self.app, self.repo, request, self.fail, savi_writer=self.writer)
+        historical = dict(get_task(self.app, first).attempts[0])
+        self.assertEqual(self.calls, ["draft"])
+
+        def inspect(root, prompt, output, timeout, **kwargs):
+            self.calls.append("inspect")
+            return self.report(output, question="Which arena appearance should change?")
+
+        save_execution(self.app, "codex", "", "", "", behavior=Behavior(prefer_savi=False))
+        task = objective(self.app, self.repo, request, inspect, savi_writer=self.writer)
+        self.assertEqual(get_plan(self.app, task).route, "direct")
+        save_execution(self.app, "codex", "", "", "", behavior=Behavior(automatic_workers=False))
+        task = objective(self.app, self.repo, "Build a large garden.", inspect, savi_writer=self.writer)
+        self.assertEqual(get_plan(self.app, task).routing_policy, "configured")
+        explicit = objective(self.app, self.repo, "Use Savi to build a large garden.", self.fail,
+                             savi_writer=self.writer)
+        self.assertEqual(get_plan(self.app, explicit).route, "savi")
+        self.assertEqual(self.calls, ["draft", "inspect", "inspect", "draft"])
+        self.assertEqual(dict(get_task(self.app, first).attempts[0]), historical)
 
     def test_historical_expansions_require_both_capabilities_and_ordered_delivery(self):
         self.commit("bounds = (20, 15)\nspawn_limit = bounds\n")

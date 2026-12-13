@@ -150,6 +150,9 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
         raise ValueError("Select an active handoff before revising.")
     if not revise and not question and not delivery and not (images or documents):
         continuing = CONTINUE.fullmatch(feedback)
+        if continuing and phase and phase.kind == "brief" and phase.status == "ready" and not barrier:
+            return replay_task(app, task_id, objective_runner=runner, savi_writer=savi_writer,
+                               notify=notify, on_started=on_started)
         if (continuing or (phase and phase.kind == "work" and plan.mission and not approval
                            and phase.status in ("awaiting_creator_input", "blocked")
                            and choose_work_route(feedback).mode != "read_only")):
@@ -356,6 +359,9 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
             inherit_image_assignments=True,
         )
     if task["prompt"] == PROMPT:
+        from .preferences import load_behavior
+
+        behavior = load_behavior(app)
         with closing(connect(app)) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -368,7 +374,7 @@ def replay_task(app, task_id, *, edit_runner=EDIT_RUNNER, objective_runner=run_c
             if on_started:
                 on_started(task_id)
             execute_attempt(db, task_id, number, Path(task["workspace"]), task["prompt"], 120,
-                            objective_runner, None, selection, app_root=app)
+                            objective_runner, None, selection, app_root=app, behavior=behavior)
         return task_id
     note = latest["creator_note"]
     resume = can_resume_spawn(app, history) and not note

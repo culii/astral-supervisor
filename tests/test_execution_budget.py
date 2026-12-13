@@ -10,11 +10,13 @@ from astral.conversation import converse
 from astral.edit import git
 from astral.objectives import objective
 from astral.providers import save_supervisor
+from astral.preferences import Behavior
 from astral.quota import Allowance, Quota, allowance_state, current_quota, quota_text
 from astral.references import Reference
 from astral.replay import continue_task
 from astral.runner import ProcessResult
 from astral.savi import record_handoff
+from astral.settings import save_execution
 from astral.tasks import get_task
 
 
@@ -140,6 +142,30 @@ class ExecutionBudgetTests(unittest.TestCase):
         self.assertEqual(self.calls[1][1]["effort"], "high")
         self.assertEqual(self.latest(complex_task)["model_calls"], 1)
         self.assertEqual(self.latest(complex_task)["prompt_chars"], len(self.calls[-1][0]))
+
+    def test_fixed_effort_conservation_and_snapshot_with_live_worker_fake(self):
+        worker = self.live_fixture(Quota(Allowance(12), Allowance(78), datetime.now(timezone.utc)))
+        save_execution(self.app, "codex", "fixture-supervisor", "", "", behavior=Behavior(effort="high"))
+        request = "Inspect the cross-system architecture migration."
+        original = objective(self.app, self.repo, request, worker)
+        self.assertEqual(self.calls[-1][1]["effort"], "low")
+        before = dict(self.latest(original))
+
+        def change_preferences(task):
+            save_execution(self.app, "codex", "fixture-light", "", "",
+                           behavior=Behavior(effort="medium"))
+
+        save_execution(self.app, "codex", "fixture-supervisor", "", "",
+                       behavior=Behavior(effort="high", conserve_usage=False))
+        task = objective(self.app, self.repo, request, worker, on_started=change_preferences, start_fresh=True)
+        self.assertEqual(self.calls[-1][1]["effort"], "high")
+        self.assertEqual(self.latest(task)["requested_model"], "fixture-supervisor")
+        self.assertIn("Standard call limits", self.latest(task)["model_reason"])
+        continue_task(self.app, task, "Inspect the new evidence without changing anything.",
+                      expected_attempt=1, runner=worker)
+        self.assertEqual(self.calls[-1][1]["effort"], "low")
+        self.assertEqual(self.latest(task)["requested_model"], "fixture-light")
+        self.assertEqual(dict(self.latest(original)), before)
 
     def test_allowance_windows_staleness_and_exhaustion(self):
         now = datetime.now(timezone.utc)

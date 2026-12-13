@@ -14,14 +14,14 @@ def allowance_remaining(quota):
     return min(known, default=None)
 
 
-def codex_effort(model, requested, quota):
+def codex_effort(model, requested, quota, *, conserve=True):
     """Clamp effort to the allowance and to settings the model advertises."""
     windows = allowance_state(quota)[:2]
     remaining = min((window for window in windows if window is not None), default=None)
     target = LEVELS.index(requested)
-    if None in windows or remaining <= 40:
+    if conserve and (None in windows or remaining <= 40):
         target = min(target, LEVELS.index("medium"))
-    if remaining is not None and remaining <= 15:
+    if conserve and remaining is not None and remaining <= 15:
         target = min(target, LEVELS.index("low"))
     supported = supported_efforts(model)
     for level in reversed(LEVELS[:target + 1]):
@@ -32,5 +32,12 @@ def codex_effort(model, requested, quota):
     return next((level for level in LEVELS if level in supported), None)
 
 
-def effort_reason(effort):
-    return f" Reasoning effort: {LABELS[effort]}." if effort else " Reasoning effort delegated to Codex."
+def effort_reason(effort, *, preference="auto"):
+    mode = "automatic" if preference == "auto" else f"fixed preference {LABELS[preference]}"
+    return (f" Reasoning effort: {LABELS[effort]} ({mode})." if effort
+            else f" Reasoning effort delegated to Codex ({mode}; supported levels unreported).")
+
+
+def configured_effort(model, desired, quota, behavior):
+    requested = desired if behavior.effort == "auto" else behavior.effort
+    return codex_effort(model, requested, quota, conserve=behavior.conserve_usage)

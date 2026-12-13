@@ -13,9 +13,10 @@ class ExecutionBudget:
     five_hour: int | None
     weekly: int | None
     allowed: bool | None
+    conserve: bool = True
 
     @classmethod
-    def for_scope(cls, stage, request, quota=None, *, files=0, risk=False):
+    def for_scope(cls, stage, request, quota=None, *, files=0, risk=False, conserve=True):
         route = objective_route(stage, request, files)
         if route == "deep" or files >= 3 or (risk and len(request) >= 550):
             tier = "complex"
@@ -24,15 +25,15 @@ class ExecutionBudget:
             tier = "standard"
         else:
             tier = "simple"
-        return cls(tier, *allowance_state(quota))
+        return cls(tier, *allowance_state(quota), conserve=conserve)
 
     @property
     def limited(self):
-        return any(value is not None and value <= 40 for value in (self.five_hour, self.weekly))
+        return self.conserve and any(value is not None and value <= 40 for value in (self.five_hour, self.weekly))
 
     @property
     def tight(self):
-        return any(value is not None and value <= 15 for value in (self.five_hour, self.weekly))
+        return self.conserve and any(value is not None and value <= 15 for value in (self.five_hour, self.weekly))
 
     @property
     def exhausted(self):
@@ -44,7 +45,8 @@ class ExecutionBudget:
         low = [f"{label} {value}%" for label, value in windows if value is not None and value <= 40]
         unknown = [label for label, value in windows if value is None]
         note = f" Reported allowance is low ({', '.join(low)})." if low else ""
-        return note + (f" Current {' and '.join(unknown)} allowance unknown." if unknown else "")
+        return (note + (f" Current {' and '.join(unknown)} allowance unknown." if unknown else "")
+                + (" Standard call limits selected." if not self.conserve else ""))
 
     def desired_effort(self, stage, *, images=False):
         if self.tier == "complex":
@@ -58,7 +60,7 @@ class ExecutionBudget:
         index = ("simple", "standard", "complex").index(self.tier)
         if self.tight:
             return (4, 7, 12)[index]
-        if self.limited or None in (self.five_hour, self.weekly):
+        if self.limited or (self.conserve and None in (self.five_hour, self.weekly)):
             return (7, 12, 22)[index]
         return (9, 16, 32)[index]
 

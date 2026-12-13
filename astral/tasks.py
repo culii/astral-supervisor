@@ -16,7 +16,8 @@ from .spawn_workspace import dev_world, send_to_dev
 from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
 from .codex_catalog import available_models
-from .effort import codex_effort, effort_reason
+from .effort import configured_effort, effort_reason
+from .preferences import load_behavior
 from .budget import ExecutionBudget, reserve_call
 from .quota import current_quota
 from .storage import TaskHistory, connect, read_history, workspace_operation
@@ -81,6 +82,7 @@ def new_task(
     on_started: Callable[[str], None] | None = None,
     desired_effort: str = "low",
 ) -> tuple[str, str]:
+    behavior = load_behavior(app_root)
     task_id = uuid4().hex
     with closing(connect(app_root, create=True)) as connection:
         with connection:
@@ -100,7 +102,7 @@ def new_task(
             on_started(task_id)
         outcome = execute_attempt(
             connection, task_id, 1, workspace, request, timeout, runner, target, selection,
-            app_root=app_root, desired_effort=desired_effort,
+            app_root=app_root, desired_effort=desired_effort, behavior=behavior,
         )
     return task_id, outcome
 
@@ -111,6 +113,7 @@ def retry(
     *, model: str | None = None,
     on_started: Callable[[str], None] | None = None,
 ) -> tuple[int, str]:
+    behavior = load_behavior(app_root)
     connection = connect(app_root)
     if connection is None:
         raise EditError(f"Task {task_id} was not found.")
@@ -146,7 +149,7 @@ def retry(
             request += "\n\nCreator feedback for this retry (the saved verification rule still applies):\n" + feedback
         outcome = execute_attempt(
             connection, task_id, number, project, request, timeout, runner, target, selection,
-            app_root=app_root, desired_effort="medium" if feedback else "low",
+            app_root=app_root, desired_effort="medium" if feedback else "low", behavior=behavior,
         )
     return number, outcome
 
@@ -186,6 +189,7 @@ def execute_attempt(
     selection: ModelSelection,
     *,
     app_root: Path,
+    behavior,
     desired_effort: str = "low",
 ) -> str:
     effort = None
@@ -196,9 +200,11 @@ def execute_attempt(
         quota = current_quota()
         quota_blocked = ExecutionBudget.for_scope("Edit", request, quota).exhausted
         if not quota_blocked:
-            effort = codex_effort(selection.model_id, desired_effort, quota)
-            allowance_reason = ExecutionBudget.for_scope("Edit", request, quota).allowance_reason
-            selection = ModelSelection(selection.model_id, selection.reason + effort_reason(effort) + allowance_reason)
+            effort = configured_effort(selection.model_id, desired_effort, quota, behavior)
+            allowance_reason = ExecutionBudget.for_scope("Edit", request, quota,
+                                                        conserve=behavior.conserve_usage).allowance_reason
+            selection = ModelSelection(selection.model_id, selection.reason
+                                       + effort_reason(effort, preference=behavior.effort) + allowance_reason)
             with connection:
                 connection.execute("UPDATE attempts SET model_reason=? WHERE task_id=? AND number=?",
                                    (selection.reason, task_id, number))
@@ -229,7 +235,8 @@ def execute_attempt(
             if quota_blocked:
                 result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
             else:
-                budget = ExecutionBudget.for_scope("Edit", request, quota, files=3 if desired_effort == "high" else 0)
+                budget = ExecutionBudget.for_scope("Edit", request, quota, files=3 if desired_effort == "high" else 0,
+                                                   conserve=behavior.conserve_usage)
                 problem = reserve_call(connection, task_id, number, "cli", "CLI work", budget, prompt)
                 result = (ProcessResult(1, tool_failure=problem) if problem else
                           runner(workspace, prompt, last_message, timeout, **kwargs))
