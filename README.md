@@ -225,7 +225,9 @@ Astral selects reasoning effort from the task scope, active phase, approved file
 | Limited, unknown or stale | 7 calls | 12 calls | 22 calls |
 | Either window at 15% or less | 4 calls | 7 calls | 12 calls |
 
-These ceilings count worker dispatches in the saved task, including unsuccessful calls. Editing is bounded to three calls per phase, inspection to two for simple or standard work and four for complex work. The first required review immediately after an edit has a reserved slot. A Savi brief gets up to two draft calls and up to three image calls per attempt within the phase and task limits. When a ceiling stops work, the saved attempt lists the remaining checks and ways to continue. Plan status, saved results and local checks remain available.
+These ceilings count worker dispatches in the saved task, including unsuccessful calls. Autonomous production applies the ceiling per batch. Automatic steps share that budget. At the batch limit, enter *Continue* in **Tasks → Your feedback → Continue task** to start a new batch from the saved checkpoint. Earlier calls stay in usage history.
+
+Editing is bounded to three calls per phase, inspection to two for simple or standard work and four for complex work. The first required review immediately after an edit has a reserved slot. A Savi brief gets up to two draft calls and up to three image calls per attempt within the phase and task limits. When a ceiling stops work, the saved attempt lists the remaining checks and ways to continue. Plan status, saved results and local checks remain available.
 
 ### Context passed to workers
 

@@ -63,7 +63,7 @@ class ExecutionBudget:
         return (9, 16, 32)[index]
 
 
-def reserve_call(db, task, number, phase, stage, budget, prompt, *, retry=False):
+def reserve_call(db, task, number, phase, stage, budget, prompt, *, retry=False, mission=None):
     """Count an actual dispatch before launching it, including failed/interrupted calls."""
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -71,7 +71,8 @@ def reserve_call(db, task, number, phase, stage, budget, prompt, *, retry=False)
                              COALESCE(model_calls, CASE WHEN exit_code IS NOT NULL AND model_provider IS NOT NULL
                                                      THEN 1 ELSE 0 END) AS calls
                              FROM attempts WHERE task_id=? ORDER BY number DESC""", (task,)).fetchall()
-        total = sum(row["calls"] for row in rows)
+        start = mission.batch_start if mission else 1
+        total = sum(row["calls"] for row in rows if row["number"] >= start)
         stage_calls = sum(row["calls"] for row in rows if row["execution_phase"] == phase
                           and (row["objective_stage"] or "CLI work") == stage)
         phase_limit = {"Inspect": 4 if budget.tier == "complex" else 2, "Edit": 3,
@@ -80,6 +81,9 @@ def reserve_call(db, task, number, phase, stage, budget, prompt, *, retry=False)
         safety_review = stage == "Review" and stage_calls == 0 and any(
             row["number"] == number - 1 and row["objective_stage"] == "Edit"
             and row["outcome"] == "stage_complete" for row in rows)
+        if mission and total >= budget.task_limit and not safety_review:
+            return (f"Stopped before {stage.lower()}: production batch model-call limit ({budget.task_limit}). "
+                    "Reply Continue to resume from the saved production checkpoint with a new call budget.")
         limit = (f"task model-call limit ({budget.task_limit})" if total >= budget.task_limit and not safety_review else
                  f"phase limit for {stage} ({phase_limit})" if stage_calls >= phase_limit else
                  "allowance is too low for an automatic recovery call" if retry and budget.tight else "")

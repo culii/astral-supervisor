@@ -740,6 +740,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     else:
                         phase = plan.current or plan.phases[-1]
                         problem = reserve_call(db, task_id, number, phase.phase_id, stage, budget, prompt,
+                                               mission=plan.mission,
                                                retry=stage == "Inspect" and bool(repair or focus))
                         if problem:
                             outcome = "blocked"

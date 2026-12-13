@@ -36,6 +36,7 @@ class Mission:
     pending: list[str] = field(default_factory=list)
     routes: list[str] = field(default_factory=list)
     instructions: list[str] = field(default_factory=list)
+    batch_start: int = 1
 
     @property
     def done(self):

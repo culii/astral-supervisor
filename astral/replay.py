@@ -124,6 +124,10 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
                         return task_id
                 if not continuing or "tested" in feedback.lower():
                     mission.instructions.append(feedback)
+                # Only a creator-initiated resume opens a new production batch.
+                # Automatic continuations reuse the boundary saved in the plan.
+                if continuing:
+                    mission.batch_start = expected_attempt + 1
                 return objective(app, history.task["workspace"], history.task["prompt"], runner, notify, task_id,
                                  plan.world, reattempt=True, expected_attempt=expected_attempt, mission=mission,
                                  mission_feedback=feedback,

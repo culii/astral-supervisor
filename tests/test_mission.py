@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from astral.edit import git
 from astral.mission import new_mission, pause_requested
@@ -69,6 +69,31 @@ class MissionTests(unittest.TestCase):
         self.assertIn("Checked pass 1", self.calls[1])
         continue_task(self.app, task, "continue", expected_attempt=2, runner=self.fail)
         self.assertFalse(get_task(self.app, task).plan.signed_off)
+
+    def test_production_call_limit_resumes_in_bounded_batches(self):
+        docs = reference_context([Reference("plan.md", "# Production plan\n" + "\n".join(
+            f"## {i:02} | Stage {i}" for i in range(1, 6)))])
+
+        def inspect(root, prompt, output, timeout, **kwargs):
+            step = len(self.calls) + 1
+            self.assertIn(f'"focus": "Pass {step}/5', prompt)
+            self.calls.append(step)
+            return answer(output, pass_number=step, milestone_complete=True)
+
+        with patch("astral.budget.ExecutionBudget.task_limit", new_callable=PropertyMock, return_value=2):
+            task = objective(self.app, self.repo, REQUEST, inspect, documents=docs)
+            saved = get_task(self.app, task)
+            self.assertEqual(self.calls, [1, 2])
+            self.assertIn("Reply Continue", saved.attempts[-1]["diagnostic"])
+            self.assertEqual(saved.attempts[-1]["model_calls"], 0)
+            continue_task(self.app, task, "Continue", expected_attempt=3, runner=inspect)
+            self.assertEqual(self.calls, [1, 2, 3, 4])
+            self.assertEqual(get_task(self.app, task).plan.mission.batch_start, 4)
+            replay_task(self.app, task, objective_runner=inspect)
+        saved = get_task(self.app, task)
+        self.assertTrue(saved.plan.mission.done)
+        self.assertEqual(self.calls, [1, 2, 3, 4, 5])
+        self.assertEqual([row["model_calls"] for row in saved.attempts], [1, 1, 0, 1, 1, 0, 1])
 
     def test_ten_pass_schedule_wins_over_numbered_design_chapters(self):
         schedule = "# Production plan\n" + "\n".join(f"## {i:02} | Stage {i}" for i in range(1, 11))

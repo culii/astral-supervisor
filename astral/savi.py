@@ -800,7 +800,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     def reserve(prompt, retry=False):
         with closing(connect(app)) as ledger:
             return reserve_call(ledger, task_id, number, plan.current.phase_id, "Savi handoff", budget, prompt,
-                                retry=retry)
+                                retry=retry, mission=plan.mission)
     if on_started:
         on_started(task_id)
     artifact_id = task_id if number == 1 else f"{task_id}/attempt-{number}"
