@@ -610,13 +610,18 @@ class DesktopTests(unittest.TestCase):
         save_lock_in_balance(self.app, "creator", 0)
         save_lock_in_balance(self.app, "other", 3)
         request = "Overhaul terrain, multiplayer and progression"
+        def writer(root, prompt, output, timeout, **kwargs):
+            output.write_text(json.dumps({"prompts": [
+                {"text": "Build the terrain.", "phase": {"provides": ["terrain"]}},
+                {"text": "Use the terrain to lay out cooperative checkpoints.", "phase": {"requires": ["terrain"]}},
+            ], "stage_reason": "Establish traversal before placing cooperative checkpoints.", "input_images": [
+                {"image_index": 1, "prompt_numbers": [1], "purpose": "First layout"},
+                {"image_index": 2, "prompt_numbers": [2], "purpose": "Second lighting"},
+            ]}))
+            return ProcessResult(0)
+
         task_id = record_handoff(self.app, None, request, "Test handoff", world, lambda _: None,
-                                 images=images)
-        assignments = [dict(path=str(images[0]), prompt_numbers=[1], purpose="First layout"),
-                       dict(path=str(images[1]), prompt_numbers=[2], purpose="Second lighting")]
-        with closing(connect(self.app)) as db, db:
-            db.execute("UPDATE attempts SET savi_attachments=? WHERE task_id=? AND number=1",
-                       (json.dumps(assignments), task_id))
+                                 images=images, writer=writer)
         record_handoff(self.app, None, "Refine the arena", "Older workflow", other, lambda _: None)
         with closing(connect(self.app)) as db, db:
             db.execute("UPDATE attempts SET savi_world=NULL, savi_references=NULL, final_answer=? WHERE task_id<>?",
@@ -640,7 +645,7 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("Codex · @@builder", labels)
             self.assertIn("Permission: editor", labels[1])
             self.assertRegex(labels[1], r"Last verified: \d{4}-\d{2}-\d{2}")
-            self.assertIn("@creator · 0 remaining", page.balance.get())
+            self.assertIn("@creator · 0 last reported", page.balance.get())
             self.assertIn("Source: Creator report", page.balance.get())
             self.assertIn(lock_in_balance(self.app, "creator").checked_at[:19].replace("T", " "), page.balance.get())
             self.assertIn(request, page.objective.get("1.0", "end"))
@@ -651,6 +656,7 @@ class DesktopTests(unittest.TestCase):
             page.show_prompt(object())
             self.assertEqual(page.references.selection(), ("1",))
             self.assertEqual(page.references.set("1", "prompts"), "Prompt 2")
+            self.pump_until(lambda: page.purpose.cget("text") == "Second lighting")
             images[0].unlink()
             page.show_references()
             self.assertEqual(page.references.set("0", "status"), "Missing")
@@ -977,7 +983,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.images, (reference.resolve(),))
         self.assertTrue(self.window.nav_buttons[self.window.command].instate(["selected"]))
 
-    def test_savi_attachment_and_lock_in_prompt_sequence(self):
+    def test_savi_attachment_and_single_local_lock_in_prompt(self):
         from astral.savi import save_lock_in_balance
 
         reference = self.app / "layout.png"
@@ -997,7 +1003,7 @@ class DesktopTests(unittest.TestCase):
             self.window.copy_brief.invoke()
             self.assertTrue(copy.call_args.args[0].startswith("/lock-in "))
             self.window.copy_brief.invoke()
-            self.assertIn("first pass", copy.call_args.args[0])
+            self.assertIn("Build any missing prerequisites", copy.call_args.args[0])
             with patch("astral.ui.copy_image", return_value=True) as native_copy:
                 self.window.copy_references.invoke()
                 self.pump_until(lambda: not self.window.image_copy_active)

@@ -64,6 +64,7 @@ class Handoff:
     review: str | None = None
     inspections: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    state_revision: str | None = None
 
 
 @dataclass
@@ -345,13 +346,19 @@ def describe_plan(plan, attempt):
             h = phase.handoff
             lines.append(f"Handoff {h.attempt} · {h.world or 'local'} · {h.provider or ''} {h.handle or ''} · "
                          f"dev baseline {h.baseline or 'unconfirmed'}")
+            if h.state_revision:
+                lines.append(f"Game state used for drafting · {h.state_revision}")
             if h.message:
                 lines.append(h.message)
             for prompt in h.prompts:
-                details = [f"{name.replace('_', ' ')} — {', '.join(values)}"
-                           for name, values in prompt.items() if name != "number" and values]
+                details = [f"{name.replace('_', ' ')} · {', '.join(values)}"
+                           for name, values in prompt.items() if isinstance(values, list) and values]
                 if details:
                     lines.append(f"Prompt {prompt['number']} · " + " · ".join(details))
+                if reason := prompt.get("stage_reason"):
+                    lines.append("Why the brief is staged · " + reason)
+                for feature, source in prompt.get("existing_evidence", {}).items():
+                    lines.append(f"{feature} · {source['path']}" + (f" · {source['anchor']}" if source.get("anchor") else ""))
             lines.extend("Creator note · " + note for note in h.notes)
         for item in phase.evidence:
             if item.kind in ("creator_report", "creator_confirmation", "delivery_checked", "handoff_started"):

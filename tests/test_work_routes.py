@@ -92,7 +92,7 @@ class MixedWorkflowTests(unittest.TestCase):
         self.assertIn('return 1', saved.attempts[1]['diff'])
         self.assertEqual(saved.attempts[-1]['request_text'], 'build a forest level')
         self.assertIn('"objective": "build a forest level"', self.writer_calls[0])
-        self.assertIn('Do not ask Savi to redo it', self.writer_calls[0])
+        self.assertIn('Exclude this assignment from all Savi prompts: Fix the crash in loader.py', self.writer_calls[0])
         self.assertIn('Python syntax', self.writer_calls[0])
         self.assertIn('Astral must check level integration', self.writer_calls[0])
         self.assertEqual(saved.attempts[-1]['outcome'], 'handoff_recommended')

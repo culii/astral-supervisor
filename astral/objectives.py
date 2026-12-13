@@ -119,7 +119,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             return record_handoff(app, project, work_route.savi_scope, work_route.reason, connection_context, notify,
                                   images=images, original_request=original_request,
                                   writer=savi_writer, references=references, conversation=conversation,
-                                  documents=documents, on_started=on_started, work_route=work_route)
+                                  documents=documents, on_started=on_started, work_route=work_route,
+                                  use_project_memory=not start_fresh)
     first = 1
     plan = None
     feedback_is_approval = False
@@ -408,7 +409,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     quota = current_quota() if runner is run_codex and not local_stage and not preflight_error else None
     target = WORLD.search(linked_world or "") or WORLD.search(original_request) or WORLD.search(connection_context or "")
     balance = lock_in_balance(app, target[0][1:].split("/")[0].lower()) if target and stage == "Inspect" else None
-    resources = Resources(allowance=allowance_remaining(quota), lock_ins=balance.remaining if balance else None)
+    resources = Resources(allowance=allowance_remaining(quota),
+                          lock_ins=balance.remaining if balance and (balance.fresh or not balance.remaining) else None)
     if stage == "Inspect" and not local_stage:
         facts = [*work_route.evidence, *resources.describe()]
         if conversation:
@@ -1146,7 +1148,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     return record_handoff(app, workspace, work_route.savi_scope, work_route.reason,
                                           context, notify, images=images, writer=savi_writer, task_id=task_id,
                                           documents=documents, conversation=preparation, on_started=on_started,
-                                          work_route=work_route, preparation_attempt=number)
+                                          work_route=work_route, preparation_attempt=number,
+                                          use_project_memory=not start_fresh)
                 if plan.mission and not chained and (mission or handoff_return) and not guidance:
                     return run_pending(app, task_id, runner=runner, notify=notify, on_started=on_started,
                                        savi_writer=savi_writer)

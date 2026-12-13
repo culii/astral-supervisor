@@ -166,12 +166,12 @@ class ObjectiveTests(unittest.TestCase):
                 save_lock_in_balance(app, "@example", remaining)
                 task_id = objective(app, None, request, runner=self.fail, images=(reference,))
                 attempt = get_task(app, task_id).attempts[0]
-                first, second = attempt["final_answer"].split(PROMPT_SEPARATOR)
+                first, = attempt["final_answer"].split(PROMPT_SEPARATOR)
                 self.assertEqual(first.startswith("/lock-in "), remaining > 0)
                 self.assertNotIn("layout.png", first)
                 self.assertIn("layout.png", attempt["savi_attachments"])
                 self.assertNotIn(str(app), attempt["final_answer"])
-                self.assertIn("first pass", second)
+                self.assertIn("Build any missing prerequisites", first)
                 self.assertIn(f"reported {remaining}", attempt["diagnostic"])
                 self.assertEqual(lock_in_balance(app).remaining, remaining)
 

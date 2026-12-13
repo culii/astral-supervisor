@@ -13,7 +13,7 @@ from tkinter import ttk
 from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_in_balance, saved_handoffs
 from .image_clipboard import open_image_preview, preview_image, windows_image
 from .spawn import CREDENTIAL, saved_links
-from .savi_assets import image_assignment, image_prompt_numbers
+from .savi_assets import image_assignment, image_prompt_numbers, image_purpose
 from .plans import get_plan
 
 
@@ -120,6 +120,9 @@ class SpawnPanel(ttk.Frame):
         self.references.bind("<Double-1>", self.open_preview)
         self.copy_image = ttk.Button(brief, text="Copy image", command=self.copy_selected_image)
         self.copy_image.pack(anchor="w")
+        self.purpose = ttk.Label(brief, justify="left")
+        self.purpose.pack(fill="x", pady=(2, 0))
+        brief.bind("<Configure>", lambda event: self.purpose.configure(wraplength=max(1, event.width - 24)))
 
     @property
     def creator(self):
@@ -156,8 +159,9 @@ class SpawnPanel(ttk.Frame):
         self.link_status.set("Previously verified · Saved offline" if links else
                              "No saved link. Paste a Spawn invite in Overview to connect.")
         balance = lock_in_balance(self.app, self.creator) if self.creator else None
-        self.balance.set(f"@{balance.account} · {balance.remaining} remaining\n"
-                         f"Source: Creator report\nUpdated: {balance.checked_at[:19].replace('T', ' ')} UTC"
+        self.balance.set(f"@{balance.account} · {balance.remaining} last reported\n"
+                         f"Source: {balance.source}\nUpdated: {balance.checked_at[:19].replace('T', ' ')} UTC"
+                         + (" · Refresh before use" if balance.remaining and not balance.fresh else "")
                          if balance else "Remaining: Unknown\nSource: No creator report\nUpdated: Unknown")
         handoff = self.handoff = self.handoffs.get(None if world == UNASSIGNED else world)
         self.attachments = handoff["savi_attachments"] if handoff else None
@@ -232,6 +236,7 @@ class SpawnPanel(ttk.Frame):
 
     def show_preview(self, _event=None):
         path = self.selected_path()
+        self.purpose.configure(text=image_purpose(self.attachments, path) if path else "")
         try:
             info = path.stat() if path and path.is_file() else None
         except OSError:

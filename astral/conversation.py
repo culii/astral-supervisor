@@ -100,25 +100,24 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
     if (follow_up and not task_id and previous and previous["objective_stage"] == "Savi handoff"
             and (route.mode == "savi" or inherit_handoff)):
         prior_images = previous["savi_references"]
-        reuse_images = not images
         try:
-            images = tuple(images) or tuple(json.loads(prior_images or "[]"))
+            images = tuple(dict.fromkeys([*json.loads(prior_images or "[]"), *images]))
         except (TypeError, ValueError):
             pass
-        handoff_route = WorkRoute("savi", "Revising the selected Savi handoff using saved context.", savi_scope=request)
+        scope = previous["request_text"] or previous["prompt"]
+        handoff_route = WorkRoute("savi", "Revising the selected Savi handoff using saved context.", savi_scope=scope)
         try:
             saved = json.loads(previous["work_route"] or "null")
-            if isinstance(saved, dict) and saved.get("mode") == "mixed":
-                handoff_route = WorkRoute("mixed", saved["reason"], saved["direct_scope"],
-                                          saved["savi_scope"] + "\nCreator feedback: " + request)
+            if isinstance(saved, dict) and saved.get("mode") in ("savi", "mixed"):
+                handoff_route = WorkRoute(**saved)
         except (ValueError, KeyError, TypeError):
             pass
         return record_handoff(
-            app, project, handoff_route.savi_scope, "Revising the previous Savi handoff using its saved context.", world, notify,
+            app, project, request, "Revising the previous Savi handoff using its saved context.", world, notify,
             images=images, writer=savi_writer, task_id=previous["task_id"],
             documents=documents, conversation=background, on_started=on_started,
-            work_route=handoff_route, inherit_image_assignments=reuse_images,
-            continuation_attempt=previous["number"],
+            work_route=handoff_route, inherit_image_assignments=True,
+            continuation_attempt=previous["number"], user_feedback=request,
         )
     return objective(app, project, request, runner, notify, task_id,
                      connection_context=world, references=references, images=images,

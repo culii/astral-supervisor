@@ -8,7 +8,7 @@ from astral.conversation import converse, prior_context
 from astral.references import Reference
 from astral.runner import ProcessResult
 from astral.savi import lock_in_choice, save_lock_in_balance
-from astral.tasks import get_task
+from astral.tasks import get_task, utc_now
 
 
 class ConversationTests(unittest.TestCase):
@@ -39,7 +39,7 @@ class ConversationTests(unittest.TestCase):
 
     def test_small_task_uses_its_current_scope_for_lock_in(self):
         from astral.savi import LockInBalance
-        balance = LockInBalance("example", 2, "2026-01-01")
+        balance = LockInBalance("example", 2, utc_now())
         self.assertEqual(lock_in_choice("Make a small cat prop", "", balance)[0], False)
         self.assertTrue(lock_in_choice("Initial game foundation", "", balance)[0])
         self.assertFalse(lock_in_choice("Overhaul terrain without lock-in", "", balance)[0])

@@ -22,7 +22,7 @@ from .usage import UsageTab
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_in_balance, save_lock_in_balance
 from .replay import continue_block_reason, continue_task, read_work_route, replay_block_reason, replay_task, save_task_feedback
-from .savi_assets import image_assignment
+from .savi_assets import image_assignment, image_purpose
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
 from .spawn_layout import is_spawn_workspace
 from .spawn_panel import SpawnPanel
@@ -770,7 +770,7 @@ class AstralWindow:
     def show_lock_ins(self):
         creator = self.spawn_context[1:].split("/", 1)[0] if self.spawn_context else None
         balance = lock_in_balance(self.app_root, creator) if creator else None
-        label = (f"@{balance.account} reported {balance.remaining} · Creator report · {balance.checked_at[:10]} UTC"
+        label = (f"@{balance.account} reported {balance.remaining} · {balance.source} · {balance.checked_at[:10]} UTC"
                  if balance else f"@{creator} · Unknown · No creator report" if creator else "Lock-ins: Unknown · Select a world")
         self.lock_in_status.set(label)
 
@@ -1474,7 +1474,9 @@ class AstralWindow:
         for index, path in enumerate(paths):
             tag = f"reference_{index}"
             missing = " · Missing" if not path.is_file() else ""
-            widget.insert("end", f"{path.name}{missing}\n{image_assignment(attachments, path)}\n{path}\n\n", tag)
+            purpose = image_purpose(attachments, path)
+            widget.insert("end", f"{path.name}{missing}\n{image_assignment(attachments, path)}\n"
+                          + (f"{purpose}\n" if purpose else "") + f"{path}\n\n", tag)
             widget.tag_configure(tag, foreground=ACCENT, underline=True)
             widget.tag_bind(tag, "<Button-1>", lambda _, selected=path: self.open_history_image(selected))
             widget.tag_bind(tag, "<Enter>", lambda _: widget.configure(cursor="hand2"))

@@ -14,7 +14,7 @@ RECALL_LIMIT = 6000
 TASK_ID = re.compile(r"\b[0-9a-f]{32}\b", re.I)
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
 STOP_WORDS = frozenset("""
-    about add again also astral ask build can change check could current design do does for from give has have
+    about add again also and astral ask build but can change check could current design do does for from give has have
     help here how into just keep like make more most need next only our please project request same savi should
     some task tell than that the their them then there these they thing this those through use using want what
     when where which while will with work world would you your previous reference improve update continue

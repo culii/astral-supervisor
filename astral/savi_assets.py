@@ -11,6 +11,7 @@ def validate_assignments(data, prompt_count, input_count):
         plans = data.get(field) or []
         if not isinstance(plans, list) or len(plans) > (input_count if field == "input_images" else 3):
             raise ValueError(f"{field} must be a bounded list of image assignments.")
+        indices = set()
         for plan in plans:
             if not isinstance(plan, dict):
                 raise ValueError(f"Each {field} entry must include prompt_numbers and purpose.")
@@ -29,6 +30,9 @@ def validate_assignments(data, prompt_count, input_count):
                 index = plan.get("image_index")
                 if type(index) is not int or not 1 <= index <= input_count:
                     raise ValueError("input_images must identify an available input by its 1-based image_index.")
+                if index in indices:
+                    raise ValueError("Use one assignment per input image with all applicable prompt numbers.")
+                indices.add(index)
 
 
 def assignment(path, plan):
@@ -36,20 +40,30 @@ def assignment(path, plan):
             "purpose": CREDENTIAL.sub("[redacted]", plan["purpose"].strip())}
 
 
-def image_prompt_numbers(raw, path):
+def image_bindings(raw, path):
     if raw is None:
         return None
     try:
         bindings = json.loads(raw)
         if not isinstance(bindings, list):
             return None
-        matches = [binding for binding in bindings if isinstance(binding, dict)
-                   and isinstance(binding.get("path"), str) and Path(binding["path"]) == Path(path)]
-        numbers = sorted({number for binding in matches for number in binding.get("prompt_numbers", [])
-                          if type(number) is int and number > 0})
-        return numbers
+        return [binding for binding in bindings if isinstance(binding, dict)
+                and isinstance(binding.get("path"), str) and Path(binding["path"]) == Path(path)]
     except (ValueError, TypeError):
         return None
+
+
+def image_prompt_numbers(raw, path):
+    matches = image_bindings(raw, path)
+    if matches is None:
+        return None
+    return sorted({number for binding in matches if isinstance(binding.get("prompt_numbers"), list)
+                   for number in binding["prompt_numbers"] if type(number) is int and number > 0})
+
+
+def image_purpose(raw, path):
+    matches = image_bindings(raw, path) or []
+    return "\n".join(dict.fromkeys(binding["purpose"] for binding in matches if isinstance(binding.get("purpose"), str)))
 
 
 def image_assignment(raw, path):

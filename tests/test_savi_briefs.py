@@ -7,6 +7,7 @@ from astral.references import Reference
 from astral.runner import ProcessResult
 from astral.savi import LockInBalance, available_prompt, draft_handoff, lock_in_choice, record_handoff, save_lock_in_balance
 from astral.tasks import get_task
+from astral.tasks import utc_now
 
 
 class SelfContainedBriefTests(unittest.TestCase):
@@ -31,7 +32,7 @@ class SelfContainedBriefTests(unittest.TestCase):
                     output.write_text(json.dumps({"prompts": [
                         {"text": early if len(calls) == 1 else first, "phase": {}},
                         {"text": second, "phase": {"provides": [feature]}},
-                    ]}), encoding="utf-8")
+                    ], "stage_reason": "Establish the playable rooms before adding the final encounter."}), encoding="utf-8")
                     return ProcessResult(0)
 
                 draft, result = draft_handoff(writer, Path(folder), f"Overhaul progression and add {feature}",
@@ -52,7 +53,8 @@ class SelfContainedBriefTests(unittest.TestCase):
                 self.assertIn("Return one phase dependency record per prompt", prompt)
                 self.assertIn("Received 1 records for 2 prompts.", prompt)
                 self.assertIn("use a single ordered prompt", prompt)
-                response = {"prompts": [{"text": "Build the boss, then test boss pacing and the lift unlock."}]}
+                response = {"prompts": [{"text": "Build the boss, then test boss pacing and the lift unlock.",
+                                          "phase": {"provides": ["boss"], "requires": ["boss"]}}]}
             output.write_text(json.dumps(response), encoding="utf-8")
             return ProcessResult(0)
 
@@ -73,7 +75,7 @@ class SelfContainedBriefTests(unittest.TestCase):
                                                  {"recommended": True, "reason": "Complex task"})
                 self.assertFalse(use)
                 self.assertIn("0 Lock-ins", diagnostic)
-        positive = LockInBalance("example", 1, "2026-01-01")
+        positive = LockInBalance("example", 1, utc_now())
         self.assertFalse(lock_in_choice("Savi finished her first lockin", "", positive)[0])
         self.assertTrue(lock_in_choice("Use a lockin", "", positive)[0])
 
@@ -86,7 +88,7 @@ class SelfContainedBriefTests(unittest.TestCase):
             save_lock_in_balance(app, "example", 0)
             self.assertEqual(available_prompt(app, prompt), "Savi, build the encounter.")
             other = prompt.replace("@example/mutant", "@other/world")
-            self.assertEqual(available_prompt(app, other), "/lock-in Savi, build the encounter.")
+            self.assertEqual(available_prompt(app, other), "Savi, build the encounter.")
     def test_drafting_launch_failure_is_saved_as_failure_without_echoing_request(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)

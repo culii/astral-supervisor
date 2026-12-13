@@ -220,7 +220,7 @@ class SaviCorrectionTests(unittest.TestCase):
                     phases = [{"requires": ["boss"]}, {"provides": ["boss"]}]
                 else:
                     self.assertIn("requires boss before it is built", prompt)
-                    prompts = ["Tune mutation progression up to the final room.",
+                    prompts = ["Set up mutation progression up to the final room.",
                                "Build the boss, then test pacing and the lift unlock."]
                     phases = [{"provides": ["progression"]}, {"requires": ["progression", "boss"], "provides": ["boss"]}]
                 output.write_text(json.dumps({"prompts": prompts, "phases": phases}), encoding="utf-8")
@@ -232,7 +232,7 @@ class SaviCorrectionTests(unittest.TestCase):
             first, updated = get_task(app, task_id).attempts
             self.assertEqual(first["final_answer"], original)
             self.assertEqual(updated["user_feedback"], correction)
-            self.assertEqual(updated["outcome"], "handoff_recommended")
+            self.assertEqual(updated["outcome"], "handoff_recommended", updated["diagnostic"])
             self.assertEqual(json.loads(updated["savi_references"]), [str(original_image), str(feedback_image)])
             self.assertEqual(len(calls), 2)
             self.assertIn("Build the boss, then test pacing", updated["final_answer"].split(PROMPT_SEPARATOR)[1])
