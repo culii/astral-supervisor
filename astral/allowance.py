@@ -1,6 +1,6 @@
 """Advisory resource estimates. No provider reads, dispatches or policy decisions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 
@@ -87,9 +87,8 @@ def _activity(calls, now, hours, planned):
     return min(hours, active), "history"
 
 
-def _window(name, plan, operation, calls, snapshots, quota, now, age, pending):
-    series = readings(calls, snapshots, name, now)
-    signal = calibrate(operation, calls, series)
+def _window(name, plan, calls, series, quota, now, age, pending):
+    signal = AllowanceSignal(None, 0, None, 0, "unknown")
     if quota is None:
         return WindowEstimate("missing", signal)
     if age < 0:
@@ -140,6 +139,41 @@ def _window(name, plan, operation, calls, snapshots, quota, now, age, pending):
     )
 
 
+class ResourceScenario:
+    """Prepare one consistent account history and clock for many alternatives."""
+
+    def __init__(self, calls, *, now: datetime, quota: Quota | None = None,
+                 snapshots=(), five_hour=WindowPlan(), weekly=WindowPlan()):
+        if now.utcoffset() is None or (quota and quota.checked_at.utcoffset() is None):
+            raise ValueError("Use timezone-aware timestamps")
+        timestamp = now.timestamp()
+        self.age = timestamp - quota.checked_at.timestamp() if quota else None
+        self.ledger = history(calls, timestamp)
+        self.codex = [call for call in self.ledger if call.row["provider"] == "codex"]
+        self.running = sum(call.in_flight for call in self.codex)
+        self.awaiting = sum(call.finish is not None and call.finish + REPORT_GUARD > quota.checked_at.timestamp()
+                            for call in self.codex) if quota else 0
+        reports = list(snapshots)
+        self.allowed = None
+        if quota:
+            reports.append(quota)
+            if self.age >= 0:
+                self.allowed = allowance_state(quota, now=now)[2]
+        self.windows = {}
+        self.series = {}
+        for name, plan in (("five_hour", five_hour), ("weekly", weekly)):
+            series = readings(self.codex, reports, name, timestamp)
+            self.series[name] = series
+            self.windows[name] = _window(name, plan, self.codex, series, quota, timestamp,
+                                         self.age, self.running + self.awaiting)
+
+    def estimate(self, operation: Operation) -> ResourceEstimate:
+        usage = estimate_usage(operation, (call.row for call in self.ledger if not call.in_flight))
+        forecasts = [replace(window, operation_points=calibrate(operation, self.codex, self.series[name]))
+                     for name, window in self.windows.items()]
+        return ResourceEstimate(usage, *forecasts, self.allowed, self.age, self.running, self.awaiting)
+
+
 def estimate_resources(operation: Operation, calls, *, now: datetime, quota: Quota | None = None,
                        snapshots=(), five_hour=WindowPlan(), weekly=WindowPlan()) -> ResourceEstimate:
     """Query a complete model_calls ledger and optional historical Codex reports.
@@ -147,25 +181,5 @@ def estimate_resources(operation: Operation, calls, *, now: datetime, quota: Quo
     Supply an aware clock and the current Quota explicitly. Historical snapshots
     alone never imply a current balance. Allowance fields always concern Codex.
     """
-    if now.utcoffset() is None or (quota and quota.checked_at.utcoffset() is None):
-        raise ValueError("Use timezone-aware timestamps")
-    timestamp = now.timestamp()
-    age = timestamp - quota.checked_at.timestamp() if quota else None
-    ledger = history(calls, timestamp)
-    usage = estimate_usage(operation, (call.row for call in ledger if not call.in_flight))
-    codex = [call for call in ledger if call.row["provider"] == "codex"]
-    running = sum(call.in_flight for call in codex)
-    awaiting = sum(call.finish is not None and call.finish + REPORT_GUARD > quota.checked_at.timestamp()
-                   for call in codex) if quota else 0
-    reports = list(snapshots)
-    allowed = None
-    if quota:
-        reports.append(quota)
-        if age >= 0:
-            allowed = allowance_state(quota, now=now)[2]
-
-    def forecast(name, plan):
-        return _window(name, plan, operation, codex, reports, quota, timestamp, age, running + awaiting)
-
-    return ResourceEstimate(usage, forecast("five_hour", five_hour), forecast("weekly", weekly),
-                            allowed, age, running, awaiting)
+    return ResourceScenario(calls, now=now, quota=quota, snapshots=snapshots,
+                            five_hour=five_hour, weekly=weekly).estimate(operation)

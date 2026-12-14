@@ -1,5 +1,6 @@
 """Read picker-visible models from the signed-in Codex CLI."""
 
+from dataclasses import dataclass
 import json
 import os
 from queue import Empty, Queue
@@ -15,6 +16,25 @@ _guard = Lock()
 _expires = 0.0
 _models = ()
 _efforts = {}
+_modalities = {}
+
+
+@dataclass(frozen=True)
+class CatalogModel:
+    identifier: str
+    efforts: tuple[str, ...]
+    capabilities: tuple[str, ...] = ("text",)
+
+    def __post_init__(self):
+        model_id(self.identifier)
+
+
+def cached_catalog():
+    """Capture one discovery generation for offline decisions. Never refresh."""
+    with _guard:
+        return tuple(CatalogModel(name, tuple(x for x in supported_efforts(name) if isinstance(x, str)),
+                                  _modalities.get(name, ()))
+                     for name in cached_models())
 
 
 def cached_models():
@@ -27,7 +47,7 @@ def supported_efforts(model):
 
 
 def available_models(*, refresh=False):
-    global _expires, _models, _efforts
+    global _expires, _models, _efforts, _modalities
     with _guard:
         if refresh or monotonic() >= _expires:
             try:
@@ -35,12 +55,13 @@ def available_models(*, refresh=False):
             except (OSError, ValueError, TypeError, Empty, RuntimeError):
                 _models = ()
                 _efforts = {}
+                _modalities = {}
             _expires = monotonic() + (300 if _models else 30)
         return _models
 
 
 def read_catalog():
-    global _efforts
+    global _efforts, _modalities
     messages = Queue()
 
     def read_output(stream):
@@ -84,7 +105,7 @@ def read_catalog():
         try:
             request(1, "initialize", {"clientInfo": {"name": "astral", "title": "Astral", "version": "1"}})
             send({"method": "initialized", "params": {}})
-            models, efforts, cursor = [], {}, None
+            models, efforts, modalities, cursor = [], {}, {}, None
             for number in range(2, 12):
                 params = {"includeHidden": False, "limit": 100}
                 if cursor:
@@ -94,12 +115,15 @@ def read_catalog():
                     if isinstance(item, dict) and not item.get("hidden") and "text" in item.get("inputModalities", ["text"]):
                         identifier = model_id(item.get("model") or item.get("id"))
                         models.append(identifier)
+                        inputs = item.get("inputModalities", ["text"])
+                        modalities[identifier] = tuple(x for x in inputs if isinstance(x, str))
                         options = item.get("supportedReasoningEfforts") or []
                         efforts[identifier] = tuple(option.get("reasoningEffort") for option in options
                                                     if isinstance(option, dict))
                 cursor = result.get("nextCursor")
                 if not cursor:
                     _efforts = efforts
+                    _modalities = modalities
                     return tuple(dict.fromkeys(models))
             raise ValueError("The Codex model catalog did not finish paging.")
         finally:

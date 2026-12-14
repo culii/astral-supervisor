@@ -16,14 +16,17 @@ def allowance_remaining(quota):
 
 def codex_effort(model, requested, quota, *, conserve=True):
     """Clamp effort to the allowance and to settings the model advertises."""
-    windows = allowance_state(quota)[:2]
+    return select_effort(supported_efforts(model), requested, allowance_state(quota)[:2], conserve=conserve)
+
+
+def select_effort(supported, requested, windows, *, conserve=True):
+    """The existing effort policy, also usable with frozen discovery and quota."""
     remaining = min((window for window in windows if window is not None), default=None)
     target = LEVELS.index(requested)
     if conserve and (None in windows or remaining <= 40):
         target = min(target, LEVELS.index("medium"))
     if conserve and remaining is not None and remaining <= 15:
         target = min(target, LEVELS.index("low"))
-    supported = supported_efforts(model)
     for level in reversed(LEVELS[:target + 1]):
         if level in supported:
             return level

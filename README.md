@@ -355,6 +355,77 @@ Each window's `operation_points` estimates the account change associated with co
 
 The estimator retains rounded zero changes and limits unusually large drops using the median absolute deviation. A typical value requires at least three samples and two positive changes. The range always allows zero and confidence is capped at medium. For example, the simulated SQLite test in `tests/test_estimation.py` observes five-hour changes of 2, 2, 2, 2 and 32 points. The resulting association is about 2.2 points with a 0–4 planning range and low confidence. The weekly readings are flat, so weekly cost remains unknown. No token-to-allowance conversion is used.
 
+## Offline model and effort selection
+
+Milestone 3 adds `astral.selection.preview`. It compares a snapshot of the existing route with a proposed Codex model, reasoning effort and optional correction. Live dispatch, saved settings, CLI overrides, worker assignments and verification remain unchanged. The preview reads only its arguments. It cannot fetch quota, launch a provider, reserve a call or update history.
+
+### Try a simulation
+
+Run this Python example from the repository root. Both the catalogue and the account report are fictional.
+
+```python
+from dataclasses import asdict
+from datetime import datetime, timezone
+from astral.codex_catalog import CatalogModel
+from astral.estimation import Operation
+from astral.quota import Allowance, Quota
+from astral.selection import BALANCED, Task, preview
+
+now = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+catalog = (CatalogModel("fixture-a", ("low", "medium")),
+           CatalogModel("fixture-b", ("medium", "high"), ("text", "image")))
+quota = Quota(Allowance(85, int(now.timestamp()) + 3600),
+              Allowance(85, int(now.timestamp()) + 21600), now, True)
+task = Task(Operation(None, None, "inspection", "simple", 1200),
+            request="Inspect the attached screenshot", images=True)
+result = preview(task, catalog, [], now=now, quota=quota, policy=BALANCED)
+print(result.legacy, result.rationale, result.restrictions)
+if result.selected:
+    first = result.selected.first
+    print(first.model, first.effort, result.confidence, result.pressure)
+    print(first.resources.usage.overall, result.selected.tokens_per_success)
+report = asdict(result)
+```
+
+The recommendation is `fixture-b / medium`. Only that model advertises image input. With no observations the token planning ranges are visible, confidence is low and tokens per success are unknown.
+
+Run `.\.venv\Scripts\python.exe -m unittest tests.test_selection -v` to replay the synthetic histories, including a disposable SQLite ledger. These results describe the fixtures only.
+
+| Scenario | Result |
+| --- | --- |
+| Low effort uses 100 tokens and passes 6 of 10 times. High uses 140 and passes 10 of 10. A 300-token repair passes 9 of 10. | High wins. Low plus repair expects 220 tokens and 96% completion, or about 229 tokens per success. High expects 140. |
+| A different model can repair the same failures for 50 tokens with 10 of 10 passes. | Low plus that targeted correction expects 120 tokens per success. Pinning the first model removes this path. |
+| Both efforts pass every time and only comparable token counts are available. | Low wins at 100 versus 140. An eligible new model with the same pass rate at 70 wins until removed from the catalogue. |
+| The initial call and correction have upper estimates of 2 and 5 points. One window has 5.5 usable points. | Only the first call fits. A repeated call without a specific correction is also declined. |
+| Weekly balance stays at 50%. Low passes 18 of 20 at 90 tokens and high passes 19 of 20 at 140. | Balanced favours high with 2.4 hours until reset and low with five days left. Strict validation keeps high. |
+
+### How decisions are made
+
+1. **Eligibility.** Enumerate the advertised efforts of every visible model. Enforce pins, required capabilities, image support, task effort floor, policy ceiling, remaining call slots and fresh exhaustion signals. A future model ID needs no ranking entry. An unknown effort is ineligible until the runner and policy support it. Extra high requires a manual pin or `automatic_xhigh=True`. A pin never gets silently downgraded.
+2. **Comparable outcomes.** Use the latest resolved observation per distinct task, up to 64 tasks per combination. Apply the estimator's exact provider, version, effort, operation, complexity, recovery and prompt-size matching. Require confirmed model and effort, successful execution and a validation pass or a specific rejected output (`unexpected_answer`, `missing_plan`, `invalid_brief`, `unexpected_changes`). Exclude clarification requests and ambiguous or external failures, including `invalid_output` and `verification_failed` which can cover local errors. Exclusions remain visible in `evidence.excluded`. All calls still matter for account pressure and the original usage forecasts.
+3. **Evidence threshold.** Eight distinct comparable tasks are required for a measured pass rate. Token comparisons need paired input and output on at least eight tasks and 75% coverage. Sum the two counts once per observation, replace each extreme with its nearest neighbour, then average. Missing data stays unknown. For a cold start use an eligible legacy model and scope-based effort, accounting for technical difficulty, files, dependencies, validation, images and allowance pressure. No exploration calls are scheduled.
+4. **Completion cost.** For observed first-pass probability `p`, correction probability `q` and costs `a` and `b`, one targeted correction gives `P = p + (1-p)q` and `C = a + (1-p)b`. Compare `C/P` with the single-call alternative `a/p`. A correction needs a spare slot, a specified correction prompt size, its own measured pass rate meeting the quality floor and current headroom for the **sum of upper estimates** in both windows. Unknown allowance cost can yield a low-confidence first recommendation, never an affordable automatic correction.
+5. **Quality and sustainability.** The default excludes measured completion below 50%. A custom `minimum_success` requires evidence even at cold start. Rank quality using the one-standard-error Wilson lower score for each pass rate, combined by the same completion formula. Within the profile's quality margin of the best score, minimise the largest pressure-weighted share of usable window points per success. Only compare windows with positive pressure and at least eight calibrated samples for every competing step. Use comparable tokens per success as the tie-breaker or when no window qualifies. If costs are incomplete, prefer stronger success evidence. No prices, model speed rankings or token-to-quota exchange rates are assumed.
+
+| Policy from `astral.selection` | Reserve per window | Allowed difference from best quality score |
+| --- | ---: | ---: |
+| `BALANCED` | 5 points | 5 percentage points |
+| `ECONOMY` | 10 points | 12 percentage points |
+| `PERFORMANCE` | 5 points | 0 points |
+| `CUSTOM` or `Policy(...)` | Separate `five_hour` and `weekly` WindowPlan values | Configurable `quality_margin` |
+
+These are policy choices. The margin halves for demanding work and scales by 1.5 when either window reaches break-even pressure. For example, `Policy(weekly=WindowPlan(reserve=15), ceiling="medium", max_recoveries=0, minimum_success=.8)` requires a measured 80% completion rate, limits effort and disables recovery. Import `WindowPlan` from `astral.allowance`.
+
+### Milestone 4 integration contract
+
+- After local work, worker ownership and provider selection have been resolved, pass `cached_catalog()` from `astral.codex_catalog` following normal discovery. The snapshot preserves model IDs, advertised effort and input modalities. Supply additional capabilities only from verified metadata. Empty or missing discovery cannot establish compatibility. Non-Codex providers retain their existing route.
+- Pass `Task(Operation(model, effort, category, budget.tier, len(prompt), recovery=... ), ...)` with the final prompt length, scope and mandatory restrictions. Use `None` for each automatic choice. Resolve explicit CLI, retry, supervisor or configured worker choices into pins first. Pass saved `behavior` for conservation and fixed effort. A per-operation pin takes precedence. The built-in comparison uses the existing routing and effort functions with the supplied tier and resolved choices. Pass `legacy=Route(model, effort, reason)` for an exact baseline when extra execution state matters, such as feedback, CLI flags or a coordinated edit.
+- Supply the complete `list_model_calls(workspace)`, aware `now`, current `quota`, optional historical `snapshots` and one policy. Set `calls_left` to the remaining task and phase slots after mandatory reviews and other holds. It defaults to one. Provide `correction_chars` only where targeted correction is supported. A recovery preview requires `Operation.recovery=True`, `previous_failure`, `targeted=True` and the number of prior recoveries in `recoveries_used`. The supported limit is zero or one.
+- Inspect `selected.first`, optional `selected.recovery`, both affordability fields, probabilities, cost estimates, `alternatives`, `pressure`, `confidence`, `restrictions` and `rationale`. A missing selection means no recommendation. Surface incompatible pins and mandatory stops. Keep the existing router available for unsupported paths and safe fallback. Never use fallback to bypass a restriction.
+- Recheck discovery, quota, phase permissions, targeted error and remaining budget before any future dispatch. Keep `reserve_call` authoritative and continue to record each actual call through `ModelCall`. A projected correction grants no permission to run one. The preview makes no persistent reservations.
+
+**Limits.** Success here means validated completion of the scoped operation, possibly after one correction. A mutable final project state cannot reliably attribute a later deployment, human sign-off or unrelated failure to a particular model. Recovery history distinguishes recovery calls but does not identify the preceding failed combination or the exact repair strategy. The conditional estimate pools comparable corrections. History also lacks per-call image counts, validator versions and account identity. Selection bias, outside usage, stale discovery and rounded account readings can affect estimates. Confidence is capped at medium.
+
 ## Troubleshooting
 
 | Symptom | First thing to check |
