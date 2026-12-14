@@ -59,6 +59,40 @@ class ConstructionBriefTests(unittest.TestCase):
         self.baseline.return_value = DevRef(WORLD, "Codex", "@@fixture", revision)
         return revision
 
+    def test_repeated_unverified_runner_becomes_a_dev_check(self):
+        calls = []
+
+        def writer(root, prompt, output, timeout, **kwargs):
+            calls.append(prompt)
+            if len(calls) == 2:
+                self.assertIn("'runner' lacks current tracked evidence", prompt)
+                self.assertIn("Remove unsupported IDs", prompt)
+            return reply(output, [
+                step("Tune the runner speed.", requires=["runner"], verified_existing=["runner"],
+                     existing_evidence={"runner": {"path": "scene.json", "anchor": "runner"}}),
+                step("Test the runner speed in the arena.", requires=["runner"]),
+            ], stage_reason="Check movement before the arena test.")
+
+        task = get_task(self.app, self.record("Tune and test the runner", writer))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(task.attempts[-1]["outcome"], "handoff_recommended")
+        self.assertEqual(task.attempts[-1]["final_answer"].count("pause the steps"), 2)
+        for phase in task.plan.current.handoff.prompts:
+            self.assertEqual(phase["check_in_dev"], ["runner"])
+            self.assertFalse(phase.get("verified_existing"))
+
+    def test_recovery_cannot_condition_away_a_later_build(self):
+        def writer(root, prompt, output, timeout, **kwargs):
+            return reply(output, [
+                step("Test the runner.", requires=["runner"], verified_existing=["runner"],
+                     existing_evidence={"runner": {"path": "scene.json", "anchor": "runner"}}),
+                step("Build the runner.", provides=["runner"]),
+            ])
+
+        task = get_task(self.app, self.record("Build and test the runner", writer))
+        self.assertEqual(task.attempts[-1]["outcome"], "brief_failed")
+        self.assertIn("before it is built", task.attempts[-1]["diagnostic"])
+
     def test_planned_boss_must_build_first_and_installed_boss_can_be_reused(self):
         repo = self.app / ".astral/worlds/fixture/garden"
         repo.mkdir(parents=True)

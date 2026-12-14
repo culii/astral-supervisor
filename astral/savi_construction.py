@@ -102,7 +102,7 @@ def verify_existing(feature, citation, snapshot):
         return False
 
 
-def validate_phase_order(phases, prompts, snapshot):
+def validate_phase_order(phases, prompts, snapshot, *, recover_unverified=False):
     if not isinstance(phases, list) or len(phases) != len(prompts):
         count = len(phases) if isinstance(phases, list) else 0
         raise ValueError(f"Return one phase dependency record per prompt, in prompt order. "
@@ -110,6 +110,8 @@ def validate_phase_order(phases, prompts, snapshot):
     if len(json.dumps(phases)) > 32000:
         raise ValueError("Keep phase requirements within 32,000 characters.")
     plans = []
+    unverified = set()
+    failures = []
     for index, phase in enumerate(phases, 1):
         if not isinstance(phase, dict):
             raise ValueError("Each phase must be a dependency record.")
@@ -125,9 +127,20 @@ def validate_phase_order(phases, prompts, snapshot):
             raise ValueError(f"Prompt {index}: cite a current tracked path and exact evidence for each existing feature.")
         for feature, citation in citations.items():
             if not verify_existing(feature, citation, snapshot):
-                raise ValueError(f"Prompt {index}: '{feature}' lacks current tracked evidence. "
-                                 "Establish it in the brief or make its use genuinely conditional.")
+                failures.append(f"Prompt {index}: '{feature}' lacks current tracked evidence.")
+                unverified.add(feature)
         plans.append(fields)
+
+    if failures:
+        problem = (" ".join(failures[:10]) + " Remove unsupported IDs from verified_existing and "
+                   "existing_evidence. For required new work, build it first and list it in provides. "
+                   "For uncertain dependencies, list them in check_in_dev and explicitly say what to do "
+                   "if they are absent in dev. Review every phase for the same problem.")
+        if not recover_unverified:
+            raise ValueError(problem)
+        _condition_unverified(phases, plans, prompts, unverified, problem)
+        # Recheck the rewritten draft with all normal dependency and size limits.
+        return validate_phase_order(phases, prompts, snapshot)
 
     available = set()
     named = set()
@@ -161,3 +174,26 @@ def validate_phase_order(phases, prompts, snapshot):
                     break
         available.update(provides | existing)
         named.update(phase["object_names"])
+
+
+def _condition_unverified(phases, plans, prompts, unverified, problem):
+    """Guard affected instructions after the model has exhausted its correction pass."""
+    for i, (phase, fields) in enumerate(zip(phases, plans)):
+        affected = unverified & (fields["verified_existing"] | fields["requires"])
+        affected.update(name for name in unverified if readable_reference(prompts[i], {name}))
+        if not affected:
+            continue
+        # Never splice an arbitrary evidence key into the copyable instructions.
+        for name in affected:
+            if not re.fullmatch(r"[\w-]+(?: [\w-]+){0,5}", name) or not readable_reference(prompts[i], {name}):
+                raise ValueError(problem)
+        names = ", ".join(sorted(affected))
+        guard = (f"First check if dev contains the following features: {names}. If any are missing, pause the steps "
+                 "that depend on them and report what is missing. Only use features confirmed in dev.\n\n")
+        if len(guard) + len(prompts[i]) > 6000:
+            raise ValueError(problem)
+        prompts[i] = guard + prompts[i]
+        phase["verified_existing"] = sorted(fields["verified_existing"] - affected)
+        phase["check_in_dev"] = sorted(fields["check_in_dev"] | affected)
+        for name in affected:
+            phase.get("existing_evidence", {}).pop(name, None)

@@ -441,7 +441,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
            if scope_guard else "")
         + (f"\nConfirmed {'Spawn dev' if WORLD.fullmatch(target) else 'local project'} revision {dev_snapshot[1]}. "
            "Inspect its local tracked files read-only for relevant features."
-           if dev_snapshot else "\nCurrent Spawn dev state is unconfirmed. Ask Savi to check uncertain existing features in dev before relying on them.")
+           if dev_snapshot else "\nCurrent Spawn dev state is unconfirmed. Leave verified_existing and existing_evidence "
+           "empty in every phase. Use check_in_dev for uncertain features and explicitly condition their use on finding them in dev.")
         + ("\n\nPersistent task plan for scope and evidence:\n" + json.dumps(plan_context, ensure_ascii=False)
            if plan_context else "")
         + unique_documents(documents)
@@ -522,7 +523,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if requested_total and len(data.get("image_prompts") or []) != requested_total:
                         raise ValueError(f"Return exactly {requested_total} new image_prompts for this revision.")
                     if enforce_phases or phases not in (None, []) or (len(prompts) > 1 and "phases" in data):
-                        validate_phase_order(phases, prompts, dev_snapshot)
+                        validate_phase_order(phases, prompts, dev_snapshot, recover_unverified=revision == 1)
                     stage_reason = data.get("stage_reason")
                     reason_given = isinstance(stage_reason, str) and bool(stage_reason.strip()) and len(stage_reason) <= 800
                     earlier_builds = set()
