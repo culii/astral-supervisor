@@ -22,6 +22,8 @@ class Behavior:
     advance_phases: bool = True
     monitor_savi: bool = True
     monitor_seconds: int | None = None
+    adaptive_execution: bool = False
+    automatic_recovery: bool = True
 
     def validated(self):
         for key, value in asdict(self).items():

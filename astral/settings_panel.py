@@ -26,7 +26,8 @@ class SettingsPanel(ttk.Frame):
         self.provider_status = tk.StringVar(self)
         self.catalog_status = tk.StringVar(self)
         self.switches = {name: tk.BooleanVar(self) for name in (
-            "automatic_workers", "prefer_savi", "conserve_usage", "advance_phases", "monitor_savi"
+            "automatic_workers", "prefer_savi", "conserve_usage", "advance_phases", "monitor_savi",
+            "adaptive_execution", "automatic_recovery"
         )}
         self.pickers = {}
         self.columnconfigure(0, weight=1)
@@ -64,7 +65,9 @@ class SettingsPanel(ttk.Frame):
 
         usage = self.card(form, 2, 0, "Usage conservation")
         self.toggle(usage, "conserve_usage", "Conserve subscription allowance")
-        self.description(usage, "Low or unknown allowance can reduce effort and call limits. Reported low allowance can also favor focused models. Standard limits still respect exhausted allowance.")
+        self.toggle(usage, "adaptive_execution", "Adaptive Codex execution")
+        self.toggle(usage, "automatic_recovery", "Allow adaptive correction calls")
+        self.description(usage, "Adaptive execution uses local history and both allowances. Fixed effort becomes a requirement. Conservation raises the reserve. Local repairs always run first in adaptive mode.")
 
         workflow = self.card(form, 2, 1, "Workflow automation")
         self.toggle(workflow, "advance_phases", "Advance authorized saved phases")

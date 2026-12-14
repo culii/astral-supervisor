@@ -6,7 +6,14 @@ from pathlib import Path
 from .spawn import CREDENTIAL
 
 
-def validate_assignments(data, prompt_count, input_count):
+class InvalidAssignment(ValueError):
+    def __init__(self, field, position, message):
+        super().__init__(message)
+        self.field = field
+        self.index = position - 1
+
+
+def validate_assignments(data, prompt_count, input_count, *, faults=None):
     """Normalize unambiguous draft assignments in place and reject ambiguous ones."""
     positions = {str(i): i for i in range(1, prompt_count + 1)}
     for field in ("image_prompts", "references", "input_images"):
@@ -27,11 +34,15 @@ def validate_assignments(data, prompt_count, input_count):
                 numbers = [positions.get(n.strip(), n) if isinstance(n, str) else n for n in numbers]
             if (not isinstance(numbers, list) or not numbers or
                     any(type(number) is not int or not 1 <= number <= prompt_count for number in numbers)):
-                raise ValueError(
+                fault = InvalidAssignment(field, position,
                     f"{field} entry {position} has invalid prompt_numbers {str(numbers)[:100]}. "
                     f"Use a nonempty array of integers from 1 to {prompt_count} for this draft. "
                     "Use positions in prompts, never task phase IDs or previous prompt numbers.")
-            plan["prompt_numbers"] = numbers
+                if faults is None:
+                    raise fault
+                faults.append(fault)
+            else:
+                plan["prompt_numbers"] = numbers
             purpose = plan.get("purpose")
             if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > 600:
                 raise ValueError("Every image needs a short purpose explaining its use in the assigned prompt.")

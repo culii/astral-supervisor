@@ -10,8 +10,9 @@ import tempfile
 from uuid import uuid4
 
 from .edit import DIFF_FLAGS, git, git_paths, head_tree, prepare_edit, replace_file_text, status, target_file, verify_edit
-from .models import ModelSelection
+from .models import ModelSelection, objective_route
 from .budget import ExecutionBudget, reserve_call
+from .adaptive import Dispatch, DispatchBlocked, unwrap_json
 from .call_history import CallContext, ModelCall
 from .execution_context import BACKGROUND_LIMIT, changed_paths, clean_tree, clipped, inspection_key, tracked_file
 from .runner import run_codex
@@ -70,6 +71,12 @@ def unfinished(items):
     # The stage contract reserves remaining_work for incomplete implementation.
     # A fragment like "pursuit still missing" is as significant as "add pursuit".
     return any(item.strip() and not MANUAL_CHECK.match(item) for item in items)
+
+
+def _recovery_stop(problem, decision):
+    return (f"Original failure — {problem}\nLocal checks found no safe patch to apply. "
+            f"Recovery stopped — {decision}\nThe plan and implementation remain pending. "
+            "Review the inspection findings and provide the missing detail in feedback.")
 
 
 def deploy_verified(db, app, workspace, paths, base, plan, number, diff, verified, outstanding, *, expected=None):
@@ -357,11 +364,26 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     multi_target = None
     snapshot = clean_tree(workspace) if project and not (syntax or answer) else None
     prior_snapshot = previous_inspection["inspection_tree"] if previous_inspection is not None else None
-    if (not mission and not handoff_return and (feedback_is_approval or (reattempt and prior_outcome == "stage_complete"))
+    # Resume a verified, unexecuted plan only across the exact blocked write boundary.
+    resume_edit = False
+    if (behavior.adaptive_execution and reattempt and not review_feedback and previous_inspection
+            and plan and plan.current and not managed_world and not after_build and not start_fresh):
+        latest = history.attempts[-1]
+        resume_edit = (latest["objective_stage"] == "Edit" and latest["outcome"] == "blocked"
+                       and latest["model_calls"] == 0 and not latest["diff"]
+                       and previous_inspection["number"] == latest["number"] - 1
+                       and previous_inspection["outcome"] == "stage_complete"
+                       and previous_inspection["execution_phase"] == plan.current.phase_id
+                       and previous_inspection["request_text"] == request == latest["request_text"]
+                       and not previous_inspection["savi_references"]
+                       and (previous_inspection["conversation_context"] or "") == conversation)
+    if (not mission and not handoff_return and (feedback_is_approval or resume_edit
+            or (reattempt and prior_outcome == "stage_complete"))
             and work_route.mode in ("direct", "mixed") and work_route.order != "savi_first" and not paused and not images):
-        saved = history.attempts[-1]
+        saved = previous_inspection if resume_edit else history.attempts[-1]
         if reusable_inspection(saved) and unique_documents(saved["reference_context"] or "") == documents:
-            if saved["model_calls"] is None or (snapshot and saved["inspection_tree"] == snapshot):
+            if ((not behavior.adaptive_execution and saved["model_calls"] is None)
+                    or (snapshot and saved["inspection_tree"] == snapshot)):
                 # Older plans have no tree fingerprint. The edit preflight still validates
                 # the clean checkout, named files and any exact replacement before dispatch.
                 prior = report(saved)
@@ -442,6 +464,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     # No writable stage or external operation can use the recovery allowance.
     last_stage = first + (4 if mission else 3)
     repair = ""
+    repair_problem = ""
     focus = ""
     if mission:
         pass_number = len(mission.reports) + 1
@@ -462,9 +485,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         or plan and plan.current and plan.current.kind in ("verify", "integrate", "review", "deploy"))
             budget = ExecutionBudget.for_scope(stage, request, quota,
                                                files=max(len(consumers), len(multi_names or []), 3 if mission else 0),
-                                               risk=risk, conserve=behavior.conserve_usage)
+                                               risk=risk, conserve=behavior.conserve_usage,
+                                               adaptive=behavior.adaptive_execution)
             scope_budget = ExecutionBudget.for_scope("Inspect", original_request, quota,
-                                                     conserve=behavior.conserve_usage)
+                                                     conserve=behavior.conserve_usage, adaptive=behavior.adaptive_execution)
             if scope_budget.task_limit > budget.task_limit:
                 budget = scope_budget
             provider, model, route_reason = ("codex", None, "") if local else objective_model(
@@ -482,7 +506,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 preflight_error = (f"{active_provider.label} is unavailable. Restore the configured provider "
                                    "or choose an available supervisor, then resume the saved phase.")
             effort_options = {}
-            if stage_runner is run_codex and not local and not preflight_error:
+            if stage_runner is run_codex and not local and not preflight_error and not budget.adaptive:
                 desired = budget.desired_effort(stage, images=bool(images and number == first))
                 effort = configured_effort(model, desired, quota, behavior)
                 if effort:
@@ -499,6 +523,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if stage == "Edit" and feedback_is_approval:
                     route_reason += " Revalidated the saved bounded plan against the checkout."
             selection = ModelSelection(model, f"{stage}: {reason}{route_reason}")
+            if budget.adaptive and not local and provider == "codex":
+                selection = ModelSelection(model, f"{stage}: {reason}")
             with db:
                 if number == 1:
                     db.execute("INSERT INTO tasks(task_id, workspace, prompt) VALUES (?, ?, ?)",
@@ -540,6 +566,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             if on_started:
                 on_started(task_id)
             if preflight_error:
+                if budget.adaptive and stage == "Inspect" and repair_problem:
+                    preflight_error = _recovery_stop(repair_problem, preflight_error)
                 with db:
                     db.execute("""UPDATE attempts SET finished_at=?, outcome='blocked', diagnostic=?,
                                   verification='not run' WHERE task_id=? AND number=?""",
@@ -556,6 +584,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 ceiling = {"simple": 180, "standard": 480, "complex": timeout}[budget.tier]
                 timeout = min(timeout, ceiling)
             notify(f"{stage} · Local\n{selection.reason}" if local else
+                   f"{stage} · Adaptive Codex selection · up to {timeout // 60} min" if budget.adaptive and provider == "codex" else
                    f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
             checks = [workspace_evidence] if workspace_evidence else []
             diff = final = result = next_stage = call = None
@@ -764,9 +793,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                                 affected_files=[relative], remaining_work=[], proposed_checks=[]))
                     else:
                         phase = plan.current or plan.phases[-1]
-                        problem = reserve_call(db, task_id, number, phase.phase_id, stage, budget, prompt,
-                                               mission=plan.mission,
-                                               retry=stage == "Inspect" and bool(repair or focus))
+                        problem = "" if budget.adaptive else reserve_call(
+                            db, task_id, number, phase.phase_id, stage, budget, prompt, mission=plan.mission,
+                            retry=stage == "Inspect" and bool(repair or focus))
                         if problem:
                             outcome = "blocked"
                             raise ValueError(problem)
@@ -780,15 +809,32 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             category = "verification"
                         elif stage == "Edit" and phase.kind == "integrate":
                             category = "savi_integration"
-                        recovery = (stage == "Inspect" and bool(repair or focus)) or (
+                        recovery = (stage == "Inspect" and bool(repair or (focus and not budget.adaptive))) or (
                             number == first and bool(resume or reattempt) and prior_outcome in ("blocked", "needs_review"))
                         context = CallContext(db, task_id, number, phase.phase_id, budget.tier)
                         call = ModelCall(context, category, provider=provider, recovery=recovery, quota=quota)
+                        dispatch = None
+                        if budget.adaptive:
+                            if stage in ("Inspect", "Review"):
+                                pin = supervisor.model if supervisor.provider == "codex" else None
+                                if (not pin and supervisor.provider == "codex" and not attachments.get("images")
+                                        and objective_route(stage, request, len(consumers)) == "focused"):
+                                    pin = everyday
+                            else:
+                                pin = stronger if stage == "Edit" and len(multi_names or []) >= 3 and stronger else everyday
+                            correction = stage == "Inspect" and bool(repair)
+                            dispatch = Dispatch(behavior, budget, stage, request, pin, files=len(multi_names or ()),
+                                                dependencies=len(consumers), mission=plan.mission,
+                                                failure="missing_plan" if correction else None,
+                                                read_quota=current_quota if stage_runner is run_codex else None)
                         validation_failure = "invalid_output"
-                        result = call.run(stage_runner, workspace, prompt, output, timeout, model=model,
+                        result = call.run(stage_runner, workspace, prompt, output, timeout, model=model, dispatch=dispatch,
                                           sandbox="workspace-write" if stage == "Edit" else "read-only",
                                           **attachments, **effort_options)
+                        model = call.requested_model
                         final = output.read_text(encoding="utf-8") if output.exists() else None
+                        if budget.adaptive and final:
+                            final = unwrap_json(final)
                 if result and (result.tool_failure or result.exit_code or result.timed_out or result.model_rejected):
                     outcome = "blocked"
                     if stage == "Edit":
@@ -836,12 +882,16 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     outcome = "blocked"
                     validation_failure = "worker_blocked"
                     raise ValueError(str(data.get("blocker") or findings)[:1000])
+                if budget.adaptive and stage == "Inspect" and data.get("needs_external_evidence"):
+                    outcome = "blocked"
+                    validation_failure = "unavailable_evidence"
+                    raise ValueError("Inspection needs external evidence. Supply the missing evidence in feedback.")
                 if (mission and stage == "Inspect" and not behavior.automatic_workers
                         and data.get("savi_followup")):
                     question = "This phase needs construction. Assign Savi in feedback to authorize a handoff."
                 elif data.get("scope_expansion") or data.get("requires_decision") or data.get("out_of_scope"):
                     question = question or EXPANSION_QUESTION
-                elif mission and stage == "Inspect" and question and not repair:
+                elif mission and stage == "Inspect" and question and not repair and not budget.adaptive:
                     # Reconsider routine questions once against the full design, without granting new authority.
                     planning_error = question
                     question = None
@@ -1021,6 +1071,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                           "next concrete change or the required pass evidence. If blocked give "
                                           "the specific missing dependency.\n" + json.dumps([findings[:2000], planning_error]))
                             next_stage, reason = "Inspect", "Complete the missing bounded plan once, read-only."
+                            repair_problem = "Inspection did not supply a bounded implementation plan."
                             validation_failure = "missing_plan"
                             checks.append(reason)
                             plan.current.evidence.append(Evidence(plan.version, number, "planning_recovery", reason))
@@ -1116,13 +1167,18 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if not unfinished(data["remaining_work"]):
                         deploy_file = relative
             except (ValueError, OSError, SyntaxError, RuntimeError) as error:
+                if isinstance(error, DispatchBlocked):
+                    outcome = "blocked"
+                elif budget.adaptive and isinstance(error, json.JSONDecodeError):
+                    validation_failure = "invalid_format"
                 if delivery and isinstance(error, DevMoved) and plan.current.handoff:
                     h = plan.current.handoff
                     h.candidate = h.since = h.review = None
                     h.message = str(error)
-                checks.append(str(error))
+                checks.append(_recovery_stop(repair_problem, str(error))
+                              if budget.adaptive and stage == "Inspect" and repair_problem else str(error))
                 next_stage = None
-                if (mission and stage == "Inspect" and planning_error and not repair
+                if (mission and stage == "Inspect" and planning_error and not repair and not budget.adaptive
                         and isinstance(error, (ValueError, SyntaxError)) and not status(workspace)
                         and head_tree(workspace) == inspection_tree):
                     repair = ("The previous read-only proposal failed validation. Recheck the files and correct "
@@ -1135,7 +1191,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     validation_failure = None
             if call:
                 if validation_failure:
-                    validation = "inconclusive" if validation_failure == "worker_blocked" else "failed"
+                    validation = ("inconclusive" if validation_failure in ("worker_blocked", "unavailable_evidence")
+                                  else "failed")
                     call.validate(validation, validation_failure)
                 else:
                     call.validate("passed")

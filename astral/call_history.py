@@ -67,6 +67,8 @@ class ModelCall:
         self.recovery = recovery
         self.quota = quota if provider == "codex" else None
         self.call_id = None
+        self.requested_model = None
+        self.requested_effort = None
 
     @contextmanager
     def _write(self):
@@ -87,11 +89,16 @@ class ModelCall:
             # Usage history is observational. Keep the existing dispatch path available.
             LOGGER.warning("Could not write model-call history.")
 
-    def run(self, runner, workspace, prompt, output, timeout, **options):
+    def run(self, runner, workspace, prompt, output, timeout, *, dispatch=None, **options):
         context, quota = self.context, self.quota
-        with self._write() as db:
-            if db is not None:
-                self._start(db, context, quota, prompt, options)
+        if dispatch:
+            dispatch.reserve(self, prompt, options)
+        else:
+            with self._write() as db:
+                if db is not None:
+                    self._start(db, context, quota, prompt, options)
+        self.requested_model = options.get("model")
+        self.requested_effort = options.get("effort")
         started = monotonic()
         try:
             result = runner(workspace, prompt, output, timeout, **options)
@@ -126,7 +133,6 @@ class ModelCall:
                       quota.five_hour.resets_at if quota else None, quota.weekly.remaining if quota else None,
                       quota.weekly.resets_at if quota else None, quota.ordinary_usage_allowed if quota else None,
                       os.getpid()))
-        db.commit()
         self.call_id = row.lastrowid
 
     def _finish(self, started, outcome, failure, result=None):

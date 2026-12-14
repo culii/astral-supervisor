@@ -40,6 +40,13 @@ def save_execution(app, provider, supervisor_model, everyday, stronger, *, behav
 
 def execution_preview(supervisor, models, catalog=(), behavior=None):
     behavior = behavior or Behavior()
+    if behavior.adaptive_execution:
+        return ("Adaptive Codex execution is on. Model and effort are selected before each call using "
+                "the current catalogue, validated outcomes and remaining allowance.\n"
+                f"Supervisor · {PROVIDERS[supervisor.provider].label} · {supervisor.model or 'automatic'}\n"
+                f"Everyday · {models[0] or 'automatic'}\nStronger · {models[1] or 'automatic'}\n"
+                f"Effort · {behavior.effort}\nAutomatic correction · "
+                + ("one eligible targeted call" if behavior.automatic_recovery else "off"))
     resources = Resources(prefer_savi=behavior.prefer_savi)
 
     def route(request):

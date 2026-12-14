@@ -184,13 +184,20 @@ MODEL_CALL_SCHEMA = (
         ON model_calls(task_id, attempt_number, call_id)""",
     """CREATE INDEX IF NOT EXISTS model_calls_pending
         ON model_calls(owner_pid) WHERE owner_pid IS NOT NULL""",
+    """CREATE TABLE IF NOT EXISTS call_reservations (
+        call_id INTEGER PRIMARY KEY REFERENCES model_calls(call_id) ON DELETE CASCADE,
+        five_hour REAL NOT NULL, weekly REAL NOT NULL, measured INTEGER NOT NULL, correction_key TEXT UNIQUE)""",
+    """CREATE TABLE IF NOT EXISTS brief_checkpoints (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(task_id), attempt INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL, draft TEXT NOT NULL, problem TEXT NOT NULL)""",
 )
 
 
 def migrate(connection: sqlite3.Connection) -> None:
     if (set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection))
             and connection.execute("""SELECT COUNT(*) FROM sqlite_master
-                WHERE type='table' AND name IN ('savi_schedule', 'model_calls')""").fetchone()[0] == 2):
+                WHERE type='table' AND name IN ('savi_schedule', 'model_calls', 'call_reservations',
+                                                'brief_checkpoints')""").fetchone()[0] == 4):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")

@@ -11,6 +11,8 @@ import sqlite3
 import tempfile
 from uuid import uuid4
 
+from .adaptive import Dispatch, DispatchBlocked, unwrap_json
+from .brief_recovery import BriefRecovery, fingerprint
 from .budget import ExecutionBudget, reserve_call
 from .call_history import CallContext, ModelCall
 from .execution_context import BACKGROUND_LIMIT, clipped
@@ -22,7 +24,7 @@ from .spawn import CREDENTIAL, WORLD, PROVIDERS, HANDLE, saved_links, saved_worl
 from .storage import active_world, connect
 from .tasks import start_attempt, utc_now
 from .references import reference_context, unique_documents
-from .savi_assets import assignment, image_prompt_numbers, validate_assignments
+from .savi_assets import InvalidAssignment, assignment, image_prompt_numbers, validate_assignments
 from .savi_construction import (INTERNAL_WORK, PHASE_FIELDS, construction_context, local_snapshot,
                                 readable_reference, validate_phase_order)
 from .spawn_workspace import DevRef, dev_world, inspect_dev_checkout, read_dev
@@ -326,7 +328,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                   prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False,
                   effort=None, refresh_visuals=False, generated_inputs=(), before_call=None,
                   required_checks=(), plan_context=None, previous_draft=None, recover_first=False,
-                  call_context=None, quota=None, recovery=False):
+                  call_context=None, quota=None, recovery=False, dispatch=None, dependencies=()):
     exclusions = first_prompt_exclusions(feedback)
     focused = focused_brief(design_notes(documents) + request + (feedback or "")) and not exclusions
     requires_later_prompt = bool(readable_reference(request, exclusions))
@@ -461,107 +463,172 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
            "Use a checkpoint defined by the work completed in prompt 1. Keep excluded work and its checks in later prompts."
            if exclusions else "")
     )
-    result = call = None
+
+    def validate(data, revision):
+        if not isinstance(data, dict):
+            raise ValueError("The brief must be a JSON object.")
+        prompts = data.get("prompts")
+        phases = data.get("phases")
+        if isinstance(prompts, list) and prompts and all(isinstance(item, dict) for item in prompts):
+            if "phases" in data:
+                raise ValueError("Put phase objects inside prompt entries and omit the top-level phases key.")
+            entries = prompts
+            prompts = [item.get("text") for item in entries]
+            if len(entries) > 1 or "phase" in entries[0]:
+                for index, item in enumerate(entries, 1):
+                    if not isinstance(item.get("phase"), dict):
+                        raise ValueError(f"Prompt {index} needs a phase object beside its text.")
+                phases = [item["phase"] for item in entries]
+        if not isinstance(prompts, list) or not 1 <= len(prompts) <= 8 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
+            or item.lstrip().lower().startswith("/lock-in") for item in prompts
+        ):
+            raise ValueError("prompts must contain 1-8 entries with nonempty text of at most 6000 characters.")
+        prompts = [clean_savi_prompt(item) for item in prompts]
+        if any(re.search(r"^\s*/lock-in\b", item, re.I | re.M) for item in prompts):
+            raise ValueError("Leave Lock-in commands out of the brief. Astral applies the creator's balance.")
+        if not all(prompts):
+            raise ValueError("Each prompt needs an executable construction instruction.")
+        if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
+            raise ValueError("The brief still relies on source documents. Include their requirements inline.")
+        if any(INTERNAL_WORK.search(item) for item in prompts):
+            raise ValueError("Keep the brief within Savi's construction scope. Remove delegation, Astral communications and workflow instructions.")
+        excluded = readable_reference(prompts[0], exclusions)
+        if excluded:
+            raise ValueError(f"Prompt 1 must omit '{excluded}', including compound labels and checks. Rewrite prompt 1 and keep that work in later prompts.")
+        if requires_later_prompt and len(prompts) < 2:
+            raise ValueError("Keep at least two prompts so the work excluded from prompt 1 remains in a later prompt.")
+        if not input_paths:
+            # There is nothing to attach, including images mentioned only in task history.
+            data["input_images"] = []
+        # Check the rest of the draft before authorizing a one-field repair.
+        faults = []
+        validate_assignments(data, len(prompts), len(input_paths), faults=faults if dispatch else None)
+        if refresh_visuals and not data.get("image_prompts"):
+            raise ValueError("Provide new image_prompts for the requested visual revision.")
+        if requested_total and len(data.get("image_prompts") or []) != requested_total:
+            raise ValueError(f"Return exactly {requested_total} new image_prompts for this revision.")
+        if enforce_phases or phases not in (None, []) or (len(prompts) > 1 and "phases" in data):
+            validate_phase_order(phases, prompts, dev_snapshot,
+                                 recover_unverified=bool(dispatch) or recover_first or revision == 1)
+            excluded = readable_reference(prompts[0], exclusions)
+            if excluded:
+                raise ValueError(f"Prompt 1 must omit '{excluded}' from dev checks too.")
+        stage_reason = data.get("stage_reason")
+        reason_given = isinstance(stage_reason, str) and bool(stage_reason.strip()) and len(stage_reason) <= 800
+        earlier_builds = set()
+        dependent_stage = False
+        for phase in phases or []:
+            dependent_stage |= any(feature.strip().casefold() in earlier_builds
+                                   for feature in phase.get("requires", []))
+            earlier_builds.update(feature.strip().casefold() for feature in phase.get("provides", []))
+        consolidate = focused and len(prompts) > 1 and not (reason_given and dependent_stage)
+        if enforce_phases and len(prompts) > 1 and not consolidate and not reason_given:
+            raise ValueError("Explain what makes multiple construction stages necessary in stage_reason, or combine them.")
+        for field in ("image_prompts", "references", "input_images"):
+            if any(SOURCE_FILE.search(plan["purpose"]) or SOURCE_DEPENDENCY.search(plan["purpose"])
+                   or INTERNAL_WORK.search(plan["purpose"])
+                   for plan in data.get(field) or []):
+                raise ValueError("Image purposes must describe their use directly without source-document references.")
+        if len(faults) > 1:
+            raise ValueError("Multiple invalid image assignments. " + str(faults[0]))
+        if faults:
+            raise faults[0]
+        if consolidate:
+            # A model may over-split a small assignment. Keep every instruction,
+            # but give Savi one build pass and one set of attached references.
+            prompts = ["\n\n".join(dict.fromkeys(prompts))]
+            for field in ("image_prompts", "references", "input_images"):
+                for plan in data.get(field) or []:
+                    plan["prompt_numbers"] = [1]
+        phase_records = _assignments(phases, len(prompts))
+        if len(prompts) > 1 and reason_given:
+            phase_records[0]["stage_reason"] = CREDENTIAL.sub("[redacted]", stage_reason.strip()[:800])
+        return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
+                data.get("image_prompts"), data.get("references"), data.get("lock_in"),
+                data.get("input_images"), phase_records)
+
+    result = call = checkpoint = None
     usage = {}
+
+    def stopped(reason):
+        if checkpoint and checkpoint.problem:
+            reason = checkpoint.stopped(reason)
+        return None, replace(result, tool_failure=reason) if result else ProcessResult(1, tool_failure=reason)
+
     try:
         with tempfile.TemporaryDirectory(prefix="astral-savi-") as directory:
             answer = Path(directory) / "brief.json"
             original_prompt = prompt
-            validation_error = None
+            validation_error = saved = None
+            if dispatch:
+                key = fingerprint(prompt, dependencies, input_paths, dev_snapshot)
+                checkpoint = BriefRecovery(call_context, key)
+                saved = checkpoint.load() if recovery else None
             for revision in range(2):
                 answer.unlink(missing_ok=True)
-                if before_call and (problem := before_call(prompt, bool(revision))):
-                    if validation_error:
-                        detail = CREDENTIAL.sub("[redacted]", validation_error)
-                        problem = f"Codex draft validation failed. {detail}\n{problem}"
-                    return None, replace(result, tool_failure=problem) if result else ProcessResult(1, tool_failure=problem)
-                call = (ModelCall(call_context, "savi_brief", recovery=recovery or bool(revision), quota=quota)
-                        if call_context else None)
-                options = {"sandbox": "read-only", "model": model, "images": input_paths}
-                if effort:
-                    options["effort"] = effort
-                workspace = dev_snapshot[0] if dev_snapshot else app
-                result = (call.run(writer, workspace, prompt, answer, 300, **options)
-                          if call else writer(workspace, prompt, answer, 300, **options))
-                for name, count in (result.usage or {}).items():
-                    usage[name] = usage.get(name, 0) + count
-                result = replace(result, usage=usage or None)
-                if result.exit_code or result.timed_out or result.tool_failure:
-                    return None, result
-                validation_error = None
-                response_text = answer.read_text(encoding="utf-8-sig")
+                if saved and not revision:
+                    response_text = saved
+                else:
+                    if before_call and (problem := before_call(prompt, bool(revision))):
+                        if validation_error:
+                            detail = CREDENTIAL.sub("[redacted]", validation_error)
+                            problem = f"Codex draft validation failed. {detail}\n{problem}"
+                        return stopped(problem)
+                    call = (ModelCall(call_context, "savi_brief", recovery=recovery or bool(revision), quota=quota)
+                            if call_context else None)
+                    options = {"sandbox": "read-only", "model": model, "images": input_paths}
+                    if effort:
+                        options["effort"] = effort
+                    workspace = dev_snapshot[0] if dev_snapshot else app
+                    active = dispatch
+                    if dispatch and revision:
+                        active = replace(dispatch, failure="invalid_brief", correction_scope=key)
+                    result = (call.run(writer, workspace, prompt, answer, 300, dispatch=active, **options)
+                              if call else writer(workspace, prompt, answer, 300, **options))
+                    for name, count in (result.usage or {}).items():
+                        usage[name] = usage.get(name, 0) + count
+                    result = replace(result, usage=usage or None)
+                    if result.exit_code or result.timed_out or result.tool_failure or (dispatch and result.model_rejected):
+                        if dispatch and revision:
+                            reason = result.tool_failure or ("Correction timed out." if result.timed_out else
+                                                              f"Correction failed with exit {result.exit_code}.")
+                            return stopped(reason)
+                        return None, result
+                    if dispatch and result.actual_model and result.actual_model != call.requested_model:
+                        call.validate("failed", "model_mismatch")
+                        return stopped("Codex reported a different drafting model.")
+                    response_text = answer.read_text(encoding="utf-8-sig")
+                if dispatch and fingerprint(original_prompt, dependencies, input_paths, dev_snapshot) != key:
+                    raise ValueError("A reference changed during drafting. Recheck the inputs.")
+                fault = validation_error = None
+                failure_class = "invalid_brief"
                 try:
-                    data = json.loads(response_text)
-                    if not isinstance(data, dict):
-                        raise ValueError("The brief must be a JSON object.")
-                    prompts = data.get("prompts")
-                    phases = data.get("phases")
-                    if isinstance(prompts, list) and prompts and all(isinstance(item, dict) for item in prompts):
-                        if "phases" in data:
-                            raise ValueError("Put phase objects inside prompt entries and omit the top-level phases key.")
-                        entries = prompts
-                        prompts = [item.get("text") for item in entries]
-                        if len(entries) > 1 or "phase" in entries[0]:
-                            for index, item in enumerate(entries, 1):
-                                if not isinstance(item.get("phase"), dict):
-                                    raise ValueError(f"Prompt {index} needs a phase object beside its text.")
-                            phases = [item["phase"] for item in entries]
-                    if not isinstance(prompts, list) or not 1 <= len(prompts) <= 8 or any(
-                        not isinstance(item, str) or not item.strip() or len(item) > 6000 or PROMPT_SEPARATOR in item
-                        or item.lstrip().lower().startswith("/lock-in") for item in prompts
-                    ):
-                        raise ValueError("prompts must contain 1-8 entries with nonempty text of at most 6000 characters.")
-                    prompts = [clean_savi_prompt(item) for item in prompts]
-                    if any(re.search(r"^\s*/lock-in\b", item, re.I | re.M) for item in prompts):
-                        raise ValueError("Leave Lock-in commands out of the brief. Astral applies the creator's balance.")
-                    if not all(prompts):
-                        raise ValueError("Each prompt needs an executable construction instruction.")
-                    if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
-                        raise ValueError("The brief still relies on source documents. Include their requirements inline.")
-                    if any(INTERNAL_WORK.search(item) for item in prompts):
-                        raise ValueError("Keep the brief within Savi's construction scope. Remove delegation, Astral communications and workflow instructions.")
-                    excluded = readable_reference(prompts[0], exclusions)
-                    if excluded:
-                        raise ValueError(f"Prompt 1 must omit '{excluded}', including compound labels and checks. Rewrite prompt 1 and keep that work in later prompts.")
-                    if requires_later_prompt and len(prompts) < 2:
-                        raise ValueError("Keep at least two prompts so the work excluded from prompt 1 remains in a later prompt.")
-                    if not input_paths:
-                        # There is nothing to attach, including images mentioned only in task history.
-                        data["input_images"] = []
-                    validate_assignments(data, len(prompts), len(input_paths))
-                    if refresh_visuals and not data.get("image_prompts"):
-                        raise ValueError("Provide new image_prompts for the requested visual revision.")
-                    if requested_total and len(data.get("image_prompts") or []) != requested_total:
-                        raise ValueError(f"Return exactly {requested_total} new image_prompts for this revision.")
-                    if enforce_phases or phases not in (None, []) or (len(prompts) > 1 and "phases" in data):
-                        validate_phase_order(phases, prompts, dev_snapshot,
-                                             recover_unverified=recover_first or revision == 1)
-                        excluded = readable_reference(prompts[0], exclusions)
-                        if excluded:
-                            raise ValueError(f"Prompt 1 must omit '{excluded}' from dev checks too.")
-                    stage_reason = data.get("stage_reason")
-                    reason_given = isinstance(stage_reason, str) and bool(stage_reason.strip()) and len(stage_reason) <= 800
-                    earlier_builds = set()
-                    dependent_stage = False
-                    for phase in phases or []:
-                        dependent_stage |= any(feature.strip().casefold() in earlier_builds
-                                               for feature in phase.get("requires", []))
-                        earlier_builds.update(feature.strip().casefold() for feature in phase.get("provides", []))
-                    consolidate = focused and len(prompts) > 1 and not (reason_given and dependent_stage)
-                    if enforce_phases and len(prompts) > 1 and not consolidate and not reason_given:
-                        raise ValueError("Explain what makes multiple construction stages necessary in stage_reason, or combine them.")
-                    for field in ("image_prompts", "references", "input_images"):
-                        if any(SOURCE_FILE.search(plan["purpose"]) or SOURCE_DEPENDENCY.search(plan["purpose"])
-                               or INTERNAL_WORK.search(plan["purpose"])
-                               for plan in data.get(field) or []):
-                            raise ValueError("Image purposes must describe their use directly without source-document references.")
+                    data = json.loads(unwrap_json(response_text) if dispatch else response_text)
+                    if dispatch and revision:
+                        data = checkpoint.merge(data)
+                    drafted = validate(data, revision)
                 except json.JSONDecodeError as error:
                     validation_error = f"Invalid JSON at line {error.lineno}, column {error.colno}. {error.msg}"
+                    if dispatch:
+                        failure_class = "invalid_format"
                 except ValueError as error:
                     validation_error = str(error)
+                    if isinstance(error, InvalidAssignment):
+                        fault = error
                 if validation_error:
                     if call:
-                        call.validate("failed", "invalid_brief")
+                        call.validate("failed", failure_class)
+                    if dispatch:
+                        if revision:
+                            return stopped("Correction rejected. " + validation_error)
+                        checkpoint.problem = CREDENTIAL.sub("[redacted]", validation_error)[:1500]
+                        if fault:
+                            texts = [p["text"] if isinstance(p, dict) else p for p in data["prompts"]]
+                            prompt = checkpoint.correction(data, fault, texts)
+                            if prompt:
+                                continue
+                        return stopped("No safe independent correction is available.")
                     if revision == 0:
                         prompt = (original_prompt + "\n\nCorrect this validation problem: " + validation_error
                                   + "\nReturn the complete valid JSON response again, preserving the requested work. "
@@ -573,24 +640,15 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                                   "Excerpt from the previous response:\n" + clipped(response_text, 4000))
                         continue
                     return None, replace(result, tool_failure="Codex draft validation failed. " + validation_error)
-                if consolidate:
-                    # A model may over-split a small assignment. Keep every instruction,
-                    # but give Savi one build pass and one set of attached references.
-                    prompts = ["\n\n".join(dict.fromkeys(prompts))]
-                    for field in ("image_prompts", "references", "input_images"):
-                        for plan in data.get(field) or []:
-                            plan["prompt_numbers"] = [1]
-                phase_records = _assignments(phases, len(prompts))
-                if len(prompts) > 1 and reason_given:
-                    phase_records[0]["stage_reason"] = CREDENTIAL.sub("[redacted]", stage_reason.strip()[:800])
                 if call:
                     call.validate("passed")
-                return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
-                        data.get("image_prompts"), data.get("references"), data.get("lock_in"),
-                        data.get("input_images"), phase_records), result
+                return drafted, result
     except (KeyError, OSError, TypeError, ValueError, RecursionError) as error:
-        if call:
-            call.validate("failed", "missing_result" if isinstance(error, FileNotFoundError) else "invalid_brief")
+        if call and not isinstance(error, DispatchBlocked):
+            failure = "missing_result" if isinstance(error, FileNotFoundError) else "invalid_brief"
+            call.validate("failed", "unavailable_evidence" if dispatch else failure)
+        if dispatch:
+            return stopped(str(error) if isinstance(error, ValueError) else "Draft or reference could not be read.")
         return None, result
 
 
@@ -732,7 +790,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                else lock_in_balance(app, creator) if creator else None)
     construction_request = CREDENTIAL.sub("[redacted]", work_route.savi_scope) if work_route and work_route.savi_scope else request
     scope, image_requested = build_scope(construction_request)
-    if use_project_memory and (project or world):
+    # A manual replay already carries the original context, including an empty one.
+    # Recalling this failure as new evidence would invalidate its own checkpoint.
+    replaying = behavior.adaptive_execution and existing_id and selection is not None
+    if use_project_memory and (project or world) and not replaying:
         from .recall import HEADER, select_evidence
         if HEADER not in conversation:
             _, _, memory = select_evidence(app, project, world, construction_request,
@@ -747,7 +808,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     complex_brief = bool(SUBSTANTIAL_BUILD.search(scope))
     budget = ExecutionBudget.for_scope("Savi handoff", request, quota,
                                        files=3 if complex_brief else 0, risk=bool(user_feedback or images),
-                                       conserve=behavior.conserve_usage)
+                                       conserve=behavior.conserve_usage, adaptive=behavior.adaptive_execution)
+    pin = selection.model_id if selection else models[0]
     if selection is None:
         model = models[0] if writer else None
         if writer is run_codex and not model:
@@ -759,7 +821,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         model = selection.model_id
     effort = None
     quota_blocked = budget.exhausted
-    if writer is run_codex and not quota_blocked:
+    if writer is run_codex and not quota_blocked and not budget.adaptive:
         desired = ("low" if focused_brief(request) and not (user_feedback or complex_brief)
                    else budget.desired_effort("Savi handoff"))
         effort = configured_effort(model, desired, quota, behavior)
@@ -835,12 +897,17 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                     world, task_id, number))
         # Keep the attempt's creator message separate from the effective plan scope.
         revision = user_feedback or (request if continuation_attempt else None)
+        if replaying and recovery and revision == latest["user_feedback"]:
+            revision = None
         plan = begin_phase(db, task_id, number, work_route, feedback=revision, prepared=bool(preparation_attempt))
 
     if report_zero:
         save_lock_in_balance(app, creator, 0, source=balance.source)
 
     call_context = CallContext(Path(app), task_id, number, plan.current.phase_id, budget.tier)
+    dispatch = (Dispatch(behavior, budget, "Savi handoff", construction_request, pin,
+                         mission=plan.mission, read_quota=current_quota if writer is run_codex else None)
+                if budget.adaptive else None)
 
     def reserve(prompt, retry=False):
         with closing(connect(app)) as ledger:
@@ -860,7 +927,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     dev_snapshot = None
     ref = _baseline(app, target, connection_context, writer is run_codex) if not quota_blocked else None
     draft_images = tuple(path for path in images if Path(path).is_file())
-    if writer and not quota_blocked:
+    if writer and dispatch and len(draft_images) != len(images):
+        result = ProcessResult(1, tool_failure="A reference is missing. Reattach it before resuming.")
+    elif writer and not quota_blocked:
         notify("Drafting the Savi brief and any visual references…")
         if ref and ref.revision:
             dev_snapshot = inspect_dev_checkout(app, target, ref)
@@ -869,16 +938,23 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
         drafted, result = draft_handoff(writer, Path(app).resolve(), construction_request, target, draft_images, balance, model,
                                         documents, conversation, plan.direct_scope,
                                         prior_assignments, feedback=user_feedback, dev_snapshot=dev_snapshot,
-                                        enforce_phases=writer is run_codex,
+                                        enforce_phases=writer is run_codex or bool(dispatch),
                                         effort=effort, refresh_visuals=refresh_visuals, generated_inputs=generated_inputs,
-                                        before_call=reserve, previous_draft=previous_draft, recover_first=budget.tight,
+                                        before_call=None if dispatch else reserve, previous_draft=previous_draft,
+                                        recover_first=budget.tight, dispatch=dispatch,
+                                        dependencies=(baseline, asdict(ref) if ref else None, plan.current.phase_id,
+                                                      documents, conversation, user_feedback, previous_draft),
                                         call_context=call_context, quota=quota, recovery=recovery,
                                         plan_context=construction_context(plan),
                                         required_checks=[check for phase in plan.phases
                                                          if phase.kind == "playtest" and phase.status == "pending"
                                                          for check in phase.checks if not INTERNAL_WORK.search(check)])
     elif quota_blocked:
-        result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
+        message = "Codex reports that ordinary subscription usage is unavailable."
+        if dispatch and recovery and "Original failure —" in (latest["diagnostic"] or ""):
+            original = latest["diagnostic"].partition("Original failure —")[2].splitlines()[0].strip()
+            message = BriefRecovery(call_context, "", problem=original).stopped(message)
+        result = ProcessResult(1, tool_failure=message)
     reference_note = ""
     concepts = []
     reused_concepts = 0
@@ -928,7 +1004,10 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             notify(f"Generating Savi reference {index} through signed-in Codex…")
             options = {"images": visual_inputs} if visual_inputs else {}
             options["call_context"] = call_context
-            if writer is run_codex:
+            if dispatch:
+                options["dispatch"] = replace(dispatch, pin=None, read_quota=current_quota)
+                options["behavior"] = behavior
+            elif writer is run_codex:
                 options["before_call"] = reserve
                 options["behavior"] = behavior
             generated = generate_reference(path, prompt, **options)
@@ -1005,6 +1084,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             failure = "The request needs a Savi drafting model to turn this scope into executable construction instructions."
         elif result is None:
             failure = "The Codex drafting process could not be started or its result could not be read."
+        elif dispatch and result.tool_failure:
+            failure = result.tool_failure
         elif result.timed_out:
             failure = "Codex timed out while drafting the brief."
         elif result.tool_failure:
@@ -1038,6 +1119,9 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                           drafted[5] if drafted else _assignments(None, len(prompts)), [],
                           state_revision=dev_snapshot[1] if dev_snapshot else None)
         finish_brief(db, task_id, number, outcome, handoff, baseline)
+        if dispatch:
+            db.execute("DELETE FROM brief_checkpoints WHERE task_id=? AND (attempt<>? OR ?<>'brief_failed')",
+                       (task_id, number, outcome))
     if outcome == "brief_failed":
         from .presentation import task_result
         notify(task_result({"outcome": outcome, "objective_stage": "Savi handoff", "final_answer": brief,

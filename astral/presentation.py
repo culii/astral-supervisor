@@ -248,6 +248,8 @@ def task_result(attempt):
     next_check = _next_check(fields)
     if outcome == "running":
         return "Astral is working on this task."
+    if outcome in ("blocked", "brief_failed") and "Original failure —" in diagnostic:
+        return diagnostic
     if outcome == "milestone_checked":
         return "Production pass checked. " + detail
     if _field(attempt, "objective_stage") == "Savi verification":

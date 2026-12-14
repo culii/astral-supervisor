@@ -49,7 +49,7 @@ Straightforward requests use local rules. For uncertain objectives the existing 
 
 For a fixed sequence, name the worker at each change of responsibility. Try *“Savi build a blue gate named NorthGate then Astral integrate scoring then Savi build a scoreboard named ScoreSign.”* The first brief covers the gate. After the gate is verified and scoring is integrated, you get a separate scoreboard brief. Each handoff needs its own send and start action.
 
-**Tasks → Attempt details** shows the reasoning, evidence and ordered responsibilities. When integration depends on new geometry, Astral waits for the delivered files before integrating. Model choice and reasoning effort are separate from worker assignments. Low allowance favours focused calls. A reported balance of zero Lock-ins still permits ordinary Savi prompts.
+**Tasks → Attempt details** shows the reasoning, evidence and ordered responsibilities. When integration depends on new geometry, Astral waits for the delivered files before integrating. Model choice and reasoning effort are separate from worker assignments. With the default settings, low allowance favours focused calls. A reported balance of zero Lock-ins still permits ordinary Savi prompts.
 
 ### Attach supporting material
 
@@ -230,6 +230,24 @@ Save preferences before starting an operation. Later passes can read updated set
 | **Automatically check Spawn dev** | Use the manual delivery controls after sending the brief. |
 | **Conserve subscription allowance** | Standard call limits apply. Reported exhaustion still stops dispatch. |
 
+### Adaptive execution (opt-in)
+
+**Settings → Execution preferences → Usage conservation → Adaptive Codex execution** enables the new route when you save changes. Existing installations and missing settings use the legacy route. Clear the same switch and save to roll back for new operations. Let any running step finish. No history deletion, database rollback or model reconfiguration is needed. Turning off **Allow adaptive correction calls** keeps adaptive selection and deterministic repairs but prevents automatic correction calls in this mode.
+
+The planner considers the final prompt, operation, task scope, discovered capabilities, confirmed results from comparable tasks and available points in each window. It can choose a different model or effort between inspection, implementation, review and recovery. Explicit model choices and fixed effort are binding. If discovery cannot confirm a compatible combination, refresh available models or update your preferences. The attempt records the chosen route and the reason for it.
+
+Adaptive execution keeps the standard 9/16/32 call ceilings. With conservation enabled it reserves five percentage points per window and uses 7/12/22 calls for unknown allowance. With conservation disabled the extra five-point reserve is zero. Both settings preserve rounding margin, pending commitments, provider stops, timeouts, phase limits and the immediate review slot. Neither 40% nor 15% is a decision boundary in adaptive mode.
+
+**Recovery and continuation**
+
+- Astral first checks for exact local changes, reusable evidence and unambiguous formatting fixes. Unsupported existing features can become explicit checks in dev when safe. This never establishes that the feature exists. A later build still cannot be used early.
+- One read-only correction can supply a missing plan or repair one ambiguous image assignment. The latter receives the prompt texts and the relevant image description and purpose. Only `prompt_numbers` can change. The full draft must pass validation again. Other unsafe or unscoped corrections stop for review. A model error never authorizes an automatic second edit, deployment or external handoff.
+- A Codex correction needs at least eight comparable resolved tasks, at least 50% observed success and a measured upper cost that fits both current windows. A first call with unknown cost can proceed under the task limits. A manual retry is a separate creator decision. Retries still consume the task budget and never reset an automatic correction already dispatched for the same scope.
+- **Tasks → Re-attempt task** can resume a saved draft after an allowance stop. Changed scope, project revision, plan, attached document contents or image bytes invalidate reuse. Documents are the saved snapshots supplied to the task. Reattach a revised document to supply its new contents. A blocked, unexecuted local edit can also reuse a completed inspection on the same clean Git tree. Existing replay barriers, production checkpoints and creator approvals still apply.
+- A failed attempt shows the validation error, local recovery result, reason for stopping and remaining work. Use feedback for a material change or missing evidence. Repeated failures can require feedback before further work.
+
+### Legacy allowance rules (default)
+
 Astral selects reasoning effort from the task scope, active phase, approved file set and scope of verification. It sends an effort setting only when the selected model advertises it. Lightweight questions normally use low effort. A complex task can use high effort when both windows have room. A reported window at 40% or less favours a focused automatic route. At 15% or less, Astral also skips automatic recovery calls. Unknown or stale allowance uses conservative limits. A fresh report that usage is unavailable stops Codex dispatch. A fresh zero balance also stops dispatch unless the provider explicitly reports ordinary usage is available.
 
 | Allowance | Simple task | Standard task | Complex task |
@@ -245,7 +263,7 @@ Editing is bounded to three calls per phase, inspection to two for simple or sta
 ### Context passed to workers
 
 - The current objective, creator corrections, approved paths and unresolved plan checks take priority. Explicit text attachments retain their existing 24,000-character combined content limit. Duplicate attachment content is supplied once, with the other filenames saved as aliases.
-- Optional project history has a 6,000-character prompt budget. Recent preparation findings take priority. Delivery inspection receives the active brief separately so it can check later prompts too. A continuation keeps a short slice of the original background, distinct findings and up to 2,000 characters of the latest diff. A Savi repair receives the validation error and up to 4,000 characters of its previous draft.
+- Optional project history has a 6,000-character prompt budget. Recent preparation findings take priority. Delivery inspection receives the active brief separately so it can check later prompts too. A continuation keeps a short slice of the original background, distinct findings and up to 2,000 characters of the latest diff. A legacy Savi repair receives the validation error and up to 4,000 characters of its previous draft.
 - Tool-free Claude supervision adds up to 16,000 characters from the checkout. It puts the active diff and files named in the objective ahead of the tracked-path listing.
 - A repeated named-file inspection can reuse its saved result when the local Git tree is clean and its request, project and source context still match. File changes trigger a fresh inspection with a changed-path hint where Git can supply one. **Start fresh** bypasses recall and reuse. Spawn delivery evidence stays tied to its linked dev revision.
 - Status questions, saved plans, syntax-only checks, repeat approvals with no pending action, and unchanged Savi revision probes run locally. The default workflow can apply an unambiguous literal replacement or append in a tracked Markdown or text file locally, then verify the exact result and Git diff. Wider edits and semantic acceptance checks keep their existing worker or creator verification. A checkout guide that requires the complete Spawn reference still receives it for applicable worker calls.
@@ -298,6 +316,7 @@ From the repository root, run the full suite or just the offline creator journey
 ```powershell
 python -m unittest discover -s tests -v
 python -m unittest discover -s tests -p "test_creator_journeys.py" -v
+python -m unittest discover -s tests -p "test_adaptive.py" -v
 ```
 
 </details>
@@ -357,7 +376,7 @@ The estimator retains rounded zero changes and limits unusually large drops usin
 
 ## Offline model and effort selection
 
-Milestone 3 adds `astral.selection.preview`. It compares a snapshot of the existing route with a proposed Codex model, reasoning effort and optional correction. Live dispatch, saved settings, CLI overrides, worker assignments and verification remain unchanged. The preview reads only its arguments. It cannot fetch quota, launch a provider, reserve a call or update history.
+`astral.selection.preview` compares a baseline route with a proposed Codex model, reasoning effort and optional correction. Adaptive dispatch uses this same selector once the scope and provider are known. The preview reads only its arguments. It cannot fetch quota, launch a provider, reserve a call or update history.
 
 ### Try a simulation
 
@@ -416,13 +435,21 @@ Run `.\.venv\Scripts\python.exe -m unittest tests.test_selection -v` to replay t
 
 These are policy choices. The margin halves for demanding work and scales by 1.5 when either window reaches break-even pressure. For example, `Policy(weekly=WindowPlan(reserve=15), ceiling="medium", max_recoveries=0, minimum_success=.8)` requires a measured 80% completion rate, limits effort and disables recovery. Import `WindowPlan` from `astral.allowance`.
 
-### Milestone 4 integration contract
+### Milestone 4 dispatch and accounting
 
-- After local work, worker ownership and provider selection have been resolved, pass `cached_catalog()` from `astral.codex_catalog` following normal discovery. The snapshot preserves model IDs, advertised effort and input modalities. Supply additional capabilities only from verified metadata. Empty or missing discovery cannot establish compatibility. Non-Codex providers retain their existing route.
-- Pass `Task(Operation(model, effort, category, budget.tier, len(prompt), recovery=... ), ...)` with the final prompt length, scope and mandatory restrictions. Use `None` for each automatic choice. Resolve explicit CLI, retry, supervisor or configured worker choices into pins first. Pass saved `behavior` for conservation and fixed effort. A per-operation pin takes precedence. The built-in comparison uses the existing routing and effort functions with the supplied tier and resolved choices. Pass `legacy=Route(model, effort, reason)` for an exact baseline when extra execution state matters, such as feedback, CLI flags or a coordinated edit.
-- Supply the complete `list_model_calls(workspace)`, aware `now`, current `quota`, optional historical `snapshots` and one policy. Set `calls_left` to the remaining task and phase slots after mandatory reviews and other holds. It defaults to one. Provide `correction_chars` only where targeted correction is supported. A recovery preview requires `Operation.recovery=True`, `previous_failure`, `targeted=True` and the number of prior recoveries in `recoveries_used`. The supported limit is zero or one.
-- Inspect `selected.first`, optional `selected.recovery`, both affordability fields, probabilities, cost estimates, `alternatives`, `pressure`, `confidence`, `restrictions` and `rationale`. A missing selection means no recommendation. Surface incompatible pins and mandatory stops. Keep the existing router available for unsupported paths and safe fallback. Never use fallback to bypass a restriction.
-- Recheck discovery, quota, phase permissions, targeted error and remaining budget before any future dispatch. Keep `reserve_call` authoritative and continue to record each actual call through `ModelCall`. A projected correction grants no permission to run one. The preview makes no persistent reservations.
+| Workflow | Resource handling |
+| --- | --- |
+| Objective planning, answers, inspection, verification, single and multi-file edits, integration, review, feedback and production passes | `objectives.py` resolves ownership and permissions first. Each Codex operation is selected independently. A focused investigation of a new unresolved finding is a separate inspection. |
+| CLI edit, smoke and eligible retries | `tasks.py` preserves explicit model choices, the saved verification rule and the four-call CLI phase limit. Smoke uses the current directory’s history and settings. |
+| Savi drafting, revision, correction and reference images | `savi.py` and `savi_image.py` share the task and five-call handoff phase limit. Reference generation needs an image-capable catalogue entry. The actual built-in image tool can still be unavailable. |
+| Claude Code | The separately signed-in supervisor keeps its model, provider limits and token accounting. Its dispatches count against Astral’s call ceilings. Its spending is excluded from Codex forecasts. |
+| Savi construction, Lock-ins, Spawn and local work | Copying a brief and spending a Lock-in remain creator actions. The reported Lock-in balance is independent. Git, Spawn refreshes and probes, syntax checks, sign-off, cached results and local rendering use no model slots. |
+
+`ModelCall.run` invokes `astral.adaptive.Dispatch.reserve` after prompt assembly. The gate uses the latest cached catalogue and quota reader, requesting a fresh allowance for automatic corrections. In one SQLite `BEGIN IMMEDIATE` transaction it checks the running attempt, plan hold, phase and task slots, outstanding usage and correction identity. It commits the attempt counters, start row and `call_reservations` row together before launching the provider. The workspace lock still serializes checkout work. A pause stops the next dispatch and does not terminate an in-progress write. Legacy dispatch continues through `reserve_call`. Both use the same slot calculation.
+
+Each Codex window holds the upper estimate with a one-point minimum or a provisional point if unmeasured. Unmeasured work cannot overlap another running Codex call. A finished call stays reserved until a report at least 60 seconds after completion. These holds replace the estimator’s generic pending-call deduction. They are planning estimates, never additional token charges. Reservations cover processes sharing this history database. Other installations, outside activity, reporting delays and account changes remain outside that guarantee.
+
+A bounded `brief_checkpoints` row in the same local database holds a partially validated draft, failure and SHA-256 fingerprint. The key includes the drafting contract, actual scope and context, plan phase, available revision evidence and input image digests. Drafts with unknown fields or detected credentials are ineligible. A checkpoint is untrusted and cannot establish delivery. Successful adaptive drafting clears it. Keep the local database private. Disabling adaptive execution leaves existing history intact.
 
 **Limits.** Success here means validated completion of the scoped operation, possibly after one correction. A mutable final project state cannot reliably attribute a later deployment, human sign-off or unrelated failure to a particular model. Recovery history distinguishes recovery calls but does not identify the preceding failed combination or the exact repair strategy. The conditional estimate pools comparable corrections. History also lacks per-call image counts, validator versions and account identity. Selection bias, outside usage, stale discovery and rounded account readings can affect estimates. Confidence is capped at medium.
 

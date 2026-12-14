@@ -63,6 +63,7 @@ class Task:
     previous_failure: str | None = None
     targeted: bool = False
     recoveries_used: int = 0
+    manual_retry: bool = False
 
     def __post_init__(self):
         if self.operation.complexity not in ("simple", "standard", "complex"):
@@ -76,6 +77,8 @@ class Task:
             raise ValueError("A planned correction needs a positive prompt length")
         if (self.previous_failure or self.targeted or self.recoveries_used) and not self.operation.recovery:
             raise ValueError("Mark a follow-up to a failure as a recovery operation")
+        if self.manual_retry and (not self.operation.recovery or self.previous_failure or self.targeted or self.recoveries_used):
+            raise ValueError("Keep creator-initiated retries separate from automatic corrections.")
 
     @property
     def demanding(self):
@@ -134,7 +137,7 @@ def _legacy(task, catalog, budget):
         desired = budget.desired_effort(stage, images=task.images)
     requested = op.effort if op.effort in LEVELS else desired
     supported = catalog[model].efforts if model in catalog else ()
-    effort = select_effort(supported, requested, (budget.five_hour, budget.weekly), conserve=budget.conserve)
+    effort = select_effort(supported, requested, (budget.five_hour, budget.weekly), conserve=budget.conserve and not budget.adaptive)
     return Route(model, effort, reason.strip() or "Configured model.")
 
 
@@ -212,7 +215,7 @@ def _rank(task, plans, policy, pressure, legacy, budget):
     peak = max((p for p in pressure.values() if p is not None), default=0)
     if not measured:
         target = legacy.effort if legacy.effort in LEVELS else "medium"
-        if task.demanding or task.operation.recovery:
+        if task.demanding or (task.operation.recovery and not task.manual_retry):
             target = "high"
         elif task.images or task.dependencies or task.files > 1:
             target = "medium"
@@ -266,7 +269,8 @@ def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=
     scenario = ResourceScenario(calls, now=now, quota=quota, snapshots=snapshots,
                                 five_hour=policy.five_hour, weekly=policy.weekly)
     windows = allowance_state(quota, now=now) if quota and scenario.age >= 0 else (None, None, None)
-    budget = ExecutionBudget(op.complexity, *windows, conserve=behavior.conserve_usage)
+    budget = ExecutionBudget(op.complexity, *windows, conserve=behavior.conserve_usage,
+                             adaptive=behavior.adaptive_execution)
     legacy = legacy or _legacy(task, models, budget)
     pressure = {name: window.pressure for name, window in scenario.windows.items()}
     restrictions = []
@@ -287,12 +291,15 @@ def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=
     if op.effort is not None:
         restrictions.append(f"Effort pinned to {op.effort}.")
     for name, window in scenario.windows.items():
+        if budget.adaptive and window.status in ("conflict", "future"):
+            return result(f"Refresh the {name} allowance before dispatch ({window.status}).")
         if window.available_points == 0:
             return result(f"No {name} headroom after reserves and pending calls.")
         if window.status != "current":
             restrictions.append(f"{name} allowance {window.status}.")
-    limit = _recovery_limit(task, policy, budget)
-    if limit and op.recovery:
+    automatic = op.recovery and not task.manual_retry
+    limit = "Creator-initiated retry." if task.manual_retry else _recovery_limit(task, policy, budget)
+    if limit and automatic:
         return result(limit)
     if limit:
         restrictions.append(limit)
@@ -313,8 +320,14 @@ def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=
     for pair in pairs:
         first = evaluate(pair, scenario)
         fit = affordability(first)
+        if budget.adaptive:
+            for name in WINDOWS:
+                window = getattr(first.resources, name)
+                if window.available_points is not None and window.available_points < max(
+                        1, window.operation_points.high or 1):
+                    fit = "insufficient"
         label = f"{pair.model}/{pair.effort}"
-        if fit == "insufficient" or (op.recovery and fit != "affordable"):
+        if fit == "insufficient" or (automatic and fit != "affordable"):
             restrictions.append(f"{label} has {fit} allowance headroom.")
             continue
         for plan in _plans(first, corrections, limit, op.recovery):
@@ -322,7 +335,7 @@ def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=
             path = label
             if plan.recovery:
                 path += f" then {plan.recovery.model}/{plan.recovery.effort}"
-            if plan.probability is None and (policy.minimum_success is not None or op.recovery):
+            if plan.probability is None and (policy.minimum_success is not None or automatic):
                 restrictions.append(f"{path} lacks enough validated outcomes to establish success.")
             elif plan.probability == 0 or (plan.probability is not None and plan.probability < minimum):
                 restrictions.append(f"{path} below the minimum measured completion rate of {minimum:.1%}.")

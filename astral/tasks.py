@@ -19,6 +19,7 @@ from .codex_catalog import available_models
 from .effort import configured_effort, effort_reason
 from .preferences import load_behavior
 from .budget import ExecutionBudget, reserve_call
+from .adaptive import Dispatch, DispatchBlocked
 from .call_history import CallContext, ModelCall
 from .quota import current_quota
 from .storage import TaskHistory, connect, read_history, workspace_operation
@@ -60,13 +61,15 @@ def run_edit(
     selection: ModelSelection | None = None,
     on_started: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
+    pinned = selection is not None or model is not None
     if selection is None:
         selection = new_edit_model(app_root, model, complex_edit=complex_edit)
+        pinned = selection.model_id is not None
         if selection.model_id is None and runner is EDIT_RUNNER:
             selection = new_edit_model(app_root, model, complex_edit=complex_edit, catalog=available_models())
     return new_task(
         app_root, target.root, request, timeout, runner, target, selection,
-        on_started=on_started, desired_effort="high" if complex_edit else "low",
+        on_started=on_started, desired_effort="high" if complex_edit else "low", pinned=pinned,
     )
 
 
@@ -82,6 +85,7 @@ def new_task(
     *,
     on_started: Callable[[str], None] | None = None,
     desired_effort: str = "low",
+    pinned: bool = False,
 ) -> tuple[str, str]:
     behavior = load_behavior(app_root)
     task_id = uuid4().hex
@@ -103,7 +107,7 @@ def new_task(
             on_started(task_id)
         outcome = execute_attempt(
             connection, task_id, 1, workspace, request, timeout, runner, target, selection,
-            app_root=app_root, desired_effort=desired_effort, behavior=behavior,
+            app_root=app_root, desired_effort=desired_effort, behavior=behavior, pinned=pinned,
         )
     return task_id, outcome
 
@@ -194,15 +198,20 @@ def execute_attempt(
     app_root: Path,
     behavior,
     desired_effort: str = "low",
+    pinned: bool = True,
 ) -> str:
     effort = None
     quota_blocked = False
     quota = None
+    if behavior.adaptive_execution:
+        with connection:
+            connection.execute("UPDATE attempts SET model_calls=0,prompt_chars=0 WHERE task_id=? AND number=? "
+                               "AND model_calls IS NULL", (task_id, number))
     if runner is EDIT_RUNNER or runner is run_codex:
         available_models()
         quota = current_quota()
         quota_blocked = ExecutionBudget.for_scope("Edit", request, quota).exhausted
-        if not quota_blocked:
+        if not quota_blocked and not behavior.adaptive_execution:
             effort = configured_effort(selection.model_id, desired_effort, quota, behavior)
             allowance_reason = ExecutionBudget.for_scope("Edit", request, quota,
                                                         conserve=behavior.conserve_usage).allowance_reason
@@ -213,11 +222,12 @@ def execute_attempt(
                                    (selection.reason, task_id, number))
     prompt = request
     base = None
-    if target:
+    if target and not behavior.adaptive_execution:
         print(
             f"Requested model: {selection.label}\nModel selection reason: {selection.reason}",
             flush=True,
         )
+    if target:
         prompt += (
             f"\n\nEdit only {target.relative!r}. The file must contain this exact line "
             f"after the edit: {target.line!r}. Leave the change in the working tree "
@@ -240,14 +250,21 @@ def execute_attempt(
             else:
                 budget = ExecutionBudget.for_scope("Edit", request, quota, files=3 if desired_effort == "high" else 0,
                                                    conserve=behavior.conserve_usage)
-                problem = reserve_call(connection, task_id, number, "cli", "CLI work", budget, prompt)
+                dispatch = None
+                if behavior.adaptive_execution:
+                    dispatch = Dispatch(behavior, budget, "CLI work", request, selection.model_id if pinned else None,
+                                        read_quota=current_quota if runner is EDIT_RUNNER or runner is run_codex else None)
+                problem = "" if dispatch else reserve_call(connection, task_id, number, "cli", "CLI work", budget, prompt)
                 if problem:
                     result = ProcessResult(1, tool_failure=problem)
                 else:
                     context = CallContext(connection, task_id, number, "cli", budget.tier)
                     call = ModelCall(context, "cli_edit" if target else "smoke_check",
                                      recovery=number > 1, quota=quota)
-                    result = call.run(runner, workspace, prompt, last_message, timeout, **kwargs)
+                    try:
+                        result = call.run(runner, workspace, prompt, last_message, timeout, dispatch=dispatch, **kwargs)
+                    except DispatchBlocked as error:
+                        result = ProcessResult(1, tool_failure=str(error))
             try:
                 answer = last_message.read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -281,7 +298,7 @@ def execute_attempt(
         elif result.exit_code != 0:
             outcome = "nonzero_exit"
             diagnostic = f"Codex exited with code {result.exit_code}."
-        elif selection.model_id and result.actual_model and result.actual_model != selection.model_id:
+        elif call and call.requested_model and result.actual_model and result.actual_model != call.requested_model:
             outcome = "model_mismatch"
             diagnostic = "Codex reported a different model from the requested model."
         elif answer is None or not answer.strip():

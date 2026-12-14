@@ -295,6 +295,11 @@ def route_report(app, catalog=()):
     from .settings import load_configuration
 
     supervisor, models, behavior = load_configuration(app)
+    if behavior.adaptive_execution:
+        from .settings import execution_preview
+        return (execution_preview(supervisor, models, catalog, behavior)
+                + "\n\nExplicit worker assignments, model overrides and approval boundaries still apply. "
+                "Savi construction needs a manual handoff. Only Codex uses the subscription forecast.")
     worker = edit_model(models, catalog=catalog)
     cli_strong = edit_model(models, complex_edit=True, catalog=catalog)
     label = lambda model: model or "Codex CLI default"
