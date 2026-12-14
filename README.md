@@ -308,6 +308,53 @@ python -m unittest discover -s tests -p "test_creator_journeys.py" -v
 
 The ledger starts collecting on upgrade. Existing Usage reports continue to read the attempt aggregates. Count usage from one source to avoid counting a dispatch twice. Missing observations are SQL `NULL`. Token fields preserve the provider-reported input count alongside comparable input, cache-read and uncached counts where the provider supplies enough detail. Allowance fields are timestamped Codex snapshots taken from existing quota checks, in percent remaining, with reset times in Unix seconds.
 
+## Offline resource estimates
+
+`astral.allowance.estimate_resources` returns a token forecast and separate five-hour and weekly Codex forecasts. It has no effect on model selection, settings, dispatch or safety limits. It reads only its arguments and makes no provider calls.
+
+Pass the **complete** result of `list_model_calls(workspace)` as the second argument so that activity from other tasks is visible. Supply an aware `now`, an existing `Quota` as `quota`, and optionally earlier `Quota` reports as `snapshots`. Use reports from one account and plan. The ledger has no account identity. For a token-only query, call `astral.estimation.estimate_usage(operation, rows)` with oldest-first rows.
+
+### Simulated example
+
+This example uses a fictional model, no ledger rows and two simulated weekly reset times. All rates use percentage points of the named window per hour.
+
+```python
+from datetime import datetime, timedelta, timezone
+from astral.allowance import WindowPlan, estimate_resources
+from astral.estimation import Operation
+from astral.quota import Allowance, Quota
+
+now = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+operation = Operation("sim-v2", "medium", "answer", "standard", 2000)
+for hours in (2, 120):
+    short = Allowance(80, int((now + timedelta(hours=3)).timestamp()))
+    week = Allowance(15, int((now + timedelta(hours=hours)).timestamp()))
+    result = estimate_resources(operation, [], now=now, quota=Quota(short, week, now),
+                                weekly=WindowPlan(reserve=5))
+    print(hours, result.weekly.sustainable_points_per_hour, result.weekly.pressure, result.five_hour.pressure)
+```
+
+| Weekly remaining | Until reset | Sustainable weekly points/hour | Weekly pressure | Five-hour pressure |
+| --- | --- | --- | --- | --- |
+| 15% | 2 hours | 4.75 | 0.174 | 0.326 |
+| 15% | 5 days | 0.079 | 0.927 | 0.326 |
+
+Both forecasts have low confidence. With no history, `result.usage.overall.input_tokens` has a planning value of 2,024 tokens and a range of 0–8,096. The output prior is 2,048 tokens with a range of 0–8,192. Cache, reasoning and per-operation subscription cost remain unknown.
+
+### Interpreting a forecast
+
+- **Token estimates** use the most recent 64 matching completed calls. Matching uses the provider, full model ID including version, effort, category, complexity, recovery flag and similar prompt length. Reported identifiers take precedence over requested ones. Each field has its own sample count, median and planning range based on the interquartile spread with a minimum uncertainty margin. One or two readings get wide ranges and the overall input and output estimates borrow from the cold-start assumptions. These ranges have no guaranteed statistical coverage.
+- **Outcomes** include failed-call measurements in `usage.overall`. Inspect `successful`, `unsuccessful` and the `unresolved` count for execution and validation differences. Missing measurements stay distinct from zero. The fields are marginal estimates. Avoid adding cache counts to input or reasoning to output since provider totals can include them.
+- **Available points** subtract a half-point rounding buffer, a scenario reserve (default 5), external commitments and a configurable hold (default 1) per in-flight or recently completed Codex call. The sustainable rate divides this amount by hours to the reported reset. A missing, stale or elapsed reading gives unknown pressure. With an unknown reset only a depleted budget has a known pressure. No refill is inferred. The provider's ordinary-usage flag is returned separately.
+- **Demand** starts from active hours times a planning rate (12 points/hour for five-hour, 1 for weekly). Each `WindowPlan` accepts `active_hours`, `points_per_active_hour`, `reserve`, `committed_points` and `points_per_pending_call`. By default the forecast assumes continuous activity until there are at least eight distinct working days spanning two weeks in the past 28 days, with recent activity. It then uses smoothed UTC start-hour frequencies and assumes the next hour is active. A compatible account trend, including outside activity, gradually gains weight with observation duration. `observed.low` and `observed.high` allow one point of rounding error across the two readings.
+- **Pressure** is projected demand divided by demand plus available points. At 0.5 projected demand matches the usable balance. At 1 there is no usable balance. Treat `None` as unknown. These are advisory measurements only.
+
+### Limits of subscription calibration
+
+Each window's `operation_points` estimates the account change associated with comparable Codex calls. It uses up to 32 isolated pairs with a confirmed model and effort, an unchanged unelapsed reset and a positive ending balance. A pair needs a fresh opening report attached to the call and a second reading within 30 minutes. Concurrent calls, adjacent idle declines, conflicting snapshots and insufficient reporting time disqualify samples. The 60-second reporting guard is a heuristic. Longer delays or outside activity can still distort the result.
+
+The estimator retains rounded zero changes and limits unusually large drops using the median absolute deviation. A typical value requires at least three samples and two positive changes. The range always allows zero and confidence is capped at medium. For example, the simulated SQLite test in `tests/test_estimation.py` observes five-hour changes of 2, 2, 2, 2 and 32 points. The resulting association is about 2.2 points with a 0–4 planning range and low confidence. The weekly readings are flat, so weekly cost remains unknown. No token-to-allowance conversion is used.
+
 ## Troubleshooting
 
 | Symptom | First thing to check |
