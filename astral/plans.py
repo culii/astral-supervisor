@@ -111,6 +111,7 @@ class TaskPlan:
     routing_order: str = ""
     routing_policy: str = "auto"
     routing_action: str = ""
+    following: list[str] = field(default_factory=list)
     hold: str = ""
     mission: Mission | None = None
 
@@ -163,6 +164,8 @@ class TaskPlan:
             return "creator", "Paused. Reply with Resume task when ready."
         if not phase:
             return None, "Plan complete"
+        if phase.kind == "brief" and phase.status == "ready":
+            return "creator", "Reply Continue to draft the saved Savi brief."
         if phase.kind == "deploy" and phase.status == "blocked":
             return "creator", "Local checks passed. Reconcile the unconfirmed Spawn dev deployment before testing."
         if phase.handoff and phase.handoff.message and phase.status in ("awaiting_savi", "blocked"):
@@ -336,6 +339,7 @@ def describe_plan(plan, attempt):
         lines.append(plan.mission.summary())
     if plan.routing_order:
         lines.append("Dependency order · " + plan.routing_order.replace("_", " "))
+    lines.extend("Later assignment · " + scope for scope in plan.following)
     if plan.routing_evidence:
         lines.append("Routing evidence")
         lines.extend(plan.routing_evidence)

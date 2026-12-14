@@ -499,6 +499,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     ):
                         raise ValueError("prompts must contain 1-8 entries with nonempty text of at most 6000 characters.")
                     prompts = [clean_savi_prompt(item) for item in prompts]
+                    if any(re.search(r"^\s*/lock-in\b", item, re.I | re.M) for item in prompts):
+                        raise ValueError("Leave Lock-in commands out of the brief. Astral applies the creator's balance.")
                     if not all(prompts):
                         raise ValueError("Each prompt needs an executable construction instruction.")
                     if any(SOURCE_FILE.search(item) or SOURCE_DEPENDENCY.search(item) for item in prompts):
@@ -637,10 +639,10 @@ def available_prompt(app, prompt, target=None, feedback=None):
     if FRESH_REFERENCES.search(feedback or ""):
         prompt = re.sub(r"(?i)\bthe attached (?:current.game )?screenshots and "
                         r"((?:[1-3]|one|two|three) new references)\b", r"the \1", prompt)
-    if re.match(r"^\s*/lock-in\s+", prompt, re.I):
+    if re.search(r"^\s*/lock-in\b", prompt, re.I | re.M):
         balance = lock_in_balance(app, world[0][1:].split("/", 1)[0]) if world else None
         if not balance or not balance.remaining or not balance.fresh:
-            return re.sub(r"^\s*/lock-in\s+", "", prompt, flags=re.I)
+            return re.sub(r"^[ \t]*(?:/lock-in\b\s*)+", "", prompt, flags=re.I | re.M)
     return prompt
 
 
@@ -652,11 +654,17 @@ def keep_prior_savi_concepts(feedback):
 
 
 def handoff_image_paths(attempt):
-    paths = tuple(path for path in json.loads(attempt["savi_references"] or "[]")
-                  if isinstance(path, str) and image_prompt_numbers(attempt["savi_attachments"], path) != [])
+    try:
+        references = json.loads(attempt["savi_references"] or "[]")
+        assignments = json.loads(attempt["savi_attachments"] or "[]")
+    except (ValueError, TypeError, RecursionError):
+        return ()
+    if not isinstance(references, list) or not isinstance(assignments, list):
+        return ()
+    paths = tuple(path for path in references if isinstance(path, str) and path and "\0" not in path
+                  and image_prompt_numbers(attempt["savi_attachments"], path) != [])
     # Current records explicitly store the final set with each image's purpose.
-    if not attempt["user_feedback"] or any(isinstance(item, dict) and item.get("purpose")
-                                           for item in json.loads(attempt["savi_attachments"] or "[]")):
+    if not attempt["user_feedback"] or any(isinstance(item, dict) and item.get("purpose") for item in assignments):
         return paths
     task_id = attempt["task_id"]
     generated = tuple(path for path in paths if (
@@ -752,7 +760,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                         and latest["outcome"] in ("preparation_complete", "success", "needs_review") and work_route is not None
                         and work_route.mode in ("mixed", "savi"))
             redirected = (latest is not None and continuation_attempt == latest["number"]
-                          and latest["outcome"] in ("needs_review", "needs_clarification", "answered")
+                          and latest["outcome"] in ("needs_review", "needs_clarification", "answered", "success")
                           and bool(user_feedback) and work_route is not None and work_route.mode == "savi")
             if latest and latest["objective_stage"] != "Savi handoff" and inherit_image_assignments and user_feedback:
                 plan = read_plan(db, task_id)

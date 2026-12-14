@@ -420,6 +420,7 @@ class PlanTests(unittest.TestCase):
         history = get_task(self.app, task)
         before = dict(history.attempts[0])
         self.assertEqual((history.plan.current.kind, history.plan.current.status), ("brief", "ready"))
+        self.assertIn("Continue", history.plan.next_action[1])
         self.assertEqual(self.calls, ["Inspect"])
         save_execution(self.app, "codex", "", "after", "", behavior=behavior)
         continue_task(self.app, task, "Continue", expected_attempt=1, runner=self.fail, savi_writer=self.writer)

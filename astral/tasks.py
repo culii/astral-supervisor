@@ -12,7 +12,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .edit import EditError, EditTarget, git, prepare_edit, verify_edit
-from .spawn_workspace import dev_world, send_to_dev
+from .spawn_workspace import NO_PUSH, dev_world, send_to_dev
 from .models import CLI_DEFAULT, ModelSelection, new_edit_model, retry_model
 from .runner import ProcessResult, run_codex
 from .codex_catalog import available_models
@@ -158,6 +158,8 @@ def retry_block_reason(history: TaskHistory) -> str | None:
     task, latest = history.task, history.attempts[-1]
     if latest["outcome"] == "success":
         return "This task already completed successfully."
+    if latest["outcome"] == "dev_push_failed":
+        return "Reconcile the local edit and unconfirmed Spawn dev deployment before requesting further work."
     if latest["outcome"] == "running":
         return f"Attempt {latest['number']} is already marked as running."
     if not Path(task["workspace"]).is_absolute() or not task["expect_file"] or task["expect_line"] is None:
@@ -312,7 +314,9 @@ def execute_attempt(
                 diagnostic = checked.diagnostic
             else:
                 diagnostic += f" {checked.diagnostic}"
-    if outcome == "success" and base and target:
+    if outcome == "success" and base and NO_PUSH.search(request.replace("’", "'")):
+        diagnostic += " Local-only request. No dev deployment attempted."
+    elif outcome == "success" and base and target:
         try:
             diagnostic += f" {send_to_dev(app_root, workspace, target.relative, diff, base)}"
         except (ValueError, OSError) as error:

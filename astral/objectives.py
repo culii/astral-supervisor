@@ -18,11 +18,11 @@ from .codex_catalog import available_models
 from .providers import PROVIDERS, provider_availability
 from .settings import load_configuration
 from .references import reference_context, unique_documents
-from .savi import lock_in_balance, record_handoff
+from .savi import NO_LOCK_INS, lock_in_balance, record_handoff, save_lock_in_balance
 from .workers import Resources, inspected_route, inspection_policy
 from .spawn import WORLD, saved_worlds
 from . import spawn_layout
-from .spawn_workspace import DevMoved, DevRef, confirm_dev, dev_world, discover_worlds, open_world, refresh_world, send_to_dev
+from .spawn_workspace import NO_PUSH, DevMoved, DevRef, confirm_dev, dev_world, discover_worlds, open_world, refresh_world, send_to_dev
 from .storage import connect
 from .tasks import get_task, start_attempt, utc_now
 from .routing import (WorkRoute, choose_work_route, delegated_split, project_work_route, direct_execution,
@@ -44,7 +44,6 @@ from .progression import (APPROVAL, IMPLEMENT, ROUTINE, continuation_notice, coo
 PAIR = re.compile(r"""["']([^"'\r\n]+)["']\s+(?:to|with)\s+["']([^"'\r\n]+)["']""", re.I)
 FILE = re.compile(r"[\w./-]+\.(?:md|txt|py|html|css|js|ts|tsx|jsx)\b", re.I)
 APPEND = re.compile(r"^append (?:the (?:exact )?line )?(.+?) to ([\w./-]+\.(?:md|txt))\.?$", re.I)
-NO_PUSH = re.compile(r"\b(?:(?:don't|do not|never|no|without|avoid) (?:a )?(?:push|deploy)\w*|local[- ]only)\b", re.I)
 SAVI_FOLLOWUP = re.compile(r"^\s*Savi\s+(?:handoff(?:\s+\d+)?|follow.?up|pass)\s*[:–—-]\s*", re.I)
 MANUAL_CHECK = re.compile(r"^\s*(?:Player Mode\b|playtest\b|(?:manually\s+)?(?:test|verify|check|confirm)\b)", re.I)
 FORMAT = ('Return JSON with user_summary (one plain sentence, under 180 characters, with no code or filenames), '
@@ -67,7 +66,9 @@ def outstanding_checks(previous, data, remaining, performed):
 
 
 def unfinished(items):
-    return any(IMPLEMENT.search(item) and not MANUAL_CHECK.match(item) for item in items)
+    # The stage contract reserves remaining_work for incomplete implementation.
+    # A fragment like "pursuit still missing" is as significant as "add pursuit".
+    return any(item.strip() and not MANUAL_CHECK.match(item) for item in items)
 
 
 def deploy_verified(db, app, workspace, paths, base, plan, number, diff, verified, outstanding, *, expected=None):
@@ -127,6 +128,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     feedback_is_approval = False
     verify_handoff_only = False
     after_build = False
+    later_assignments = ()
     prior_deployment = ""
     if task_id:
         history = get_task(app, task_id)
@@ -217,9 +219,11 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     break
         elif handoff_return:
             deferred = work_route.direct_scope
-            if delivery and work_route.order == "astral_first":
-                # The preparation dependency was completed before the brief.
-                deferred = ""
+            later_assignments = tuple(work_route.following)
+            if work_route.order == "astral_first" and (delivery or work_route.policy == "explicit"):
+                # Preparation was completed before the brief. Only later assignments remain.
+                deferred = later_assignments[0] if later_assignments else ""
+                later_assignments = later_assignments[1:]
             verify_handoff_only = not deferred.strip()
             request = ("Inspect the latest Spawn dev result for the saved Savi handoff. "
                        "Verify its prerequisites against the current checkout, then continue only the applicable "
@@ -276,6 +280,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         request = work_route.direct_scope + (f"\nCurrent instruction: {review_feedback}" if feedback_is_approval else "")
     paused = implementation_paused(full_scope) or implementation_paused(request)
     allow_push = not NO_PUSH.search((original_request + "\n" + full_scope).replace("’", "'"))
+    if plan:
+        allow_push = allow_push and not NO_PUSH.search(plan.effective_objective.replace("’", "'"))
     if mission:
         allow_push = allow_push and not NO_PUSH.search("\n".join(mission.instructions).replace("’", "'"))
     answer = work_route.action == "answer"
@@ -313,6 +319,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         workspace = Path(git(workspace, "rev-parse", "--show-toplevel").decode().strip()).resolve()
     managed_world = spawn_layout.is_spawn_workspace(app, workspace)
     linked_world = dev_world(app, workspace) if managed_world else None
+    if linked_world:
+        requested_worlds = set(WORLD.findall((review_feedback or original_request).lower()))
+        if requested_worlds and requested_worlds != {linked_world.lower()}:
+            raise ValueError("The requested world does not match the selected checkout.")
+        if plan and plan.world and plan.world.lower() != linked_world.lower():
+            raise ValueError("The saved task belongs to another world.")
     preflight_error = None
     workspace_evidence = None
     if mission and (status(workspace) or (managed_world and not linked_world)
@@ -324,7 +336,6 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             raise ValueError("The checked Spawn workspace changed before inspection.")
         workspace_evidence = f"Stable dev revision {delivery.ref.revision} for {linked_world}."
         paused = paused or implementation_paused(plan.effective_objective)
-        allow_push = allow_push and not NO_PUSH.search(plan.effective_objective.replace("’", "'"))
     elif linked_world and not guidance and not paused and work_route.mode != "read_only" and not preflight_error:
         notify("Checking editor access and refreshing the selected Spawn dev working copy…")
         try:
@@ -411,6 +422,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
     catalog = available_models() if runner is run_codex and not local_stage and not preflight_error else ()
     quota = current_quota() if runner is run_codex and not local_stage and not preflight_error else None
     target = WORLD.search(linked_world or "") or WORLD.search(original_request) or WORLD.search(connection_context or "")
+    creator_message = review_feedback if first > 1 else original_request
+    if target and creator_message and NO_LOCK_INS.search(creator_message.replace("’", "'")):
+        save_lock_in_balance(app, target[0][1:].split("/")[0].lower(), 0, source="Creator report in task")
     balance = lock_in_balance(app, target[0][1:].split("/")[0].lower()) if target and stage == "Inspect" else None
     resources = Resources(allowance=allowance_remaining(quota), prefer_savi=behavior.prefer_savi,
                           conserve_usage=behavior.conserve_usage,
@@ -552,7 +566,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             deployment = None
             outstanding = []
             try:
-                prior_context = clipped(conversation, BACKGROUND_LIMIT)
+                # The active handoff is bounded at drafting. Its last prompt and acceptance
+                # evidence must survive even when they exceed the optional memory budget.
+                prior_context = (conversation if handoff_return and stage == "Inspect"
+                                 else clipped(conversation, BACKGROUND_LIMIT))
                 if stage == "Review" or (stage == "Edit" and not mission and (edit_plan is not None or feedback_is_approval)):
                     prior_context = ""
                 if stage == "Inspect" and (repair or focus):
@@ -834,13 +851,12 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                 if handoff_return and stage == "Inspect" and not question:
                     delivered = data.get("delivery_files", data["affected_files"])
                     proof = ""
+                    if verify_handoff_only and (data.get("edit_plan") or unfinished(data["remaining_work"])):
+                        raise ValueError("The construction still has unfinished work.")
                     if delivery:
                         confirm_dev(app, workspace, delivery.ref, manual=delivery.manual)
                         proof = delivery.validate(data, plan.current.handoff)
                         delivered = list(delivery.files)
-                        if verify_handoff_only and (data.get("edit_plan") or any(
-                                item.strip() and not MANUAL_CHECK.match(item) for item in data["remaining_work"])):
-                            raise ValueError("The construction still has unfinished work.")
                     elif (data.get("delivery_ready", not pinned) is not True or not isinstance(delivered, list)
                             or not all(isinstance(name, str) for name in delivered)):
                         raise ValueError("Savi delivery prerequisites still need verification.")
@@ -956,7 +972,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         reason = "Inspection named a bounded coordinated edit. Continuing with the writable worker."
                         checks.append("Validated the named tracked files for the coordinated edit.")
                     elif mission or (work_route.mode in ("direct", "mixed") and not handoff_return and not verification_request(request)
-                          and (routine or (len(data["affected_files"]) <= 1 and unfinished(data["remaining_work"])))):
+                          and (routine or (len(data["affected_files"]) <= 1 and
+                                           any(IMPLEMENT.search(item) and not MANUAL_CHECK.match(item)
+                                               for item in data["remaining_work"])))):
                         if mission and not focus and (issue := investigation(data)):
                             if status(workspace):
                                 raise ValueError("The working tree changed during inspection.")
@@ -1109,7 +1127,14 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             handoff_ready = (not next_stage and (not managed_world or not deploy_file or deployment) and
                              (outcome in ("success", "preparation_complete") or
                               (outcome == "needs_review" and deploy_file and diff)))
-            if handoff_ready and next_savi_scope:
+            if later_assignments and (handoff_ready or (
+                    not next_stage and outcome == "needs_review" and verified.startswith("local verification"))):
+                handoff_ready = True
+                next_savi_scope = later_assignments[0]
+                work_route = WorkRoute("mixed", "Continue the creator's ordered assignments.",
+                                       later_assignments[1] if len(later_assignments) > 1 else "",
+                                       next_savi_scope, "explicit", "savi_first", following=later_assignments[2:])
+            elif handoff_ready and next_savi_scope:
                 work_route = WorkRoute("mixed", "Astral integrates the build and Savi handles the remaining construction.",
                                        "", next_savi_scope)
             with db:
@@ -1147,12 +1172,13 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     if not behavior.advance_phases:
                         notify("The brief is ready to draft. Reply Continue to start the saved phase.")
                         return task_id
-                    preparation = (conversation + "\n\nAstral inspection before handoff:\n" +
-                                   json.dumps({"creator_objective": plan.effective_objective,
-                                               "astral_scope": work_route.direct_scope, "findings": findings,
+                    preparation = ("\n\nAstral inspection before handoff:\n" +
+                                   json.dumps({"findings": clipped(findings, 2400),
                                                "checks": checks, "verification": verified,
                                                "post_build_checks": post_build_checks,
-                                               "not_completed": "Savi construction and post-build validation remain outstanding."}))
+                                               "not_completed": "Savi construction and post-build validation remain outstanding.",
+                                               "creator_objective": plan.effective_objective,
+                                               "astral_scope": work_route.direct_scope}) + conversation)
                     context = plan.world or connection_context
                     if pinned:
                         context = f"{pinned.provider} · {pinned.handle} · {pinned.world} · verified"

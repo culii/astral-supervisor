@@ -2,6 +2,7 @@ from contextlib import closing
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from astral.edit import git
 from astral.plans import Evidence, Handoff, Phase, TaskPlan, read_plan, save_plan
@@ -123,6 +124,85 @@ class WorkflowDesktopTests(unittest.TestCase):
         self.window = AstralWindow(self.root, self.app, self.fail, self.fail, savi_writer=self.fail)
         self.addCleanup(self.window.close)
         self.root.update()
+
+    def test_worker_reply_does_not_replace_another_tasks_feedback_or_new_draft(self):
+        seed_workflows(self.app, self.repo, include_running=False)
+        window = self.window
+        window.open_saved_attempt("playtest", 2)
+        window.feedback_worker_task = "savi"
+        window.objective_target = ("", window.spawn_context, "Original question")
+        window.objective_input.insert("1.0", "Keep this next draft")
+        window.events.put(("clarification", "savi"))
+        window.events.put(("information", "Unrelated status reply"))
+        self.root.after_cancel(window.poll_job)
+        window.poll_events()
+        self.assertNotIn("Unrelated", window.feedback_info.get())
+        self.assertEqual(window.objective_input.get("1.0", "end-1c"), "Keep this next draft")
+        self.assertIsNone(window.pending_objective)
+
+    def test_overview_opens_latest_after_an_older_attempt_was_pinned(self):
+        seed_workflows(self.app, self.repo, include_running=False)
+        window = self.window
+        window.open_saved_attempt("savi", 1)
+        window.show_page(window.command)
+        window.open_workflow_action("task")
+        self.root.update()
+        self.assertEqual(window.attempts.selection(), ("2",))
+
+    def test_brief_links_and_late_events_stay_with_the_originating_world(self):
+        seed_workflows(self.app, self.repo, include_running=False)
+        window = self.window
+        window.open_saved_attempt("savi", 2)
+        row = window.history.attempts[-1]
+        window.select_spawn_world("@example/forest")
+        window.events.put(("savi_brief", row))
+        self.root.after_cancel(window.poll_job)
+        window.poll_events()
+        window.savi_images = ("one.png", "two.png")
+        with patch.object(window.spawn_page, "show_handoff") as show:
+            window.copy_reference_image()
+            show.assert_called_once_with(row, window.history.task["prompt"])
+        window.objective_target = ("", window.spawn_context, "Forest request")
+        window.select_spawn_world("@second/forest")
+        window.events.put(("savi_brief", row))
+        self.root.after_cancel(window.poll_job)
+        window.poll_events()
+        self.assertFalse(window.savi_brief)
+        self.assertFalse(window.savi_images)
+        self.assertFalse(window.copy_brief.winfo_manager())
+
+    def test_bad_legacy_image_metadata_does_not_break_navigation(self):
+        seed_workflows(self.app, self.repo, include_running=False)
+        with closing(connect(self.app)) as db, db:
+            db.execute("UPDATE attempts SET savi_references='invalid' WHERE task_id='savi' AND number=2")
+        self.window.open_saved_attempt("savi", 2)
+        self.assertIn("No reference images", self.window.history_images.get("1.0", "end"))
+
+    def test_six_screens_and_selected_attempt_at_both_sizes(self):
+        seed_workflows(self.app, self.repo, include_running=False)
+        window = self.window
+        self.root.deiconify()
+        window.select_spawn_world("@example/forest")
+        with patch("astral.usage.current_quota", return_value=None), patch(
+                "astral.spawn_panel.saved_links", return_value=[]):
+            self.assertEqual(len(window.nav_buttons), 6)
+            for width, height in ((1220, 850), (900, 730)):
+                self.root.geometry(f"{width}x{height}")
+                self.root.update()
+                for page, button in window.nav_buttons.items():
+                    button.invoke()
+                    if page == window.history_page:
+                        window.open_saved_attempt("playtest", 2)
+                    self.root.update()
+                    self.assertTrue(page.winfo_viewable())
+                    self.assertLessEqual(page.winfo_rootx() + page.winfo_width(), self.root.winfo_rootx() + width)
+                    self.assertLessEqual(page.winfo_rooty() + page.winfo_height(), self.root.winfo_rooty() + height)
+                    if page == window.history_page:
+                        self.assertTrue(window.attempts.bbox("2"))
+                        self.assertIsNotNone(window.plan_text.bbox("1.0"))
+                    if page == window.spawn_page:
+                        self.assertIn("Handoff baseline", page.destination.cget("text"))
+                self.root.update()
 
     def test_live_workflow_and_exact_attempt_survive_navigation(self):
         window = self.window

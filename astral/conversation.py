@@ -48,9 +48,23 @@ def converse(app, project, request, runner, notify, *, connection_context=None, 
         if not request:
             raise ValueError("What would you like to build?")
         task_id = None
+    targets = set(WORLD.findall(request.lower()))
+    if len(targets) > 1:
+        raise ValueError("Choose a single target world for this objective.")
     explicit = WORLD.search(request.lower())
     selected = WORLD.search(connection_context or "")
     world = explicit[0] if explicit else selected[0] if selected else None
+    if project:
+        root = Path(app).resolve() / ".astral" / "worlds"
+        checkout = Path(project).resolve()
+        if checkout.is_relative_to(root):
+            managed = "@" + "/".join(checkout.relative_to(root).parts[:2]).lower()
+            if world and world.lower() != managed:
+                raise ValueError("The target world does not match the selected project.")
+            world = managed
+    if explicit and not project:
+        # Keep recall, connection context and the checkout on the same explicit target.
+        connection_context = world
     follow_up = not fresh and bool(FOLLOW_UP.search(request))
     reuse_reference = not fresh and bool(REUSE_REFERENCE.search(request))
     documents = reference_context(references)

@@ -21,6 +21,7 @@ def _route(plan, route):
     plan.direct_scope, plan.savi_scope = route.direct_scope, route.savi_scope
     plan.routing_order, plan.routing_policy = route.order, route.policy
     plan.routing_action = route.action
+    plan.following = list(route.following)
     plan.routing_evidence = list(route.evidence)
 
 
@@ -32,7 +33,7 @@ def _handoff(plan, checks=(), *, already_drafted=False):
     if not already_drafted:
         plan.append("brief", "astral", "Prepare a scoped Savi brief", "Copyable instructions for " + plan.savi_scope)
     plan.append("build", "savi", plan.savi_scope, "Inspect the delivered files against the brief")
-    deferred = plan.direct_scope if plan.routing_order == "savi_first" else ""
+    deferred = plan.direct_scope if plan.routing_order == "savi_first" else next(iter(plan.following), "")
     plan.append("verify", "astral", deferred or "Verify the result and integrate applicable changes",
                 "Inspect the checkout and check any integration edits")
     if _expects_deployment(plan):

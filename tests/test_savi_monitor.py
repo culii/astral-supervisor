@@ -26,7 +26,7 @@ REMOTE = "https://git.spawn.co/@owner/test.git"
 POLICY = Policy(10, 20, 600)
 
 
-class MonitorTests(unittest.TestCase):
+class MonitorFixture:
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -113,6 +113,20 @@ class MonitorTests(unittest.TestCase):
         result = self.probe(now + 20)
         self.assertIsNotNone(result.ready)
         return result
+
+
+class MonitorTests(MonitorFixture, unittest.TestCase):
+    def test_legacy_number_gap_does_not_change_brief_identity(self):
+        from astral.savi_monitor import _saved_brief
+        self.prepare()
+        history = get_task(self.app, self.task)
+        handoff = history.plan.current.handoff
+        handoff.attempt = 4
+        history.attempts[:] = [dict(history.attempts[0], number=4)]
+        self.assertEqual(_saved_brief(history, handoff)["number"], 4)
+        handoff.attempt = 1
+        with self.assertRaises(StaleHandoff):
+            _saved_brief(history, handoff)
 
     def test_saved_monitoring_toggle_and_interval_control_real_polling(self):
         from astral.preferences import Behavior
@@ -438,6 +452,8 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(verify_probe(self.app, ready, runner=self.fail), self.task)
         self.assertEqual(self.plan.current.kind, "playtest")
         self.assertEqual(self.plan.playtest_revision, revision)
+        local_check = get_task(self.app, self.task).attempts[-1]
+        self.assertEqual((local_check["model_calls"], local_check["prompt_chars"]), (0, 0))
         self.assertEqual((self.repo / "game.py").read_text(), "score = 2\n")
         self.assertEqual(self.fetches, 2)
         self.assertIsNone(self.probe(300))

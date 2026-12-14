@@ -396,7 +396,8 @@ class SpawnPanel(ttk.Frame):
                              and p.handoff.baseline), None)
             if evidence or baseline:
                 revision = evidence[1] if evidence else baseline
-                destination = f"Confirmed destination  {world}@dev\nRevision  {revision[:12]}"
+                label = "Checked revision" if evidence else "Handoff baseline"
+                destination = f"Destination  {world}@dev\n{label}  {revision[:12]}"
                 break
         self.destination.configure(text=destination)
         balance = lock_in_balance(self.app, self.creator) if self.creator else None

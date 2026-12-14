@@ -2,7 +2,7 @@
 
 Astral is a Windows desktop app for working on Git projects and Spawn worlds with the Codex CLI. Describe a change in **Overview**, then follow the work through verification, playtesting or a copyable Savi brief.
 
-[Quick start](#quick-start) · [Example requests](#example-requests) · [Spawn setup](#spawn-setup) · [Savi handoffs](#savi-handoffs) · [Feedback and retries](#feedback-and-retries) · [Memory](#memory) · [Models and usage](#models-and-usage) · [CLI](#cli) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Example requests](#example-requests) · [Spawn setup](#spawn-setup) · [Savi handoffs](#savi-handoffs) · [Feedback and retries](#feedback-and-retries) · [Execution plans](#execution-plans) · [Memory](#memory) · [Models and usage](#models-and-usage) · [CLI](#cli) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
@@ -47,6 +47,8 @@ Describe the outcome in Overview. Astral can choose the worker, or you can name 
 
 Straightforward requests use local rules. For uncertain objectives the existing inspection can revise the route before editing or drafting. For example, a moving platform might need a single setting enabled, a new scene built, or both geometry and custom movement logic. Astral checks the implementation and relevant project history. It favours one worker when possible. Savi breaks ties for construction.
 
+For a fixed sequence, name the worker at each change of responsibility. Try *“Savi build a blue gate named NorthGate then Astral integrate scoring then Savi build a scoreboard named ScoreSign.”* The first brief covers the gate. After the gate is verified and scoring is integrated, you get a separate scoreboard brief. Each handoff needs its own send and start action.
+
 **Tasks → Attempt details** shows the reasoning, evidence and ordered responsibilities. When integration depends on new geometry, Astral waits for the delivered files before integrating. Model choice and reasoning effort are separate from worker assignments. Low allowance favours focused calls. A reported balance of zero Lock-ins still permits ordinary Savi prompts.
 
 ### Attach supporting material
@@ -69,6 +71,8 @@ bun add -g https://www.spawn.co/agent/spawnco-client.tgz
 
 **Returning to a world** · Choose the world in **Spawn & Savi**. Leave **Local project** empty and check the target in Overview. Astral remembers your selection after restart. To target a specific world, include its `@owner/world` address in the request.
 
+Use one world address per request. If the address conflicts with the managed checkout, select the matching world before trying again. Check the creator and linked editor even when two worlds have similar names.
+
 ### Check a direct edit
 
 Open the attempt in **Tasks** and look for three separate pieces of evidence.
@@ -81,6 +85,8 @@ Open the attempt in **Tasks** and look for three separate pieces of evidence.
 
 A task can show **`needs_review` after a successful dev push**. Check the deployment result before retrying an edit.
 
+Include *“local only”* in the original request to keep the edit off dev. This also works in the CLI `run` instruction. If deployment fails or confirmation is lost, compare the saved diff, local Git history and current dev revision before taking further action. The remote might already have accepted the commit. Astral blocks automatic replay of an unconfirmed push.
+
 ## Savi handoffs
 
 **Ready to copy** means Astral prepared a brief. Only you can send the prompts and receive Savi's private replies. Copying text or images leaves monitoring off.
@@ -88,22 +94,22 @@ A task can show **`needs_review` after a successful dev push**. Check the deploy
 1. Open **Spawn & Savi**, select the world and confirm its linked handle.
 2. Select the first prompt and choose **Copy prompt**. Paste it into Savi chat.
 3. Check **Attach to** for that prompt number. Select the matching image, double-click to enlarge it, then use **Copy image** to paste the image itself.
-4. After sending the handoff, choose **Open originating attempt → Your feedback → Savi actions → Savi has started**. Astral watches the linked dev revision while the desktop app is open.
+4. After sending the handoff, choose **I have started Savi**. With automatic checks enabled and a verified baseline, Astral watches dev while the desktop app is open.
 5. Work through the prompts in order. Check each prerequisite before sending the step that uses it. Astral checks the entire assigned brief, including later prompts. A subsequent handoff gets its own baseline and needs its own start action.
 
 | Image label | What to do |
 | --- | --- |
 | Prompt numbers | Attach the image to those prompts. |
-| **Context only** | Keep it as background for Astral. |
+| **Context only** | Keep it as background for Astral. Images with no assigned prompts are omitted from the handoff gallery. |
 | **Unreported** | Check the older brief manually for image instructions. |
 
 **Generated references** use the signed-in Codex image tool. Astral can prepare up to three visuals when useful. If an image is missing, check the attempt diagnostic and use the remaining available images.
 
-**Lock-ins** · Use **Update Lock-ins…** to record the remaining count for the selected world's owner. Check the source and update time when switching worlds. A reported zero uses regular prompts. An unknown balance means no count was reported. You activate a Lock-in in Savi chat yourself.
+**Lock-ins** · Use **Update Lock-ins…** to record the remaining count for the selected world's owner, or include *“I have zero Lock-ins remaining”* in your request. Check the owner and update time when switching worlds. A zero, unknown or stale balance uses ordinary prompts. Refresh a positive count after seven days. Only you can activate a Lock-in in Savi chat.
 
 ### Check a Savi delivery
 
-Open **Tasks → Your feedback → Savi actions** for the active build. **Attempt details** shows its saved world, linked editor, baseline, brief attempt, prompt requirements, reports and verification evidence.
+In **Spawn & Savi**, use **Savi has finished — Check dev**, **Check again** or **Revise handoff…** as needed. **Handoff baseline** is the starting revision. To see what changed, open the originating attempt and read **Attempt details**. The full action list is in **Tasks → Your feedback → Savi actions** for the active build.
 
 | Action | Effect |
 | --- | --- |
@@ -171,7 +177,7 @@ Use **Pause after this step** to stop between operations. One run allows up to 6
 
 The original request authorises ordinary in-scope work. Astral continues through inspection, a bounded edit, applicable checks, shared-code review and eligible Spawn dev deployment. It prepares the next Savi brief when its prerequisites are complete. A missing patch can get one read-only planning retry. Astral stops for unresolved choices, missing information, expanded scope, conflicts or permission failures. It never publishes live.
 
-Use **Continue task** to ask *“What next?”* or *“How did it go?”* for a saved status update. These replies work with unpublished changes and leave the attempt history untouched. Short replies in Overview use the pending task or the most recent task in the selected project or world. Use **New task** to start fresh.
+Use **Continue task** to ask *“What next?”* or *“How did it go?”* for a saved status update. These replies work with unpublished changes and leave the attempt history untouched. Short replies in Overview use the pending task or the most recent task in the selected project or world. To start fresh, begin a new Overview request with `Start fresh`.
 
 *“Looks good”*, *“go ahead”* and *“continue”* cannot answer an open design question, report Savi delivery or sign off gameplay. A plan-only or inspect-only request stays read-only until you explicitly request implementation. Use *“pause”* or *“stop”* on a saved task to hold further work and *“Resume task”* to release the hold. Status updates appear inline without a new completion notification.
 
@@ -215,7 +221,14 @@ Open **Settings** to preview routing examples. Use **Refresh available models**,
 | **Everyday worker** | Routine Codex edits and focused work. Clear it to allow automatic selection. |
 | **Stronger worker** | Optional preference for CLI `run --complex` and automatic edits across three or more approved files when allowance permits. |
 
-A running objective keeps its settings. Claude Code supervision requires a separately installed, signed-in CLI. Codex handles edits and image processing.
+Save preferences before starting an operation. Later passes can read updated settings. Claude Code supervision requires a separately installed, signed-in CLI. Codex handles edits and image processing.
+
+| Setting | What changes when you turn it off |
+| --- | --- |
+| **Automatically choose a worker** | Astral handles the request unless you assign Savi. |
+| **Advance authorized saved phases** | Reply *Continue* at the checkpoint before a follow-on brief or the next production pass. Eligible edits can still deploy to dev. |
+| **Automatically check Spawn dev** | Use the manual delivery controls after sending the brief. |
+| **Conserve subscription allowance** | Standard call limits apply. Reported exhaustion still stops dispatch. |
 
 Astral selects reasoning effort from the task scope, active phase, approved file set and scope of verification. It sends an effort setting only when the selected model advertises it. Lightweight questions normally use low effort. A complex task can use high effort when both windows have room. A reported window at 40% or less favours a focused automatic route. At 15% or less, Astral also skips automatic recovery calls. Unknown or stale allowance uses conservative limits. A fresh report that usage is unavailable stops Codex dispatch. A fresh zero balance also stops dispatch unless the provider explicitly reports ordinary usage is available.
 
@@ -232,7 +245,7 @@ Editing is bounded to three calls per phase, inspection to two for simple or sta
 ### Context passed to workers
 
 - The current objective, creator corrections, approved paths and unresolved plan checks take priority. Explicit text attachments retain their existing 24,000-character combined content limit. Duplicate attachment content is supplied once, with the other filenames saved as aliases.
-- Optional project history has a 6,000-character prompt budget. A continuation rebuilds its handover from saved attempts. It preserves a short slice of the original background, the newest distinct findings and the most recent diff, capped at 2,000 characters. It discards older repeated findings and any nested copy of a previous handover first. A Savi repair receives the specific validation error and at most 4,000 characters from its previous draft.
+- Optional project history has a 6,000-character prompt budget. Recent preparation findings take priority. Delivery inspection receives the active brief separately so it can check later prompts too. A continuation keeps a short slice of the original background, distinct findings and up to 2,000 characters of the latest diff. A Savi repair receives the validation error and up to 4,000 characters of its previous draft.
 - Tool-free Claude supervision adds up to 16,000 characters from the checkout. It puts the active diff and files named in the objective ahead of the tracked-path listing.
 - A repeated named-file inspection can reuse its saved result when the local Git tree is clean and its request, project and source context still match. File changes trigger a fresh inspection with a changed-path hint where Git can supply one. **Start fresh** bypasses recall and reuse. Spawn delivery evidence stays tied to its linked dev revision.
 - Status questions, saved plans, syntax-only checks, repeat approvals with no pending action, and unchanged Savi revision probes run locally. The default workflow can apply an unambiguous literal replacement or append in a tracked Markdown or text file locally, then verify the exact result and Git diff. Wider edits and semantic acceptance checks keep their existing worker or creator verification. A checkout guide that requires the complete Spawn reference still receives it for applicable worker calls.
@@ -280,8 +293,11 @@ python -m astral show TASK_ID
 <details>
 <summary><strong>Run the test suite</strong></summary>
 
+From the repository root, run the full suite or just the offline creator journeys. The journeys use disposable Git repositories, temporary databases and simulated providers.
+
 ```powershell
 python -m unittest discover -s tests -v
+python -m unittest discover -s tests -p "test_creator_journeys.py" -v
 ```
 
 </details>

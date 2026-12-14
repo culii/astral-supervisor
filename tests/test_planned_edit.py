@@ -94,6 +94,9 @@ class PlannedEditTests(unittest.TestCase):
                 command = [sys.executable, str(script), self.mode, *command[1:]]
             return original(command, **kwargs)
         self.enterContext(patch('astral.runner.resolve_codex', return_value=sys.executable))
+        self.enterContext(patch('astral.providers.resolve_codex', return_value=sys.executable))
+        self.enterContext(patch('astral.objectives.current_quota', return_value=None))
+        self.enterContext(patch('astral.effort.supported_efforts', return_value=()))
         self.enterContext(patch('astral.runner.subprocess.Popen', side_effect=launch))
         self.enterContext(patch('astral.objectives.available_models', return_value=('gpt-6.2-astra', 'gpt-6-luna')))
         self.enterContext(patch('astral.objectives.refresh_world', return_value='Spawn dev verified for @owner/world.'))

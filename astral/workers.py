@@ -49,6 +49,8 @@ class WorkRoute:
     order: str = ""
     evidence: tuple[str, ...] = ()
     action: str = ""
+    # Explicit assignments after the first pair, alternating in creator order.
+    following: tuple[str, ...] = ()
 
     @property
     def label(self):
@@ -60,7 +62,8 @@ class WorkRoute:
     @classmethod
     def from_plan(cls, plan):
         return cls(plan.route, plan.routing_reason, plan.direct_scope, plan.savi_scope,
-                   plan.routing_policy, plan.routing_order, tuple(plan.routing_evidence), plan.routing_action)
+                   plan.routing_policy, plan.routing_order, tuple(plan.routing_evidence), plan.routing_action,
+                   tuple(plan.following))
 
 
 @dataclass(frozen=True)

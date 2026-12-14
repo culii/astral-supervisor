@@ -52,6 +52,13 @@ class StaleHandoff(ValueError):
     pass
 
 
+def _saved_brief(history, handoff):
+    brief = next((row for row in history.attempts if row["number"] == handoff.attempt), None)
+    if not brief or brief["savi_world"] != handoff.world or brief["outcome"] != "handoff_recommended":
+        raise StaleHandoff("The saved brief does not match this world.")
+    return brief
+
+
 def _waiting(plan, phase_id):
     phase = plan.current if plan else None
     if (not phase or phase.phase_id != phase_id or phase.kind != "build" or not phase.handoff
@@ -179,6 +186,7 @@ def _record_local(app, history, delivery):
         start_attempt(db, task, number, ModelSelection(None, "Local Savi construction checks"))
         verification = "local verification recorded; Player Mode pending"
         db.execute("""UPDATE attempts SET objective_stage='Savi verification', finished_at=?, outcome='needs_review',
+                      model_calls=0, prompt_chars=0,
                       final_answer=?, verification=?, diagnostic=?, savi_world=? WHERE task_id=? AND number=?""",
                    (utc_now(), delivery.proof, verification, "\n".join(checked), plan.world, task, number))
         finish_phase(db, plan, number, "needs_review", verification)
@@ -203,9 +211,7 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
     with closing(connect(app)) as db:
         if db.execute("SELECT 1 FROM attempts WHERE outcome='running'").fetchone():
             raise WorkspaceBusy("A workspace operation is still active. Check again after it finishes.")
-    brief = history.attempts[h.attempt - 1]
-    if brief["savi_world"] != h.world or brief["outcome"] != "handoff_recommended":
-        raise StaleHandoff("The saved brief does not match this world.")
+    brief = _saved_brief(history, h)
     try:
         root = _checkout(app, ref, h.baseline)
         simple = (brief["final_answer"].removeprefix("/lock-in ").strip() == plan.current.deliverable.strip()
@@ -346,7 +352,7 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, expec
             h.last_check = now
     if not h.baseline:
         from .objectives import objective
-        brief = history.attempts[h.attempt - 1]
+        brief = _saved_brief(history, h)
         context = {"brief": brief["final_answer"], "assignments": h.prompts, "checks": h.checks,
                    "creator_notes": "\n".join(h.notes)[-12000:]}
         return objective(app, history.task["workspace"], history.plan.effective_objective, task_id=task,

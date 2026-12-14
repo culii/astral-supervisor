@@ -39,7 +39,8 @@ ALL_CHECKS_PASSED = re.compile(
 
 APPROVAL = re.compile(
     r"(?:(?:yes|ok(?:ay)?|sounds good|looks good)[, ]+)?(?:please )?"
-    r"(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|continue|proceed|resume|"
+    r"(?:apply(?: that)?(?: fix)?(?: sounds good)?|go ahead|"
+    r"(?:continue|proceed|resume|carry on|keep going)(?: (?:with )?(?:the )?(?:workflow|next step))?|"
     r"looks good|sounds good|approved|yes|ok(?:ay)?)(?: please)?[.! ]*", re.I)
 STOP = re.compile(r"(?:please )?(?:pause|stop|hold off|wait|cancel|do not proceed|don't continue)"
                   r"(?: (?:the task|this|for now|here|now|working))?[.! ]*", re.I)
@@ -105,7 +106,7 @@ def reusable_inspection(row):
             "needs_review", "needs_clarification", "stage_complete") or row["diff"]:
         return False
     data = report(row)
-    if any(data.get(flag) for flag in ("scope_expansion", "requires_decision", "blocked", "blocker")):
+    if any(data.get(flag) for flag in ("scope_expansion", "out_of_scope", "requires_decision", "blocked", "blocker")):
         return False
     question = data.get("clarification_question")
     if question and (not isinstance(question, str) or not ROUTINE.fullmatch(question.strip())):

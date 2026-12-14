@@ -131,14 +131,18 @@ def _assignment(request, clauses):
     if not assigned:
         return None
     if len(assigned) == 2:
-        scopes = {"direct": [], "savi": []}
         owner = next(worker for _, worker in parts if worker)
         order = "savi_first" if owner == "savi" else "astral_first"
+        groups = [[]]
         for part, worker in parts:
-            owner = worker or owner
-            scopes[owner].append(part)
+            if worker and worker != owner:
+                groups.append([])
+                owner = worker
+            groups[-1].append(part)
+        first, second, *later = ("\n".join(group) for group in groups)
+        direct, savi = (first, second) if order == "astral_first" else (second, first)
         return WorkRoute("mixed", "Separate assignments requested by the creator.",
-                         "\n".join(scopes["direct"]), "\n".join(scopes["savi"]), "explicit", order)
+                         direct, savi, "explicit", order, following=tuple(later))
     if "direct" in assigned:
         return WorkRoute("direct", "Explicit Astral/Codex choice overrides automatic routing.", request, policy="explicit")
     # An independent prerequisite before a scoped instruction is still part of the objective.

@@ -222,6 +222,8 @@ class AstralWindow:
         self.displayed_attempt = None
         self.running_task = None
         self.spawn_worker_scope = None
+        self.feedback_worker_task = None
+        self.objective_target = None
         self.spawn_footer = None
         self.follow_worker = False
         self.overview_history = None
@@ -333,6 +335,7 @@ class AstralWindow:
         copy_actions = ttk.Frame(workflow)
         copy_actions.grid(row=5, column=0, sticky="ew")
         self.savi_brief = ""
+        self.savi_origin = None
         self.savi_brief_world = None
         self.savi_brief_feedback = None
         self.savi_prompt_index = 0
@@ -489,7 +492,7 @@ class AstralWindow:
         mode = (compact, result)
         if mode != getattr(self, "attempt_pane_mode", None) and self.task_panes.winfo_height() > 300:
             self.attempt_pane_mode = mode
-            self.task_panes.sashpos(0, (210 if mode[1] else 152) if compact else 235)
+            self.task_panes.sashpos(0, (210 if mode[1] else 180) if compact else 235)
 
     def open_workflow_action(self, action):
         history = self.overview_history
@@ -511,8 +514,7 @@ class AstralWindow:
                 self.spawn_page.show_handoff(brief, history.task["prompt"])
             return
         if action == "task":
-            self.show_page(self.history_page)
-            self.refresh_history(task_id)
+            self.open_saved_attempt(task_id, latest["number"])
             return
         self.show_page(self.history_page)
         self.refresh_history(task_id)
@@ -750,6 +752,9 @@ class AstralWindow:
         attempt_scroll.grid(row=0, column=1, sticky="ns")
         self.attempts.configure(yscrollcommand=attempt_scroll.set)
         self.attempts.bind("<<TreeviewSelect>>", self.attempt_selected)
+        # Tk computes the one-row viewport only after the compact timeline is mapped.
+        self.attempts.bind("<Configure>", self.reveal_selected_attempt)
+        self.attempts.bind("<Map>", self.reveal_selected_attempt)
         self.retry_bar = ttk.Frame(panel)
         self.retry_bar.grid(row=2, column=0, sticky="ew", pady=(0, 5))
         self.retry_bar.columnconfigure(1, weight=1)
@@ -1008,6 +1013,9 @@ class AstralWindow:
 
     def start_worker(self, status, operation, *args, spawn_scope=None):
         self.active = True
+        self.feedback_worker_task = args[0] if operation in (self.run_feedback, self.run_handoff) else None
+        self.objective_target = ((self.project.get(), self.spawn_context, args[1])
+                                 if operation == self.run_objective else None)
         self.spawn_worker_scope = spawn_scope
         self.follow_worker = operation == self.run_objective
         self.pause_production.clear()
@@ -1061,7 +1069,8 @@ class AstralWindow:
         context = self.spawn_context if use_spawn or not project else None
         if use_spawn and (WORLD.search(request) or context):
             project = None
-        self.start_worker("Starting objective…", self.run_objective, project, request, images, context, references)
+        self.start_worker("Starting objective…", self.run_objective, project, request, images, context, references,
+                          self.pending_objective)
 
     def attach_images(self):
         if self.active:
@@ -1182,7 +1191,12 @@ class AstralWindow:
 
     def copy_reference_image(self):
         if len(self.savi_images) > 1:
+            origin = self.savi_origin
             self.show_page(self.spawn_page)
+            if origin:
+                history = get_task(self.app_root, origin["task_id"])
+                if history:
+                    self.spawn_page.show_handoff(origin, history.task["prompt"])
         elif self.savi_images:
             path = Path(self.savi_images[0])
             self.copy_image_in_background(path, f"Copied {path.name} as an image.")
@@ -1249,6 +1263,12 @@ class AstralWindow:
             return
         if self.spawn_context != world:
             self.pending_objective = None
+            if self.savi_brief_world and self.savi_brief_world != world:
+                self.savi_brief = ""
+                self.savi_origin = None
+                self.savi_images = ()
+                self.copy_brief.pack_forget()
+                self.copy_references.pack_forget()
         self.spawn_context = world
         self.spawn_page.world.set(world)
         self.spawn_status.set(f"Active Spawn world: {world}")
@@ -1263,14 +1283,14 @@ class AstralWindow:
         else:
             self.events.put(("stage", message))
 
-    def run_objective(self, project, request, images=(), context=None, references=()):
+    def run_objective(self, project, request, images=(), context=None, references=(), pending=None):
         def started(task_id):
             self.events.put(("new_objective", images))
             self.started(task_id)
 
         task_id = converse(self.app_root, project, request, self.objective_runner,
                             notify=self.stage_update,
-                            task_id=self.pending_objective, connection_context=context, images=images,
+                            task_id=pending, connection_context=context, images=images,
                             on_started=started, savi_writer=self.savi_writer, references=references)
         if self.inline_reply:
             return self.inline_reply
@@ -1359,6 +1379,9 @@ class AstralWindow:
                     self.copy_brief.pack_forget()
                     self.copy_references.pack_forget()
                 elif event == "savi_brief":
+                    if self.objective_target and self.objective_target[:2] != (self.project.get(), self.spawn_context):
+                        continue
+                    self.savi_origin = value
                     self.savi_brief = value["final_answer"]
                     self.savi_brief_world = value["savi_world"]
                     self.savi_brief_feedback = value["user_feedback"]
@@ -1403,6 +1426,9 @@ class AstralWindow:
                     if self.current_page == self.spawn_page:
                         self.spawn_page.refresh()
                 elif event == "clarification":
+                    if self.objective_target and self.objective_target != (
+                            self.project.get(), self.spawn_context, self.objective_input.get("1.0", "end-1c")):
+                        continue
                     self.pending_objective = value or None
                     if value:
                         self.objective_input.delete("1.0", "end")
@@ -1431,7 +1457,8 @@ class AstralWindow:
                                 self.set_spawn_result(value)
                             else:
                                 self.status.set(value)
-                        if self.current_page == self.history_page:
+                        if (self.current_page == self.history_page and self.feedback_worker_task
+                                and self.feedback_worker_task == self.feedback_task):
                             self.feedback_info.set(value)
                     elif event == "error":
                         self.refresh_history(keep_selection=True)
@@ -1656,6 +1683,11 @@ class AstralWindow:
         selected = self.tasks.selection()
         if selected and (self.history is None or self.history.task["task_id"] != selected[0]):
             self.load_task(selected[0])
+
+    def reveal_selected_attempt(self, _event=None):
+        selected = self.attempts.selection()
+        if selected:
+            self.attempts.see(selected[0])
 
     def attempt_selected(self, _event=None):
         selected = self.attempts.selection()

@@ -246,7 +246,9 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     if handoff_return and barrier:
         notify(Information(barrier))
         return task_id
-    documents = documents or latest["reference_context"] or ""
+    # Local verification and sign-off rows need not carry a duplicate document.
+    documents = documents or next((row["reference_context"] for row in reversed(history.attempts)
+                                   if row["reference_context"]), "")
     if revise or ((latest["objective_stage"] == "Savi handoff" or waiting) and not handoff_return
             and not question and not delegated_split(feedback)
             and correction.mode != "read_only" and not (

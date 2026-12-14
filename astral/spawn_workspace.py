@@ -12,6 +12,9 @@ from .edit import DIFF_FLAGS, EditError, git, status
 from .spawn import CREDENTIAL, PROVIDERS, WORLD, OfficialClient, SpawnError, connection, spawn_directory
 
 
+NO_PUSH = re.compile(r"\b(?:(?:don't|do not|never|no|without|avoid) (?:a )?(?:push|deploy)\w*|local[- ]only)\b", re.I)
+
+
 # Git invokes this helper for the authenticated operation. It answers the credential protocol
 # from the assigned provider's token file and never stores credentials in Git.
 CREDENTIAL_HELPER = r"""!f() {
