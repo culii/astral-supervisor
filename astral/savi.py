@@ -529,6 +529,9 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if enforce_phases or phases not in (None, []) or (len(prompts) > 1 and "phases" in data):
                         validate_phase_order(phases, prompts, dev_snapshot,
                                              recover_unverified=recover_first or revision == 1)
+                        excluded = readable_reference(prompts[0], exclusions)
+                        if excluded:
+                            raise ValueError(f"Prompt 1 must omit '{excluded}' from dev checks too.")
                     stage_reason = data.get("stage_reason")
                     reason_given = isinstance(stage_reason, str) and bool(stage_reason.strip()) and len(stage_reason) <= 800
                     earlier_builds = set()

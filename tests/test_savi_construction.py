@@ -60,6 +60,26 @@ class ConstructionBriefTests(unittest.TestCase):
         self.baseline.return_value = DevRef(WORLD, "Codex", "@@fixture", revision)
         return revision
 
+    def test_tight_budget_conditions_missing_specialist_check_in_one_call(self):
+        feature = "starter_specialist_combat_interactions"
+        text = "Tune specialist combat. If the runner exists, test its speed."
+
+        def writer(root, prompt, output, timeout, **kwargs):
+            return reply(output, [step(text, requires=[feature], check_in_dev=[feature, "runner"])])
+
+        budget = ExecutionBudget("standard", 35, 15, True)
+        with patch.object(ExecutionBudget, "for_scope", return_value=budget):
+            task = get_task(self.app, self.record("Tune specialist combat", writer))
+        saved = task.attempts[-1]
+        self.assertEqual(saved["model_calls"], 1)
+        self.assertEqual(saved["outcome"], "handoff_recommended")
+        self.assertIn('check if dev contains the following features: "starter specialist combat interactions"',
+                      saved["final_answer"])
+        self.assertIn(text, saved["final_answer"])
+        self.assertEqual(saved["final_answer"].count("runner"), 1)
+        self.assertNotIn(feature, saved["final_answer"])
+        self.assertIn(feature, task.plan.current.handoff.prompts[0]["check_in_dev"])
+
     def test_tight_budget_preserves_validation_error_and_stop_reason(self):
         def writer(root, prompt, output, timeout, **kwargs):
             return reply(output, [])

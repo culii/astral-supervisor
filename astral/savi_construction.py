@@ -139,11 +139,10 @@ def validate_phase_order(phases, prompts, snapshot, *, recover_unverified=False)
         if not recover_unverified:
             raise ValueError(problem)
         _condition_unverified(phases, plans, prompts, unverified, problem)
-        # Recheck the rewritten draft with all normal dependency and size limits.
-        return validate_phase_order(phases, prompts, snapshot)
 
     available = set()
     named = set()
+    rewritten = bool(failures)
     for index, (phase, prompt) in enumerate(zip(plans, prompts), 1):
         provides, requires, existing, conditional = (phase[key] for key in PHASE_FIELDS[:4])
         later = set().union(*(item["provides"] for item in plans[index:])) - available - provides
@@ -158,11 +157,18 @@ def validate_phase_order(phases, prompts, snapshot, *, recover_unverified=False)
         if early:
             raise ValueError(f"Prompt {index} mentions '{early}' before it is built. "
                              "Keep that feature and its checks in the build prompt or later.")
-        for feature in conditional - available:
+        needs_guard = set()
+        for feature in sorted(conditional - available):
             clauses = [line for line in re.split(r"[.!?;\n]+", prompt) if readable_reference(line, {feature})]
             if not clauses or not any(re.search(r"\b(?:if|unless|only after|once confirmed)\b", line, re.I)
                                       for line in clauses):
-                raise ValueError(f"Prompt {index}: explicitly condition work on finding '{feature}' in dev.")
+                problem = f"Prompt {index}: explicitly condition work on finding '{feature}' in dev."
+                if not recover_unverified:
+                    raise ValueError(problem)
+                needs_guard.add(feature)
+        if needs_guard:
+            prompts[index - 1] = _guard_prompt(prompt, needs_guard, problem)
+            rewritten = True
         for feature in sorted(provides - available):
             for step in STEPS.split(prompt):
                 if not readable_reference(step, {feature}):
@@ -174,6 +180,23 @@ def validate_phase_order(phases, prompts, snapshot, *, recover_unverified=False)
                     break
         available.update(provides | existing)
         named.update(phase["object_names"])
+    if rewritten:
+        validate_phase_order(phases, prompts, snapshot)
+
+
+def _guard_prompt(prompt, features, problem):
+    labels = []
+    for feature in sorted(features):
+        label = re.sub(r"[_-]+", " ", feature).strip()
+        if not re.fullmatch(r"[a-z0-9]+(?: [a-z0-9]+){0,11}", label) or CREDENTIAL.search(feature):
+            raise ValueError(problem)
+        labels.append(f'"{label}"')
+    guard = (f"First check if dev contains the following features: {', '.join(labels)}. "
+             "If any are missing, pause the steps that depend on them and report what is missing. "
+             "Only use features confirmed in dev.\n\n")
+    if len(guard) + len(prompt) > 6000 or INTERNAL_WORK.search(guard):
+        raise ValueError(problem)
+    return guard + prompt
 
 
 def _condition_unverified(phases, plans, prompts, unverified, problem):
@@ -187,13 +210,10 @@ def _condition_unverified(phases, plans, prompts, unverified, problem):
         for name in affected:
             if not re.fullmatch(r"[\w-]+(?: [\w-]+){0,5}", name) or not readable_reference(prompts[i], {name}):
                 raise ValueError(problem)
-        names = ", ".join(sorted(affected))
-        guard = (f"First check if dev contains the following features: {names}. If any are missing, pause the steps "
-                 "that depend on them and report what is missing. Only use features confirmed in dev.\n\n")
-        if len(guard) + len(prompts[i]) > 6000:
-            raise ValueError(problem)
-        prompts[i] = guard + prompts[i]
-        phase["verified_existing"] = sorted(fields["verified_existing"] - affected)
-        phase["check_in_dev"] = sorted(fields["check_in_dev"] | affected)
+        prompts[i] = _guard_prompt(prompts[i], affected, problem)
+        fields["verified_existing"].difference_update(affected)
+        fields["check_in_dev"].update(affected)
+        phase["verified_existing"] = sorted(fields["verified_existing"])
+        phase["check_in_dev"] = sorted(fields["check_in_dev"])
         for name in affected:
             phase.get("existing_evidence", {}).pop(name, None)
