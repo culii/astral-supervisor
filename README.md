@@ -302,6 +302,12 @@ python -m unittest discover -s tests -p "test_creator_journeys.py" -v
 
 </details>
 
+## Model-call history
+
+`astral.call_history.list_model_calls(workspace, task_id=None, attempt_number=None)` returns one row per Astral provider dispatch, ordered by call ID. Each row includes execution and validation outcomes, the owning attempt outcome, the latest task outcome and the current plan state. The task fields can change when a later attempt runs or the creator signs off.
+
+The ledger starts collecting on upgrade. Existing Usage reports continue to read the attempt aggregates. Count usage from one source to avoid counting a dispatch twice. Missing observations are SQL `NULL`. Token fields preserve the provider-reported input count alongside comparable input, cache-read and uncached counts where the provider supplies enough detail. Allowance fields are timestamped Codex snapshots taken from existing quota checks, in percent remaining, with reset times in Unix seconds.
+
 ## Troubleshooting
 
 | Symptom | First thing to check |

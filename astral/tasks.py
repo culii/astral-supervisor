@@ -19,6 +19,7 @@ from .codex_catalog import available_models
 from .effort import configured_effort, effort_reason
 from .preferences import load_behavior
 from .budget import ExecutionBudget, reserve_call
+from .call_history import CallContext, ModelCall
 from .quota import current_quota
 from .storage import TaskHistory, connect, read_history, workspace_operation
 
@@ -222,7 +223,7 @@ def execute_attempt(
             f"after the edit: {target.line!r}. Leave the change in the working tree "
             "and reply with a brief summary."
         )
-    result = None
+    result = call = None
     answer = None
     missing_diagnostic = "Codex did not write a final answer."
     try:
@@ -240,8 +241,13 @@ def execute_attempt(
                 budget = ExecutionBudget.for_scope("Edit", request, quota, files=3 if desired_effort == "high" else 0,
                                                    conserve=behavior.conserve_usage)
                 problem = reserve_call(connection, task_id, number, "cli", "CLI work", budget, prompt)
-                result = (ProcessResult(1, tool_failure=problem) if problem else
-                          runner(workspace, prompt, last_message, timeout, **kwargs))
+                if problem:
+                    result = ProcessResult(1, tool_failure=problem)
+                else:
+                    context = CallContext(connection, task_id, number, "cli", budget.tier)
+                    call = ModelCall(context, "cli_edit" if target else "smoke_check",
+                                     recovery=number > 1, quota=quota)
+                    result = call.run(runner, workspace, prompt, last_message, timeout, **kwargs)
             try:
                 answer = last_message.read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -314,6 +320,15 @@ def execute_attempt(
                 diagnostic = checked.diagnostic
             else:
                 diagnostic += f" {checked.diagnostic}"
+    if call:
+        if outcome == "success":
+            call.validate("passed")
+        elif outcome == "interrupted":
+            call.validate("interrupted", "interrupted")
+        elif outcome == "cleanup_failure":
+            call.validate("not_run", "output_cleanup_failed")
+        else:
+            call.validate("failed", outcome)
     if outcome == "success" and base and NO_PUSH.search(request.replace("’", "'")):
         diagnostic += " Local-only request. No dev deployment attempted."
     elif outcome == "success" and base and target:

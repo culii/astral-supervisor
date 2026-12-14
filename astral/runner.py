@@ -20,6 +20,10 @@ class ProcessResult:
     actual_model: str | None = None
     model_rejected: bool = False
     tool_failure: str | None = None
+    actual_effort: str | None = None
+    dispatch_failed: bool = False
+    prompt_chars: int | None = None
+    observed_usage: dict[str, int] | None = None
 
 
 def resolve_codex() -> str:
@@ -105,9 +109,18 @@ def explicit_tool_failure(detail: object) -> str | None:
 
 
 def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | None]:
+    return _read_events(stdout)[:4]
+
+
+def reported_effort(value):
+    return value if value in ("minimal", "low", "medium", "high", "xhigh") else None
+
+
+def _read_events(stdout):
     fields = (
         "input_tokens",
         "cached_input_tokens",
+        "uncached_input_tokens",
         "cache_write_input_tokens",
         "output_tokens",
         "reasoning_output_tokens",
@@ -115,6 +128,7 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | 
     )
     usage = None
     actual_model = None
+    actual_effort = None
     rejected = False
     tool_failure = None
     for line in stdout:
@@ -126,6 +140,7 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | 
             continue
         event_type = event.get("type")
         if event_type in ("thread.started", "turn.started", "turn.completed"):
+            actual_effort = reported_effort(event.get("reasoning_effort", event.get("effort"))) or actual_effort
             reported = event.get("actual_model", event.get("model"))
             if reported is not None:
                 try:
@@ -162,10 +177,14 @@ def read_events(stdout) -> tuple[dict[str, int] | None, str | None, bool, str | 
             }
             if numeric_counts:
                 usage = numeric_counts
-    return usage, actual_model, rejected, tool_failure
+    return usage, actual_model, rejected, tool_failure, actual_effort
 
 
 def session_model(stdout, home=None):
+    return session_metadata(stdout, home)[0]
+
+
+def session_metadata(stdout, home=None):
     """Read model metadata only for the thread started by this subprocess.
 
     Some Codex exec versions omit the model in JSON completion events but
@@ -182,27 +201,30 @@ def session_model(stdout, home=None):
         except (ValueError, RecursionError):
             continue
     if len(threads) != 1:
-        return None
+        return None, None
     root = Path(home or os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
     try:
         paths = list(root.glob(f"*/*/*/*{next(iter(threads))}.jsonl"))
         if len(paths) != 1:
-            return None
+            return None, None
         with paths[0].open("r", encoding="utf-8") as stream:
             lines = stream.read(4 * 1024 * 1024).splitlines()
         reported = None
+        effort = None
         for line in lines:
             try:
                 event = json.loads(line)
                 if isinstance(event, dict) and event.get("type") == "turn_context":
                     payload = event.get("payload")
-                    if isinstance(payload, dict) and payload.get("model") is not None:
-                        reported = model_id(payload["model"])
+                    if isinstance(payload, dict):
+                        if payload.get("model") is not None:
+                            reported = model_id(payload["model"])
+                        effort = reported_effort(payload.get("reasoning_effort", payload.get("effort"))) or effort
             except (ValueError, RecursionError):
                 continue
-        return reported
+        return reported, effort
     except (OSError, ValueError):
-        return None
+        return None, None
 
 
 def run_codex(
@@ -260,10 +282,13 @@ def run_codex(
                 raise
 
         stdout.seek(0)
-        usage, actual_model, rejected, tool_failure = read_events(stdout)
-        if actual_model is None:
+        usage, actual_model, rejected, tool_failure, actual_effort = _read_events(stdout)
+        if actual_model is None or actual_effort is None:
             stdout.seek(0)
-            actual_model = session_model(stdout)
+            session_reported, session_effort = session_metadata(stdout)
+            if session_reported in (None, actual_model) or actual_model is None:
+                actual_effort = actual_effort or session_effort
+            actual_model = actual_model or session_reported
         check_model_error = process.returncode != 0 and not timed_out
         stderr.seek(0)
         for line in stderr:
@@ -273,4 +298,5 @@ def run_codex(
                 rejected = MODEL_REJECTION.search(detail) is not None
             if tool_failure and (rejected or not check_model_error):
                 break
-        return ProcessResult(process.returncode, timed_out, usage, actual_model, rejected, tool_failure)
+        return ProcessResult(process.returncode, timed_out, usage, actual_model, rejected, tool_failure,
+                             actual_effort=actual_effort)

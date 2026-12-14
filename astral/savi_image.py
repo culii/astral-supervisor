@@ -10,6 +10,7 @@ import zlib
 
 from .codex_catalog import available_models, cached_models
 from .budget import ExecutionBudget
+from .call_history import ModelCall
 from .effort import configured_effort, effort_reason
 from .models import pick_model
 from .quota import current_quota
@@ -28,7 +29,8 @@ class ImageResult:
         return self.success
 
 
-def generate_reference(path, prompt, *, images=(), runner=None, before_call=None, behavior=None):
+def generate_reference(path, prompt, *, images=(), runner=None, before_call=None, behavior=None,
+                       call_context=None):
     runner = runner or run_codex
     behavior = behavior or Behavior()
     model = pick_model(available_models() if runner is run_codex else cached_models(), "visual")
@@ -36,7 +38,9 @@ def generate_reference(path, prompt, *, images=(), runner=None, before_call=None
     if ExecutionBudget.for_scope("Savi image", prompt, quota).exhausted:
         return ImageResult(False, "Codex reports that ordinary subscription usage is unavailable.")
     effort = configured_effort(model, "low", quota, behavior) if runner is run_codex else None
-    result = None
+    result = call = None
+    validated = False
+    failure = "invalid_image"
     try:
         path = Path(path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,9 +61,14 @@ def generate_reference(path, prompt, *, images=(), runner=None, before_call=None
             )
             if before_call and (problem := before_call(instruction)):
                 return ImageResult(False, problem)
-            result = runner(workspace, instruction, answer, 600, sandbox="read-only", model=model,
-                            **({"images": images} if images else {}),
-                            **({"effort": effort} if effort else {}))
+            call = ModelCall(call_context, "savi_reference_image", quota=quota) if call_context else None
+            options = {"sandbox": "read-only", "model": model}
+            if images:
+                options["images"] = images
+            if effort:
+                options["effort"] = effort
+            result = (call.run(runner, workspace, instruction, answer, 600, **options) if call
+                      else runner(workspace, instruction, answer, 600, **options))
             if result.timed_out:
                 return ImageResult(False, "Signed-in Codex image generation reached its 10-minute timeout.",
                                    result.actual_model, result.usage)
@@ -80,10 +89,19 @@ def generate_reference(path, prompt, *, images=(), runner=None, before_call=None
             png = source.read_bytes()
         if not png.startswith(b"\x89PNG\r\n\x1a\n"):
             return ImageResult(False, "Codex returned an invalid PNG image.")
+        failure = "image_save_failed"
         path.write_bytes(png)
+        validated = True
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return ImageResult(False, "Could not retrieve a PNG from signed-in Codex image generation.",
                            result.actual_model if result else None, result.usage if result else None)
+    except (KeyboardInterrupt, SystemExit):
+        if call:
+            call.validate("interrupted", "interrupted")
+        raise
+    finally:
+        if call:
+            call.validate("passed" if validated else "failed", None if validated else failure)
     note = effort_reason(effort, preference=behavior.effort) if runner is run_codex else ""
     return ImageResult(True, "Reference image generated through signed-in Codex." + note,
                        result.actual_model, result.usage)

@@ -74,7 +74,8 @@ def run_claude(workspace, prompt, output, timeout, *, sandbox, model):
         raise ValueError("Claude Code is configured for supervision only.")
     executable = shutil.which("claude.exe" if os.name == "nt" else "claude")
     if not executable:
-        return ProcessResult(1, tool_failure="Install and sign in to the native Claude Code CLI to use this supervisor.")
+        return ProcessResult(1, tool_failure="Install and sign in to the native Claude Code CLI to use this supervisor.",
+                             dispatch_failed=True)
     flags = [
         executable, "--print", "--output-format", "json", "--model", model_id(model),
         "--safe-mode", "--restricted", "--tools", "", "--disallowedTools", "*",
@@ -89,26 +90,29 @@ def run_claude(workspace, prompt, output, timeout, *, sandbox, model):
         result = subprocess.run(flags, input=content, capture_output=True, encoding="utf-8",
                                 errors="replace", timeout=timeout, cwd=output.parent, env=env)
     except subprocess.TimeoutExpired:
-        return ProcessResult(1, timed_out=True)
+        return ProcessResult(1, timed_out=True, prompt_chars=len(content))
     except OSError:
-        return ProcessResult(1, tool_failure="Could not start the Claude Code supervisor.")
+        return ProcessResult(1, tool_failure="Could not start the Claude Code supervisor.",
+                             dispatch_failed=True, prompt_chars=len(content))
     try:
         data = json.loads(result.stdout)
-        if result.returncode or data.get("is_error") or not isinstance(data.get("result"), str):
-            raise ValueError
-    except (ValueError, AttributeError):
-        return ProcessResult(result.returncode or 1, tool_failure="Claude Code did not complete the supervisor stage. Check its sign-in and model access.")
-    output.write_text(CREDENTIAL.sub("[redacted]", data["result"]), encoding="utf-8")
-    counts = data.get("usage")
+    except ValueError:
+        data = None
+    counts = data.get("usage") if isinstance(data, dict) else None
     usage = None
     if isinstance(counts, dict):
         fields = {"input_tokens": "input_tokens", "output_tokens": "output_tokens",
                   "cache_read_input_tokens": "cached_input_tokens", "cache_creation_input_tokens": "cache_write_input_tokens"}
         usage = {target: counts[key] for key, target in fields.items()
                  if type(counts.get(key)) is int and counts[key] >= 0} or None
+    if (result.returncode or not isinstance(data, dict) or data.get("is_error")
+            or not isinstance(data.get("result"), str)):
+        return ProcessResult(result.returncode or 1, tool_failure="Claude Code did not complete the supervisor stage. Check its sign-in and model access.",
+                             prompt_chars=len(content), observed_usage=usage)
+    output.write_text(CREDENTIAL.sub("[redacted]", data["result"]), encoding="utf-8")
     models = data.get("modelUsage")
     actual = model_id(next(iter(models))) if isinstance(models, dict) and len(models) == 1 else None
-    return ProcessResult(0, usage=usage, actual_model=actual)
+    return ProcessResult(0, usage=usage, actual_model=actual, prompt_chars=len(content))
 
 
 PROVIDERS = {

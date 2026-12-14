@@ -84,7 +84,7 @@ class SaviAssetTests(unittest.TestCase):
                 output.write_text(json.dumps(response), encoding="utf-8")
                 return ProcessResult(0)
 
-            def generate(path, prompt, *, images=()):
+            def generate(path, prompt, *, images=(), **_):
                 if feedback in prompt:
                     self.assertEqual(images, (screenshot.resolve(),))
                 write_flower_reference(path)
@@ -118,7 +118,7 @@ class SaviAssetTests(unittest.TestCase):
             }))
             return ProcessResult(0)
 
-        def generate(path, prompt):
+        def generate(path, prompt, **_):
             write_flower_reference(path)
             return True
 
@@ -151,7 +151,7 @@ class SaviAssetTests(unittest.TestCase):
                                       "purpose": "Preserve M-01's existing eyes and palette."}],
                 }))
                 return ProcessResult(0)
-            def generate(path, prompt, *, images):
+            def generate(path, prompt, *, images, **_):
                 self.assertEqual(images, (screenshot.resolve(),))
                 write_flower_reference(path)
                 return True

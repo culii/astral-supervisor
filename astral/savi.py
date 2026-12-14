@@ -12,6 +12,7 @@ import tempfile
 from uuid import uuid4
 
 from .budget import ExecutionBudget, reserve_call
+from .call_history import CallContext, ModelCall
 from .execution_context import BACKGROUND_LIMIT, clipped
 from .models import ModelSelection
 from .settings import load_configuration
@@ -324,7 +325,8 @@ def first_prompt_exclusions(feedback):
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
                   prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False,
                   effort=None, refresh_visuals=False, generated_inputs=(), before_call=None,
-                  required_checks=(), plan_context=None, previous_draft=None, recover_first=False):
+                  required_checks=(), plan_context=None, previous_draft=None, recover_first=False,
+                  call_context=None, quota=None, recovery=False):
     exclusions = first_prompt_exclusions(feedback)
     focused = focused_brief(design_notes(documents) + request + (feedback or "")) and not exclusions
     requires_later_prompt = bool(readable_reference(request, exclusions))
@@ -459,7 +461,7 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
            "Use a checkpoint defined by the work completed in prompt 1. Keep excluded work and its checks in later prompts."
            if exclusions else "")
     )
-    result = None
+    result = call = None
     usage = {}
     try:
         with tempfile.TemporaryDirectory(prefix="astral-savi-") as directory:
@@ -473,9 +475,14 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                         detail = CREDENTIAL.sub("[redacted]", validation_error)
                         problem = f"Codex draft validation failed. {detail}\n{problem}"
                     return None, replace(result, tool_failure=problem) if result else ProcessResult(1, tool_failure=problem)
-                result = writer(dev_snapshot[0] if dev_snapshot else app, prompt, answer, 300, sandbox="read-only", model=model,
-                                images=input_paths,
-                                **({"effort": effort} if effort else {}))
+                call = (ModelCall(call_context, "savi_brief", recovery=recovery or bool(revision), quota=quota)
+                        if call_context else None)
+                options = {"sandbox": "read-only", "model": model, "images": input_paths}
+                if effort:
+                    options["effort"] = effort
+                workspace = dev_snapshot[0] if dev_snapshot else app
+                result = (call.run(writer, workspace, prompt, answer, 300, **options)
+                          if call else writer(workspace, prompt, answer, 300, **options))
                 for name, count in (result.usage or {}).items():
                     usage[name] = usage.get(name, 0) + count
                 result = replace(result, usage=usage or None)
@@ -553,6 +560,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                 except ValueError as error:
                     validation_error = str(error)
                 if validation_error:
+                    if call:
+                        call.validate("failed", "invalid_brief")
                     if revision == 0:
                         prompt = (original_prompt + "\n\nCorrect this validation problem: " + validation_error
                                   + "\nReturn the complete valid JSON response again, preserving the requested work. "
@@ -574,10 +583,14 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                 phase_records = _assignments(phases, len(prompts))
                 if len(prompts) > 1 and reason_given:
                     phase_records[0]["stage_reason"] = CREDENTIAL.sub("[redacted]", stage_reason.strip()[:800])
+                if call:
+                    call.validate("passed")
                 return ([CREDENTIAL.sub("[redacted]", item.strip()) for item in prompts],
                         data.get("image_prompts"), data.get("references"), data.get("lock_in"),
                         data.get("input_images"), phase_records), result
-    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+    except (KeyError, OSError, TypeError, ValueError, RecursionError) as error:
+        if call:
+            call.validate("failed", "missing_result" if isinstance(error, FileNotFoundError) else "invalid_brief")
         return None, result
 
 
@@ -760,6 +773,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     documents = unique_documents(documents or reference_context(references))
     prior_assignments = []
     previous_draft = None
+    recovery = False
     baseline = brief_baseline(app, project, world)
     with closing(connect(app, create=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -782,6 +796,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             if continuation_attempt is not None and latest["number"] != continuation_attempt:
                 raise ValueError("This task has a newer attempt. Refresh it before revising.")
             number = latest["number"] + 1
+            recovery = latest["outcome"] in ("blocked", "brief_failed")
             if inherit_image_assignments:
                 previous = db.execute("""SELECT number,final_answer,savi_attachments FROM attempts WHERE task_id=?
                      AND objective_stage='Savi handoff' AND outcome='handoff_recommended' ORDER BY number DESC LIMIT 1""",
@@ -825,6 +840,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     if report_zero:
         save_lock_in_balance(app, creator, 0, source=balance.source)
 
+    call_context = CallContext(Path(app), task_id, number, plan.current.phase_id, budget.tier)
+
     def reserve(prompt, retry=False):
         with closing(connect(app)) as ledger:
             return reserve_call(ledger, task_id, number, plan.current.phase_id, "Savi handoff", budget, prompt,
@@ -855,6 +872,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                                         enforce_phases=writer is run_codex,
                                         effort=effort, refresh_visuals=refresh_visuals, generated_inputs=generated_inputs,
                                         before_call=reserve, previous_draft=previous_draft, recover_first=budget.tight,
+                                        call_context=call_context, quota=quota, recovery=recovery,
                                         plan_context=construction_context(plan),
                                         required_checks=[check for phase in plan.phases
                                                          if phase.kind == "playtest" and phase.status == "pending"
@@ -909,6 +927,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                 continue
             notify(f"Generating Savi reference {index} through signed-in Codex…")
             options = {"images": visual_inputs} if visual_inputs else {}
+            options["call_context"] = call_context
             if writer is run_codex:
                 options["before_call"] = reserve
                 options["behavior"] = behavior

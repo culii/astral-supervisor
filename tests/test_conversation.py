@@ -107,7 +107,7 @@ class ConversationTests(unittest.TestCase):
                 output.write_text(json.dumps({"prompts": ["Build the scene"], "image_prompts": [
                     {"prompt": "A garden scene", "prompt_numbers": [1], "purpose": "place the garden path."}]}))
                 return ProcessResult(0)
-            def generate(path, prompt):
+            def generate(path, prompt, **_):
                 write_flower_reference(path)
                 return True
             with patch("astral.savi.generate_reference", side_effect=generate):

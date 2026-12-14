@@ -12,6 +12,7 @@ from uuid import uuid4
 from .edit import DIFF_FLAGS, git, git_paths, head_tree, prepare_edit, replace_file_text, status, target_file, verify_edit
 from .models import ModelSelection
 from .budget import ExecutionBudget, reserve_call
+from .call_history import CallContext, ModelCall
 from .execution_context import BACKGROUND_LIMIT, changed_paths, clean_tree, clipped, inspection_key, tracked_file
 from .runner import run_codex
 from .codex_catalog import available_models
@@ -557,7 +558,8 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
             notify(f"{stage} · Local\n{selection.reason}" if local else
                    f"{stage} · {selection.label} · up to {timeout // 60} min\n{selection.reason}")
             checks = [workspace_evidence] if workspace_evidence else []
-            diff = final = result = next_stage = None
+            diff = final = result = next_stage = call = None
+            validation_failure = None
             findings = ""
             planning_error = ""
             outcome = "needs_review"
@@ -768,9 +770,24 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         if problem:
                             outcome = "blocked"
                             raise ValueError(problem)
-                        result = stage_runner(workspace, prompt, output, timeout, model=model,
-                                              sandbox="workspace-write" if stage == "Edit" else "read-only",
-                                              **attachments, **effort_options)
+                        category = {"Inspect": "inspection", "Edit": "implementation",
+                                    "Answer": "answer", "Review": "review"}[stage]
+                        if stage == "Inspect" and (handoff_return or after_build):
+                            category = "savi_verification"
+                        elif stage == "Inspect" and mission:
+                            category = "production_inspection"
+                        elif stage == "Inspect" and work_route.action == "verify":
+                            category = "verification"
+                        elif stage == "Edit" and phase.kind == "integrate":
+                            category = "savi_integration"
+                        recovery = (stage == "Inspect" and bool(repair or focus)) or (
+                            number == first and bool(resume or reattempt) and prior_outcome in ("blocked", "needs_review"))
+                        context = CallContext(db, task_id, number, phase.phase_id, budget.tier)
+                        call = ModelCall(context, category, provider=provider, recovery=recovery, quota=quota)
+                        validation_failure = "invalid_output"
+                        result = call.run(stage_runner, workspace, prompt, output, timeout, model=model,
+                                          sandbox="workspace-write" if stage == "Edit" else "read-only",
+                                          **attachments, **effort_options)
                         final = output.read_text(encoding="utf-8") if output.exists() else None
                 if result and (result.tool_failure or result.exit_code or result.timed_out or result.model_rejected):
                     outcome = "blocked"
@@ -790,7 +807,10 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     checked = verify_multi_edit(multi_target) if multi_target else verify_edit(target)
                     diff = checked.diff
                 if result and active_provider is PROVIDERS["codex"] and model and result.actual_model and model != result.actual_model:
+                    validation_failure = "model_mismatch"
                     raise ValueError("Codex reported a different model from the requested route.")
+                if not final or not final.strip():
+                    validation_failure = "missing_result"
                 data = json.loads(final or "")
                 if not isinstance(data, dict) or not isinstance(data.get("findings"), str) or not data["findings"].strip():
                     raise ValueError("Worker findings require review.")
@@ -814,6 +834,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     question = None
                 if data.get("blocker") or data.get("blocked"):
                     outcome = "blocked"
+                    validation_failure = "worker_blocked"
                     raise ValueError(str(data.get("blocker") or findings)[:1000])
                 if (mission and stage == "Inspect" and not behavior.automatic_workers
                         and data.get("savi_followup")):
@@ -983,6 +1004,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                             checks.append(reason)
                             plan.current.evidence.append(Evidence(plan.version, number, "investigation", reason))
                         elif repair:
+                            validation_failure = "missing_plan"
                             outcome = "blocked"
                             checks.append("Production inspection inconclusive. Reply Continue to retry the saved pass."
                                           if mission else
@@ -999,6 +1021,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                                           "next concrete change or the required pass evidence. If blocked give "
                                           "the specific missing dependency.\n" + json.dumps([findings[:2000], planning_error]))
                             next_stage, reason = "Inspect", "Complete the missing bounded plan once, read-only."
+                            validation_failure = "missing_plan"
                             checks.append(reason)
                             plan.current.evidence.append(Evidence(plan.version, number, "planning_recovery", reason))
                     else:
@@ -1007,6 +1030,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         plan.current.evidence.append(Evidence(plan.version, number, "decision", question))
                         checks.append(question)
                 elif stage == "Edit":
+                    validation_failure = "verification_failed"
                     verified = "failed"
                     remaining_work = data["remaining_work"]
                     if (behavior.automatic_workers and (work_route.mode == "mixed" or handoff_return)
@@ -1106,6 +1130,15 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                               + json.dumps([planning_error, str(error)[:600], findings[:1500]]))
                     next_stage, reason = "Inspect", "Retry the invalid production proposal once before any edit."
                     plan.current.evidence.append(Evidence(plan.version, number, "planning_recovery", reason))
+            else:
+                if validation_failure != "missing_plan":
+                    validation_failure = None
+            if call:
+                if validation_failure:
+                    validation = "inconclusive" if validation_failure == "worker_blocked" else "failed"
+                    call.validate(validation, validation_failure)
+                else:
+                    call.validate("passed")
             if next_stage and number == last_stage:
                 next_stage = None
                 outcome = "needs_review"

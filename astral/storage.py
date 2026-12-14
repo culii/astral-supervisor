@@ -155,10 +155,42 @@ PLAN_SCHEMA = (
         phase_id TEXT NOT NULL, due REAL NOT NULL)""",
 )
 
+MODEL_CALL_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS model_calls (
+        call_id INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL,
+        execution_phase TEXT NOT NULL,
+        operation_category TEXT NOT NULL,
+        complexity TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        requested_model TEXT, actual_model TEXT,
+        requested_effort TEXT, actual_effort TEXT,
+        is_recovery INTEGER NOT NULL CHECK(is_recovery IN (0, 1)),
+        started_at TEXT NOT NULL, finished_at TEXT, duration_ms INTEGER,
+        prompt_chars INTEGER NOT NULL,
+        quota_checked_at TEXT, quota_stale INTEGER,
+        five_hour_remaining INTEGER, five_hour_resets_at INTEGER,
+        weekly_remaining INTEGER, weekly_resets_at INTEGER,
+        ordinary_usage_allowed INTEGER,
+        reported_input_tokens INTEGER, input_tokens INTEGER,
+        cached_input_tokens INTEGER, uncached_input_tokens INTEGER,
+        cache_write_input_tokens INTEGER, output_tokens INTEGER,
+        reasoning_tokens INTEGER, total_tokens INTEGER,
+        exit_code INTEGER, execution_outcome TEXT NOT NULL,
+        validation_outcome TEXT, failure_class TEXT, owner_pid INTEGER,
+        FOREIGN KEY(task_id, attempt_number) REFERENCES attempts(task_id, number))""",
+    """CREATE INDEX IF NOT EXISTS model_calls_attempt
+        ON model_calls(task_id, attempt_number, call_id)""",
+    """CREATE INDEX IF NOT EXISTS model_calls_pending
+        ON model_calls(owner_pid) WHERE owner_pid IS NOT NULL""",
+)
+
 
 def migrate(connection: sqlite3.Connection) -> None:
     if (set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection))
-            and connection.execute("SELECT 1 FROM sqlite_master WHERE name='savi_schedule'").fetchone()):
+            and connection.execute("""SELECT COUNT(*) FROM sqlite_master
+                WHERE type='table' AND name IN ('savi_schedule', 'model_calls')""").fetchone()[0] == 2):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -170,7 +202,7 @@ def migrate(connection: sqlite3.Connection) -> None:
                 if column not in columns:
                     kind = "INTEGER" if column in ("model_calls", "prompt_chars") else "TEXT"
                     connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} {kind}")
-        for statement in PLAN_SCHEMA:
+        for statement in (*PLAN_SCHEMA, *MODEL_CALL_SCHEMA):
             connection.execute(statement)
 
 

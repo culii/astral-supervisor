@@ -6,6 +6,7 @@ from functools import wraps
 import os
 
 from .plans import Evidence, read_plan, save_plan
+from .call_history import recover_model_calls
 from .storage import connect, workspace_operation
 from .tasks import utc_now
 
@@ -62,7 +63,7 @@ def _exited(pid):
 
 
 def recover_interrupted(app):
-    """Called on application startup. Ignore live attempts and every pre-plan task."""
+    """Reconcile abandoned calls and planned attempts at application startup."""
     return _recover(app, None)
 
 
@@ -73,6 +74,7 @@ def _recover(app, failed):
     recovered = []
     with closing(db), db:
         db.execute("BEGIN IMMEDIATE")
+        recover_model_calls(db, _exited, failed)
         claims = db.execute("""SELECT a.task_id,a.number,e.detail FROM attempts a JOIN phase_evidence e
                                ON e.task_id=a.task_id AND e.attempt=a.number
                                WHERE a.outcome='running' AND e.kind IN ('started','question')""").fetchall()

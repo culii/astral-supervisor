@@ -131,7 +131,7 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(tool_failure)
 
     def test_model_metadata_is_read_from_lifecycle_events_and_matching_session_only(self):
-        from astral.runner import session_model
+        from astral.runner import session_metadata, session_model
         events = io.BytesIO(b'{"type":"thread.started","model":"gpt-reported"}\n'
                             b'{"type":"item.completed","item":{"model":"invented"}}\n'
                             b'{"type":"turn.completed","usage":{"output_tokens":0}}\n')
@@ -142,9 +142,10 @@ class UsageTests(unittest.TestCase):
             session = home / "sessions/2026/12/07" / f"rollout-fixture-{identifier}.jsonl"
             session.parent.mkdir(parents=True)
             session.write_text('{"type":"response_item","payload":{"model":"fake","text":"private"}}\n'
-                               '{"type":"turn_context","payload":{"model":"gpt-session"}}\n')
+                               '{"type":"turn_context","payload":{"model":"gpt-session","effort":"low"}}\n')
             event = ('{"type":"thread.started","thread_id":"' + identifier + '"}\n').encode()
             self.assertEqual(session_model(io.BytesIO(event), home), "gpt-session")
+            self.assertEqual(session_metadata(io.BytesIO(event), home), ("gpt-session", "low"))
             self.assertIsNone(session_model(io.BytesIO(b'{"type":"thread.started","thread_id":"../secret"}\n'), home))
             self.assertIsNone(session_model(io.BytesIO(b'{}\n'), home))
             session.unlink()
