@@ -7,7 +7,7 @@ from unittest.mock import patch
 from astral.replay import continue_task
 from astral.runner import ProcessResult
 from astral.savi import PROMPT_SEPARATOR, handoff_image_paths, record_handoff
-from astral.savi_assets import image_assignment
+from astral.savi_assets import image_assignment, validate_assignments
 from astral.savi_image import ImageResult, write_flower_reference
 from astral.tasks import get_task
 
@@ -188,6 +188,33 @@ class SaviAssetTests(unittest.TestCase):
             self.assertEqual(saved["outcome"], "handoff_recommended")
             self.assertEqual(len(calls), 2)
             self.assertEqual(json.loads(saved["token_usage"])["output_tokens"], 14)
+
+    def test_single_prompt_recovers_stale_image_numbers_without_retry(self):
+        calls = []
+        def writer(root, prompt, output, timeout, **kwargs):
+            calls.append(prompt)
+            output.write_text(json.dumps({"prompts": ["Build the workshop."],
+                                          "image_prompts": [{"prompt": "Workshop", "purpose": "Guide layout.",
+                                                             "prompt_numbers": [4]}]}))
+            return ProcessResult(0)
+        with tempfile.TemporaryDirectory() as folder, patch("astral.savi.generate_reference", return_value=True):
+            app = Path(folder)
+            task = record_handoff(app, None, "Make a workshop", "Fixture", "@example/art",
+                                  lambda _: None, writer=writer)
+            saved = get_task(app, task).attempts[-1]
+            self.assertEqual(saved["outcome"], "handoff_recommended")
+            self.assertEqual(json.loads(saved["savi_attachments"])[0]["prompt_numbers"], [1])
+            self.assertEqual(len(calls), 1)
+
+    def test_multiple_prompts_preserve_destinations_and_reject_ambiguous_numbers(self):
+        plan = dict(prompt_numbers="2", purpose="Guide layout.")
+        data = {"references": [plan]}
+        validate_assignments(data, 2, 0)
+        self.assertEqual(plan["prompt_numbers"], [2])
+        for invalid in ([], [True], [0], [1, 3], None):
+            plan["prompt_numbers"] = invalid
+            with self.assertRaisesRegex(ValueError, "references entry 1.*1 to 2"):
+                validate_assignments(data, 2, 0)
 
     def test_unassigned_image_is_rejected_before_generation(self):
         def writer(root, prompt, output, timeout, **kwargs):
