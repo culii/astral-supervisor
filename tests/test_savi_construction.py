@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from astral.budget import ExecutionBudget
 from astral.edit import git
 from astral.objectives import objective
 from astral.recall import select_evidence
@@ -58,6 +59,34 @@ class ConstructionBriefTests(unittest.TestCase):
         revision = git(repo, "rev-parse", "HEAD").decode().strip()
         self.baseline.return_value = DevRef(WORLD, "Codex", "@@fixture", revision)
         return revision
+
+    def test_tight_budget_preserves_validation_error_and_stop_reason(self):
+        def writer(root, prompt, output, timeout, **kwargs):
+            return reply(output, [])
+
+        budget = ExecutionBudget("standard", 36, 15, True)
+        with patch.object(ExecutionBudget, "for_scope", return_value=budget):
+            task = get_task(self.app, self.record("Build the runner", writer))
+        saved = task.attempts[-1]
+        self.assertEqual(saved["model_calls"], 1)
+        for field in ("diagnostic", "final_answer"):
+            self.assertIn("prompts must contain", saved[field])
+            self.assertIn("allowance is too low", saved[field])
+
+    def test_tight_budget_recovers_runner_before_requesting_retry(self):
+        def writer(root, prompt, output, timeout, **kwargs):
+            return reply(output, [step("Tune the runner speed.", requires=["runner"],
+                                       verified_existing=["runner"],
+                                       existing_evidence={"runner": {"path": "scene.json", "anchor": "runner"}})])
+
+        budget = ExecutionBudget("standard", 36, 15, True)
+        with patch.object(ExecutionBudget, "for_scope", return_value=budget):
+            task = get_task(self.app, self.record("Tune the runner", writer))
+        saved = task.attempts[-1]
+        self.assertEqual(saved["model_calls"], 1)
+        self.assertEqual(saved["outcome"], "handoff_recommended")
+        self.assertIn("pause the steps", saved["final_answer"])
+        self.assertEqual(task.plan.current.handoff.prompts[0]["check_in_dev"], ["runner"])
 
     def test_repeated_unverified_runner_becomes_a_dev_check(self):
         calls = []

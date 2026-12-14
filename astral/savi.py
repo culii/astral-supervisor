@@ -324,7 +324,7 @@ def first_prompt_exclusions(feedback):
 def draft_handoff(writer, app, request, target, images, balance, model, documents="", conversation="", scope_guard="",
                   prior_assignments=(), *, feedback=None, dev_snapshot=None, enforce_phases=False,
                   effort=None, refresh_visuals=False, generated_inputs=(), before_call=None,
-                  required_checks=(), plan_context=None, previous_draft=None):
+                  required_checks=(), plan_context=None, previous_draft=None, recover_first=False):
     exclusions = first_prompt_exclusions(feedback)
     focused = focused_brief(design_notes(documents) + request + (feedback or "")) and not exclusions
     requires_later_prompt = bool(readable_reference(request, exclusions))
@@ -465,9 +465,13 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
         with tempfile.TemporaryDirectory(prefix="astral-savi-") as directory:
             answer = Path(directory) / "brief.json"
             original_prompt = prompt
+            validation_error = None
             for revision in range(2):
                 answer.unlink(missing_ok=True)
                 if before_call and (problem := before_call(prompt, bool(revision))):
+                    if validation_error:
+                        detail = CREDENTIAL.sub("[redacted]", validation_error)
+                        problem = f"Codex draft validation failed. {detail}\n{problem}"
                     return None, replace(result, tool_failure=problem) if result else ProcessResult(1, tool_failure=problem)
                 result = writer(dev_snapshot[0] if dev_snapshot else app, prompt, answer, 300, sandbox="read-only", model=model,
                                 images=input_paths,
@@ -523,7 +527,8 @@ def draft_handoff(writer, app, request, target, images, balance, model, document
                     if requested_total and len(data.get("image_prompts") or []) != requested_total:
                         raise ValueError(f"Return exactly {requested_total} new image_prompts for this revision.")
                     if enforce_phases or phases not in (None, []) or (len(prompts) > 1 and "phases" in data):
-                        validate_phase_order(phases, prompts, dev_snapshot, recover_unverified=revision == 1)
+                        validate_phase_order(phases, prompts, dev_snapshot,
+                                             recover_unverified=recover_first or revision == 1)
                     stage_reason = data.get("stage_reason")
                     reason_given = isinstance(stage_reason, str) and bool(stage_reason.strip()) and len(stage_reason) <= 800
                     earlier_builds = set()
@@ -846,7 +851,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
                                         prior_assignments, feedback=user_feedback, dev_snapshot=dev_snapshot,
                                         enforce_phases=writer is run_codex,
                                         effort=effort, refresh_visuals=refresh_visuals, generated_inputs=generated_inputs,
-                                        before_call=reserve, previous_draft=previous_draft,
+                                        before_call=reserve, previous_draft=previous_draft, recover_first=budget.tight,
                                         plan_context=construction_context(plan),
                                         required_checks=[check for phase in plan.phases
                                                          if phase.kind == "playtest" and phase.status == "pending"

@@ -177,7 +177,7 @@ def validate_phase_order(phases, prompts, snapshot, *, recover_unverified=False)
 
 
 def _condition_unverified(phases, plans, prompts, unverified, problem):
-    """Guard affected instructions after the model has exhausted its correction pass."""
+    """Guard affected instructions when no further correction pass is available."""
     for i, (phase, fields) in enumerate(zip(phases, plans)):
         affected = unverified & (fields["verified_existing"] | fields["requires"])
         affected.update(name for name in unverified if readable_reference(prompts[i], {name}))
