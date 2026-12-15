@@ -66,6 +66,10 @@ class Handoff:
     notes: list[str] = field(default_factory=list)
     state_revision: str | None = None
     last_check: float | None = None
+    return_id: str = ""
+    template_version: int = 1
+    reports: list[dict] = field(default_factory=list)
+    repairs: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -168,6 +172,10 @@ class TaskPlan:
             return "creator", "Reply Continue to draft the saved Savi brief."
         if phase.kind == "deploy" and phase.status == "blocked":
             return "creator", "Local checks passed. Reconcile the unconfirmed Spawn dev deployment before testing."
+        if phase.handoff and phase.handoff.repairs:
+            repair = phase.handoff.repairs[-1]
+            if repair["revision"] == phase.handoff.candidate and not repair.get("finished"):
+                return "creator", phase.handoff.message
         if phase.handoff and phase.handoff.message and phase.status in ("awaiting_savi", "blocked"):
             if not any(e.kind == "interrupted" for e in phase.evidence):
                 return ("astral" if phase.handoff.next_poll else "creator"), phase.handoff.message
@@ -351,6 +359,12 @@ def describe_plan(plan, attempt):
             h = phase.handoff
             lines.append(f"Handoff {h.attempt} · {h.world or 'local'} · {h.provider or ''} {h.handle or ''} · "
                          f"dev baseline {h.baseline or 'unconfirmed'}")
+            if h.return_id:
+                lines.append(f"Return {h.return_id} · template v{h.template_version}")
+            for report in h.reports:
+                lines.append(f"Unverified {report['source']} report · {report['original']}")
+            for repair in h.repairs:
+                lines.append(f"Repair {repair['id']} · {repair['text']}")
             if h.state_revision:
                 lines.append(f"Game state used for drafting · {h.state_revision}")
             if h.message:

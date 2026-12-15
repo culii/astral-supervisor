@@ -472,6 +472,14 @@ class MonitorTests(MonitorFixture, unittest.TestCase):
         self.act("start")
         self.save([self.gate])
         self.assertIn("missing Bell", verify_probe(self.app, self.stable(), runner=self.fail))
+        from astral.savi import transfer_text
+        repair = self.handoff.repairs[-1]
+        self.assertEqual(repair["prompts"], [2])
+        self.assertNotEqual(repair["id"], self.handoff.return_id)
+        transfer = transfer_text(self.app, "Original gate instruction", WORLD, None, self.handoff, 0, 2)
+        self.assertIn("ASTRAL RETURN " + repair["id"], transfer)
+        self.assertIn("Bell", transfer)
+        self.assertNotIn("Original gate instruction", transfer)
         self.assertEqual(self.plan.current.kind, "build")
 
         def inspect(root, prompt, output, timeout, **kw):
@@ -552,6 +560,19 @@ class MonitorTests(MonitorFixture, unittest.TestCase):
         verify_probe(Path(self.app), ready, runner=self.fail)
         self.assertEqual(self.plan.current.kind, "playtest")
         self.assertIn("delivery_checked", [e.kind for e in self.plan.phases[1].evidence])
+
+    def test_savi_done_selects_only_one_active_build(self):
+        from astral.conversation import converse
+        self.prepare()
+        other = self.task
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "Several Savi"):
+            converse(self.app, self.repo, "Savi is done", self.fail, self.fail, connection_context=WORLD)
+        notices = []
+        converse(self.app, self.repo, "Savi is done", self.fail, notices.append,
+                 task_id=other, connection_context=WORLD)
+        self.assertIsNone(self.handoff.started)
+        self.assertIsNotNone(get_plan(self.app, other).current.handoff.started)
 
     def test_text_report_without_changes_and_task_hold_never_launch_a_worker(self):
         self.prepare()

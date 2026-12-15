@@ -13,7 +13,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 from .image_clipboard import open_image_preview, preview_image, windows_image
 from .preferences import load_behavior
-from .savi import PROMPT_SEPARATOR, available_prompt, handoff_history, handoff_image_paths, lock_in_balance
+from .savi import PROMPT_SEPARATOR, transfer_text, handoff_history, handoff_image_paths, lock_in_balance
 from .savi_assets import image_assignment, image_prompt_numbers, image_purpose
 from .spawn import CREDENTIAL, saved_links
 from .tasks import get_task
@@ -191,6 +191,11 @@ class SpawnPanel(ttk.Frame):
         self.purpose = ttk.Label(brief, style="Muted.TLabel", justify="left")
         self.purpose.pack(fill="x", pady=(3, 0))
 
+        self.report_frame = ttk.Frame(brief)
+        ttk.Label(self.report_frame, text="Savi change report (optional)").pack(anchor="w")
+        frame, self.return_report = text_area(self.report_frame, height=2)
+        frame.pack(fill="x")
+        self.return_report.configure(state="normal")
         self.action_row = ttk.Frame(brief)
         self.action_row.pack(fill="x", pady=(4, 0))
         self.primary = ttk.Button(self.action_row, style="Submit.TButton", padding=(8, 5))
@@ -435,9 +440,20 @@ class SpawnPanel(ttk.Frame):
             self.set_preview(None, "Select an image")
         self.handoff = brief
         self.phase = self.saved_phase(brief) if brief is not None else None
+        if self.phase and self.phase.handoff and not self.phase.handoff.return_id:
+            from .savi_returns import bind
+            bind(self.history(brief["task_id"]).plan, self.phase)
         self.attachments = brief["savi_attachments"] if brief is not None else None
         ready = brief is not None and brief["outcome"] == "handoff_recommended"
         self.prompts = tuple(brief["final_answer"].split(PROMPT_SEPARATOR)) if ready else ()
+        from .savi_repairs import pending_repair
+        self.repair = pending_repair(self.phase.handoff if self.phase else None)
+        if getattr(self, "report_scope", None) != (brief_key(brief), (self.repair or {}).get("id")):
+            self.return_report.delete("1.0", "end")
+            self.return_report.edit_reset()
+        self.report_scope = (brief_key(brief), (self.repair or {}).get("id"))
+        if self.repair:
+            self.prompts = (self.repair["text"],)
         self.prompt_picker.configure(values=[f"Prompt {i} of {len(self.prompts)}" for i in range(1, len(self.prompts) + 1)],
                                      state="readonly" if self.prompts else "disabled")
         if self.prompts:
@@ -550,12 +566,14 @@ class SpawnPanel(ttk.Frame):
             self.update_actions()
 
     def update_actions(self):
+        self.report_frame.pack_forget()
         self.action_row.pack_forget()
         self.finish.pack_forget()
         self.revise.pack_forget()
         self.action_menu.delete(0, "end")
         if not self.actionable:
             return
+        self.report_frame.pack(fill="x", pady=(3, 0))
         self.action_row.pack(fill="x", pady=(5, 0))
         handoff = self.phase.handoff
         if handoff.started is None:
@@ -585,7 +603,7 @@ class SpawnPanel(ttk.Frame):
         scope = self.scope
         phase = self.phase
         handoff = phase.handoff
-        text = ""
+        text = self.return_report.get("1.0", "end-1c").strip() if action == "finish" else ""
         if action in ("note", "revise"):
             title, instruction = (
                 ("Add Savi response or notes", "Paste Savi’s response or enter your notes about this handoff.")
@@ -615,9 +633,9 @@ class SpawnPanel(ttk.Frame):
             self.prompt.configure(state="disabled")
         self.copy_prompt.configure(state="normal" if index >= 0 else "disabled")
         handoff = self.phase.handoff if self.phase else None
-        records = handoff.prompts if handoff else []
+        records = handoff.prompts if handoff and not self.repair else []
         record = next((row for row in records if row.get("number") == index + 1), {})
-        details = []
+        details = ["Repair only · original prompts " + ", ".join(map(str, self.repair["prompts"]))] if self.repair else []
         if len(self.prompts) > 1:
             details.append("Use prompts in order" if index == 0 else f"After prompt {index}")
         if record.get("requires"):
@@ -638,7 +656,8 @@ class SpawnPanel(ttk.Frame):
                       f"Savi prompt {index + 1} copied. Paste it in Savi chat.")
 
     def prompt_text(self, index):
-        return available_prompt(self.app, self.prompts[index], self.world.get(), self.handoff["user_feedback"])
+        return transfer_text(self.app, self.prompts[index], self.world.get(), self.handoff["user_feedback"],
+                             self.phase.handoff if self.phase else None, index, len(self.prompts))
 
     def show_references(self, *, keep_selection=True):
         previous = self.preview_path if keep_selection else None
@@ -647,7 +666,7 @@ class SpawnPanel(ttk.Frame):
         self.references.delete(*self.references.get_children())
         for index, path in enumerate(self.paths):
             numbers = image_prompt_numbers(self.attachments, path)
-            if number in (numbers or ()):
+            if (set(self.repair["prompts"]) if self.repair else {number}).intersection(numbers or ()):
                 assigned.append(index)
             elif numbers is None:
                 unreported.append(index)

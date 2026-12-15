@@ -191,14 +191,16 @@ def continue_task(app, task_id, feedback, *, expected_attempt, images=(), runner
     if not revise and (notice := continuation_notice(history, feedback)):
         notify(notice)
         return task_id
+    simple_finish = re.fullmatch(r"savi (?:is |has )?(?:done|finished|complete)[.! ]*", feedback, re.I)
     if not revise and waiting and phase.handoff and (
-            HANDOFF_ACTION.fullmatch(feedback) or (delivery and phase.handoff.baseline)):
+            HANDOFF_ACTION.fullmatch(feedback) or (delivery and (phase.handoff.baseline or simple_finish))):
         from .savi_monitor import handoff_action
         command = feedback.lower()
         action = ("finish" if delivery else "pause" if command.startswith("pause") else
                   "check" if command.startswith("check") else "start")
         result = handoff_action(app, task_id, action, phase_id=phase.phase_id,
-                                text=feedback if delivery else "", runner=runner, savi_writer=savi_writer,
+                                text=feedback if delivery and not simple_finish else "",
+                                expected_brief=phase.handoff.attempt, runner=runner, savi_writer=savi_writer,
                                 notify=notify, on_started=on_started)
         if isinstance(result, Information):
             notify(result)

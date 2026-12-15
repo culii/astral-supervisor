@@ -714,6 +714,18 @@ def clean_savi_prompt(prompt):
                   r"Image references to attach in chat:[^\n]*)", "", prompt).strip()
 
 
+def transfer_text(app, prompt, world, feedback, handoff, index, total):
+    """Apply live Lock-in limits and the versioned return request only at transfer."""
+    from dataclasses import replace
+    from .savi_repairs import pending_repair
+    from .savi_returns import render
+
+    repair = pending_repair(handoff)
+    if repair:
+        return render(replace(handoff, return_id=repair["id"]), repair["text"], 0, 1)
+    return render(handoff, available_prompt(app, prompt, world, feedback), index, total)
+
+
 def available_prompt(app, prompt, target=None, feedback=None):
     world = WORLD.search(target or prompt)
     prompt = clean_savi_prompt(prompt)
@@ -902,6 +914,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             revision = None
         plan = begin_phase(db, task_id, number, work_route, feedback=revision, prepared=bool(preparation_attempt))
 
+    from .savi_returns import integration_context
+    conversation = integration_context(plan) + conversation
     if report_zero:
         save_lock_in_balance(app, creator, 0, source=balance.source)
 

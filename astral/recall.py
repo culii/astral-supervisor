@@ -161,7 +161,25 @@ def scoped_anchor(app, project, world, request):
     row = None
     if db:
         with closing(db):
-            row = next(iter(memory_rows(db, app, project, world, task_id=explicit[0] if explicit else None)), None)
+            from .progression import delivery_report, HANDOFF_ACTION
+            from .plans import read_plan
+            rows = memory_rows(db, app, project, world, task_id=explicit[0] if explicit else None)
+            if not explicit and (delivery_report(request) or HANDOFF_ACTION.fullmatch(request.strip())):
+                seen = set()
+                for candidate in rows:
+                    key = candidate["task_id"]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    plan = read_plan(db, key)
+                    if ((plan and plan.current and plan.current.handoff and not plan.hold
+                         and plan.current.status in ("awaiting_savi", "blocked"))
+                            or (not plan and candidate["outcome"] == "handoff_recommended")):
+                        if row is not None:
+                            raise ValueError("Several Savi handoffs are pending. Select the task in Tasks or include its ID.")
+                        row = candidate
+            else:
+                row = next(iter(rows), None)
     if explicit and row is None:
         raise ValueError("That task ID is not in the selected project or Spawn world.")
     return row

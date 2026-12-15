@@ -191,7 +191,9 @@ def finish_brief(db, task, number, outcome, handoff, baseline):
         if not handoff.baseline:
             handoff.message = ("Share the brief and report the result manually. "
                                "No verified dev baseline is available for monitoring.")
+        from .savi_returns import bind
         plan.current.handoff = handoff
+        bind(plan, plan.current)
         if plan.mission:
             plan.mission.routes.append(f"Attempt {number} · Savi brief · " + CREDENTIAL.sub(
                 "[redacted]", plan.savi_scope)[:350])
@@ -234,6 +236,13 @@ def check_delivery(plan, number, workspace, revision, files, proof=""):
     if handoff:
         handoff.next_poll = handoff.review = None
         handoff.checked = revision
+        if not handoff.reports and "Astral reconstruction" not in detail:
+            detail += ". Astral reconstruction from checked project files (no Savi change report)."
+        if handoff.return_id and handoff.return_id not in detail:
+            detail += f" Return {handoff.return_id}."
+        interfaces = sorted({name for p in handoff.prompts for name in p.get("interfaces", [])})
+        if interfaces:
+            detail += " Interfaces checked: " + ", ".join(interfaces)[:400]
         handoff.message = "Construction checked" + (f" at {revision[:12]}." if revision else " locally.")
     plan.transition(plan.current, "completed", Evidence(plan.version, number, "delivery_checked", detail, revision))
     if plan.mission:

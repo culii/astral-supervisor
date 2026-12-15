@@ -9,6 +9,8 @@ import re
 
 from .edit import DIFF_FLAGS, git, target_file
 from .planned_edit import syntax_checks
+from .savi_returns import active_id, report_context
+from .spawn import CREDENTIAL
 from .spawn_workspace import DevRef
 
 
@@ -21,13 +23,21 @@ class Delivery:
     proof: str = ""
     missing: str = ""
     manual: bool = False
+    artifact: str = ""
+    identifiers: tuple[str, ...] = ()
+
+    def summary(self, handoff, proof):
+        source = report_context(handoff, self)["source"]
+        origins = "Astral reconstruction" if source.startswith("Astral") else f"{source} return checked against dev"
+        observed = ", ".join(self.identifiers)[:350]
+        return f"{origins} · {active_id(handoff)} · " + (f"{observed} · " if observed else "") + proof
 
     def validate(self, report, handoff):
         """Require explicit, scoped observations from the single read-only inspection."""
         if report.get("delivery_ready") is False:
             raise ValueError("The inspection found unfinished construction.")
         if self.proof:
-            return self.proof
+            return self.summary(handoff, self.proof)
         files = report.get("delivery_files")
         observations = report.get("prompt_evidence")
         if (report.get("delivery_ready") is not True or not isinstance(files, list)
@@ -36,7 +46,7 @@ class Delivery:
                 or not all(isinstance(note, str) and 10 <= len(note.strip()) <= 1000 for note in observations)):
             raise ValueError("The inspection could not confirm every prompt from the changed files. "
                              "Check the construction or confirm the reviewed revision.")
-        return "Read-only inspection · " + " · ".join(observations)
+        return self.summary(handoff, "Read-only inspection · " + " · ".join(observations))
 
 
 # These words alone do not distinguish a construction from another builder's save.
@@ -49,6 +59,9 @@ _SIMPLE = re.compile(
     r"([a-z]+) (?:named|called) [\x60'\"]?([\w-]+)[\x60'\"]?[.! ]*", re.I)
 _NAMED = re.compile(r"\b(?:named|called)\s+[\x60'\"]?([A-Za-z_][\w-]*)", re.I)
 _SOURCE = {".json", ".yml", ".yaml", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".lua"}
+_REPORT_FILE = re.compile(r"(?:^|[-_.])(?:report|savi[-_]?return|astral[-_]?return)(?:$|[-_.])", re.I)
+_IDENTIFIER = re.compile(
+    r'"(?:name|id|asset_?id|interface|socket|joint|event)"\s*:\s*"([\w.$:-]{1,80})"', re.I)
 
 
 def _blob(root, oid):
@@ -134,12 +147,22 @@ def compare_delivery(root, phase, ref, *, allow_simple=True):
     simple = _SIMPLE.fullmatch(phase.deliverable.strip()) if allow_simple else None
     relevant = {}
     proof = ""
+    artifact = ""
     size = 0
     for record, path in zip(raw[::2], raw[1::2]):
         before_mode, mode, old_id, new_id, _ = record.split()
         name = path.decode("utf-8")
-        if (mode not in (b"100644", b"100755") or before_mode == b"120000"
-                or Path(name).suffix.lower() not in _SOURCE
+        if mode not in (b"100644", b"100755") or before_mode == b"120000":
+            continue
+        # Only an exact, tracked, regular blob in this authenticated revision. No filesystem traversal.
+        if active_id(h) and name == f"astral-return-{active_id(h)}.txt":
+            if int(git(root, "cat-file", "-s", new_id.decode("ascii"))) <= 12000:
+                try:
+                    artifact = _blob(root, new_id)
+                except UnicodeDecodeError:
+                    pass
+            continue
+        if (Path(name).suffix.lower() not in _SOURCE or _REPORT_FILE.search(Path(name).stem)
                 or any(part.startswith(".") or part.lower() in {"docs", "tests", "fixtures", "node_modules"}
                        for part in Path(name).parts)
                 or Path(name).stem.lower().endswith((".lock", "-lock", ".test", ".spec"))):
@@ -164,7 +187,7 @@ def compare_delivery(root, phase, ref, *, allow_simple=True):
             delta = "\n".join(line for line in new.splitlines()
                               if line.strip() not in prior and not line.strip().startswith(("#", "//", "/*", "*")))
         tokens = _tokens(delta)
-        if delta.strip() and any(marker in tokens for marker in markers):
+        if delta.strip() and "astral return " not in tokens and any(marker in tokens for marker in markers):
             syntax_checks(target, new)
             relevant[name] = delta
     combined = "\n".join(relevant.values())
@@ -178,4 +201,7 @@ def compare_delivery(root, phase, ref, *, allow_simple=True):
             raise ValueError("Too many interfaces for automatic inspection.")
         missing = [n for n in sorted(interfaces) if not _has_interface(root, ref.revision, n)]
     fingerprint = sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
-    return Delivery(ref, phase.phase_id, tuple(relevant), fingerprint, proof, ", ".join(missing)[:180])
+    ids = dict.fromkeys([*(n for n in sorted(names | interfaces) if n in combined), *_IDENTIFIER.findall(combined)])
+    identifiers = tuple(n for n in ids if not CREDENTIAL.search(n) and len(n) <= 80)[:24]
+    return Delivery(ref, phase.phase_id, tuple(relevant), fingerprint, proof, ", ".join(missing)[:180],
+                    artifact=artifact, identifiers=identifiers)

@@ -47,7 +47,7 @@ Describe the outcome in Overview. Astral can choose the worker, or you can name 
 
 Straightforward requests use local rules. For uncertain objectives the existing inspection can revise the route before editing or drafting. For example, a moving platform might need a single setting enabled, a new scene built, or both geometry and custom movement logic. Astral checks the implementation and relevant project history. It favours one worker when possible. Savi breaks ties for construction.
 
-For a fixed sequence, name the worker at each change of responsibility. Try *“Savi build a blue gate named NorthGate then Astral integrate scoring then Savi build a scoreboard named ScoreSign.”* The first brief covers the gate. After the gate is verified and scoring is integrated, you get a separate scoreboard brief. Each handoff needs its own send and start action.
+For a fixed sequence, name the worker at each change of responsibility. Try *“Savi build a blue gate named NorthGate then Astral integrate scoring then Savi build a scoreboard named ScoreSign.”* The first brief covers the gate. After the gate is verified and scoring is integrated, you get a separate scoreboard brief. Transfer each handoff privately. You can report Finished directly.
 
 **Tasks → Attempt details** shows the reasoning, evidence and ordered responsibilities. When integration depends on new geometry, Astral waits for the delivered files before integrating. Model choice and reasoning effort are separate from worker assignments. With the default settings, low allowance favours focused calls. A reported balance of zero Lock-ins still permits ordinary Savi prompts.
 
@@ -122,6 +122,12 @@ In **Spawn & Savi**, use **Savi has finished — Check dev**, **Check again** or
 | **Revise handoff using feedback** | Drafts a new version with the correction you entered. The previous monitor can no longer advance the task. |
 
 You can also send *“Savi has started”*, *“Savi finished the gate”*, *“Check dev again”*, *“Pause monitoring”* or *“Resume monitoring”* through **Continue task**. Older briefs without monitoring records retain the manual report workflow.
+
+### Returning a change report
+
+Copy from Overview or Spawn & Savi. Astral appends a versioned **ASTRAL RETURN** request to the transfer, leaving the saved assignments unchanged. Paste the optional response in Spawn & Savi and choose **Savi has finished — Check dev**. Started is optional. A report belongs to one task, phase, attempt and baseline. If several handoffs are waiting, select the task first. A tracked UTF-8 file named `astral-return-<ID>.txt` at the dev root can also carry the matching report (up to 12,000 bytes). Reports cannot authorise edits or prove delivery. Without a report Astral reconstructs evidence from checked files.
+
+For a partial delivery, copy the repair from the same handoff. It asks only for missing items and carries a fresh return ID. Astral retains the original baseline for cumulative verification. After three distinct automatic revisions use **Revise handoff**. Checked files, revision and interfaces follow the next worker. The original assignment does not establish who made a change.
 
 ### What dev can establish
 

@@ -24,7 +24,7 @@ from .usage import UsageTab
 from .decision_view import call_decision_text
 from .resource_management import recent_call_details
 from .runner import run_codex
-from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_in_balance, save_lock_in_balance
+from .savi import PROMPT_SEPARATOR, transfer_text, handoff_image_paths, lock_in_balance, save_lock_in_balance
 from .replay import continue_block_reason, continue_task, read_work_route, replay_block_reason, replay_task, save_task_feedback
 from .savi_assets import image_assignment, image_purpose
 from .spawn import SpawnError, WORLD, enroll, parse_join, saved_worlds
@@ -1183,8 +1183,13 @@ class AstralWindow:
         if self.savi_brief:
             prompts = self.savi_brief.split(PROMPT_SEPARATOR)
             index = self.savi_prompt_index
-            if not self.copy_to_clipboard(available_prompt(self.app_root, prompts[index], self.savi_brief_world,
-                                                            self.savi_brief_feedback),
+            history = get_task(self.app_root, self.savi_origin["task_id"])
+            h = available_handoff(history) if history else None
+            if history and history.plan and (not h or h.attempt != self.savi_origin["number"]):
+                self.status.set("This brief is no longer active. Open Spawn & Savi for the current handoff.")
+                return
+            if not self.copy_to_clipboard(transfer_text(self.app_root, prompts[index], self.savi_brief_world,
+                                                        self.savi_brief_feedback, h, index, len(prompts)),
                                           f"Savi prompt {index + 1} of {len(prompts)} copied."):
                 return
             self.savi_prompt_index = (index + 1) % len(prompts)

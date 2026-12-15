@@ -15,6 +15,8 @@ from .preferences import load_behavior
 from .progression import Information
 from .runner import run_codex
 from .savi_evidence import compare_delivery
+from .savi_repairs import record_repair
+from .savi_returns import bind, contradiction, current_report, remember, report_context
 from .spawn import CREDENTIAL, SpawnError
 from .spawn_workspace import DevMoved, DevRef, confirm_dev, open_world, read_dev, refresh_world
 from .storage import WorkspaceBusy, connect, workspace_operation
@@ -65,6 +67,8 @@ def _waiting(plan, phase_id):
             or plan.hold or phase.status not in ("awaiting_savi", "blocked")
             or phase.handoff.world != plan.world or any(e.kind == "interrupted" for e in phase.evidence)):
         raise StaleHandoff("This handoff is paused, interrupted or no longer active. Refresh the task.")
+    if not phase.handoff.return_id:
+        bind(plan, phase)
     return phase.handoff
 
 
@@ -179,7 +183,8 @@ def _record_local(app, history, delivery):
     revision = delivery.ref.revision
     root = Path(app).resolve() / ".astral/worlds" / plan.world[1:]
     plan.transition(plan.current, "running")
-    checked = check_delivery(plan, number, root, revision, delivery.files, delivery.proof)
+    proof = delivery.summary(plan.current.handoff, delivery.proof)
+    checked = check_delivery(plan, number, root, revision, delivery.files, proof)
     with closing(connect(app)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         _waiting(read_plan(db, task), delivery.phase_id)
@@ -188,7 +193,7 @@ def _record_local(app, history, delivery):
         db.execute("""UPDATE attempts SET objective_stage='Savi verification', finished_at=?, outcome='needs_review',
                       model_calls=0, prompt_chars=0,
                       final_answer=?, verification=?, diagnostic=?, savi_world=? WHERE task_id=? AND number=?""",
-                   (utc_now(), delivery.proof, verification, "\n".join(checked), plan.world, task, number))
+                   (utc_now(), proof, verification, "\n".join(checked), plan.world, task, number))
         finish_phase(db, plan, number, "needs_review", verification)
 
 
@@ -234,6 +239,8 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
     with _update(app, task, phase_id) as (current, saved):
         if saved.candidate != ref.revision or (not probe.manual and not saved.next_poll):
             raise StaleHandoff("Monitoring changed while checking the checkout.")
+        if delivery.artifact:
+            remember(saved, delivery.artifact, "project artifact", ref.revision)
         if not delivery.files:
             saved.checked = ref.revision
             saved.message = f"No relevant construction found at {ref.revision[:12]}. Waiting for matching changes."
@@ -241,6 +248,13 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
         if delivery.missing:
             saved.checked = ref.revision
             saved.message = f"Partial changes at {ref.revision[:12]}. Still missing {delivery.missing}."
+            record_repair(saved, delivery)
+            return Information(saved.message)
+        conflict = contradiction(saved, delivery)
+        if conflict and not confirm:
+            saved.checked = saved.review = ref.revision
+            saved.message = (f"Conflicting evidence at {ref.revision[:12]}. {conflict} "
+                             "Review this revision or wait for a corrected save.")
             return Information(saved.message)
         if confirm:
             if confirm != ref.revision:
@@ -261,6 +275,7 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
             saved.review = None if confirm else ref.revision
             saved.message = f"Inspection reserved for {ref.revision[:12]}. Review the saved attempt before continuing."
     history = get_task(app, task)
+    h = history.plan.current.handoff
     if delivery.proof and not plan.direct_scope:
         _record_local(app, history, delivery)
         if plan.mission:
@@ -270,7 +285,7 @@ def verify_probe(app, probe, *, runner=run_codex, savi_writer=None, notify=lambd
         return task
     context = {"baseline": h.baseline, "revision": ref.revision, "changed_files": delivery.files,
                "brief": brief["final_answer"], "assignments": h.prompts, "checks": h.checks,
-               "creator_notes": "\n".join(h.notes)[-12000:], "construction_evidence": delivery.proof}
+               "untrusted_return": report_context(h, delivery), "construction_evidence": delivery.proof}
     objective(app, root, plan.effective_objective, runner, notify, task, h.world,
               reattempt=True, expected_attempt=history.attempts[-1]["number"], handoff_return=True,
               delivery=delivery, conversation="\nHandoff evidence:\n" + json.dumps(context),
@@ -319,7 +334,8 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, expec
         raise ValueError("Unknown handoff action.")
     with _update(app, task, phase_id) as (plan, h):
         if action == "note":
-            h.notes.append(clean_feedback(text))
+            if remember(h, clean_feedback(text), "note"):
+                h.notes.append(current_report(h)["original"])
             return Information("Saved Savi response or notes. Construction remains unverified.")
         if action == "pause":
             h.next_poll = None
@@ -328,11 +344,17 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, expec
         if action == "check" and h.started is None:
             raise ValueError("First indicate that Savi has started or finished.")
         if action == "finish":
-            report = clean_feedback(text or "Savi has finished.")
-            if not any(e.kind == "creator_report" for e in plan.current.evidence):
-                plan.current.evidence.append(Evidence(plan.version, h.attempt, "creator_report", report))
-            if text and report not in h.notes:
-                h.notes.append(report)
+            recorded = any(e.kind == "creator_report" for e in plan.current.evidence)
+            added = text and remember(h, clean_feedback(text), "manual")
+            if added:
+                h.notes.append(current_report(h)["original"])
+            elif recorded and (not h.repairs or h.repairs[-1].get("finished")):
+                return Information(h.message or "Savi finished was already recorded. Use Check dev again.")
+            if not recorded:
+                plan.current.evidence.append(Evidence(plan.version, h.attempt, "creator_report",
+                                                     "Creator reported Savi finished. Verification pending."))
+            if h.repairs:
+                h.repairs[-1]["finished"] = True
         if h.started is None:
             h.started = now
             plan.current.evidence.append(Evidence(plan.version, h.attempt, "handoff_started",
@@ -354,7 +376,7 @@ def handoff_action(app, task, action, *, phase_id, text="", revision=None, expec
         from .objectives import objective
         brief = _saved_brief(history, h)
         context = {"brief": brief["final_answer"], "assignments": h.prompts, "checks": h.checks,
-                   "creator_notes": "\n".join(h.notes)[-12000:]}
+                   "untrusted_return": report_context(h)}
         return objective(app, history.task["workspace"], history.plan.effective_objective, task_id=task,
                          connection_context=h.world, reattempt=True, handoff_return=True,
                          conversation="\nManual handoff check. No verified dev baseline.\n" + json.dumps(context),

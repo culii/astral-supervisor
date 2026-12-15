@@ -1020,7 +1020,11 @@ class DesktopTests(unittest.TestCase):
         with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
             self.window.copy_brief.invoke()
         saved = get_task(self.app, self.window.tasks.selection()[0]).attempts[0]
-        copy.assert_called_once_with(saved["final_answer"])
+        copy.assert_called_once()
+        copied = copy.call_args.args[0]
+        self.assertTrue(copied.startswith(saved["final_answer"]))
+        self.assertIn("ASTRAL RETURN ", copied)
+        self.assertNotIn("ASTRAL RETURN ", saved["final_answer"])
 
     def test_agents_tab_saves_supervisor_provider_and_model(self):
         from astral.providers import DEFAULT_ASTRA, load_supervisor

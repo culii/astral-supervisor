@@ -190,6 +190,9 @@ class CreatorJourneys(MonitorFixture, unittest.TestCase):
         self.deliver()
         self.assertEqual(self.plan.current.kind, "build")
         self.assertIn("ScoreSign", self.plan.current.deliverable)
+        for stage, prompt, _ in self.calls[2:4]:
+            self.assertIn("NorthGate", prompt, stage)
+            self.assertIn("world.json", prompt, stage)
         self.assertIsNone(self.handoff.started)
         self.assertEqual(self.handoff.baseline, git(self.server, "rev-parse", "HEAD").decode().strip())
         self.phase = self.plan.current.phase_id

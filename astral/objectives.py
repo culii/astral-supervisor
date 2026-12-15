@@ -605,6 +605,9 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                     prior_context = ""
                 if stage == "Inspect" and (repair or focus):
                     prior_context = ""
+                if stage in ("Edit", "Review") or after_build:
+                    from .savi_returns import integration_context
+                    prior_context = integration_context(plan) + prior_context
                 stage_documents = "" if stage == "Edit" and edit_plan is not None and not mission else documents
                 prompt = f"{stage} stage. Objective: {request}\n{FORMAT}{stage_documents}{prior_context}"
                 if mission:
