@@ -22,6 +22,8 @@ def save_preferences(app, changes):
                 data = json.loads(original.decode("utf-8-sig")) if original else {}
                 if not isinstance(data, dict):
                     raise ValueError(f"{path.name} must contain a JSON object.")
+                if isinstance(data.get("adaptive_custom"), dict) and "adaptive_custom" in values:
+                    values = {**values, "adaptive_custom": {**data["adaptive_custom"], **values["adaptive_custom"]}}
                 data.update(values)
                 originals[path] = original
                 stage = Path(temporary) / path.name

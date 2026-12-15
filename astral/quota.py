@@ -33,7 +33,7 @@ MAX_SNAPSHOT_AGE = timedelta(minutes=2)
 def allowance_state(quota, *, now=None):
     """Return usable window values independently, retaining the original snapshot."""
     now = now or datetime.now(timezone.utc)
-    if quota is None or quota.stale or now - quota.checked_at >= MAX_SNAPSHOT_AGE:
+    if quota is None or quota.stale or not 0 <= (now - quota.checked_at).total_seconds() < MAX_SNAPSHOT_AGE.total_seconds():
         return None, None, None
     windows = (quota.five_hour, quota.weekly)
     values = tuple(window.remaining if window.resets_at is None or window.resets_at > now.timestamp()
@@ -46,6 +46,11 @@ def allowance_state(quota, *, now=None):
 _lock = Lock()
 _cached = None
 _expires = 0.0
+
+
+def cached_quota():
+    """Return the immutable last reading without starting or waiting for provider I/O."""
+    return _cached
 
 
 def _window(value):
@@ -158,14 +163,15 @@ def format_allowance(label, window):
     return f"{label}: {remaining} · resets {reset}"
 
 
-def quota_text(quota):
+def quota_text(quota, *, now=None):
     if quota is None:
         return "5-hour: Unknown\nWeekly: Unknown\nSource: signed-in Codex account · unavailable"
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     return (format_allowance("5-hour", quota.five_hour) + "\n" +
             format_allowance("Weekly", quota.weekly) + "\n" +
             "Source: signed-in Codex account · " +
-            ("stale · " if quota.stale or now - quota.checked_at >= MAX_SNAPSHOT_AGE else "") +
+            ("clock mismatch · " if quota.checked_at > now else
+             "stale · " if quota.stale or now - quota.checked_at >= MAX_SNAPSHOT_AGE else "") +
             ("reset elapsed · " if any(w.resets_at and w.resets_at <= now.timestamp()
                                        for w in (quota.five_hour, quota.weekly)) else "") + "updated " +
             quota.checked_at.strftime("%d %b %H:%M UTC"))

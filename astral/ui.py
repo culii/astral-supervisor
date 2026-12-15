@@ -21,6 +21,8 @@ from .models import retry_model
 from .storage import active_world, connect, read_history, read_task_rows, requested_model_label
 from .tasks import EDIT_RUNNER, PROMPT, Runner, get_task
 from .usage import UsageTab
+from .decision_view import call_decision_text
+from .resource_management import recent_call_details
 from .runner import run_codex
 from .savi import PROMPT_SEPARATOR, available_prompt, handoff_image_paths, lock_in_balance, save_lock_in_balance
 from .replay import continue_block_reason, continue_task, read_work_route, replay_block_reason, replay_task, save_task_feedback
@@ -1958,6 +1960,12 @@ class AstralWindow:
         )
         if self.history.plan:
             summary += "\n\n" + describe_plan(self.history.plan, attempt["number"])
+        try:
+            decisions = call_decision_text(recent_call_details(self.app_root, task["task_id"], attempt["number"]))
+        except (OSError, sqlite3.Error):
+            decisions = "Per-call history is unavailable."
+        if decisions:
+            summary += "\n\n" + decisions
         set_text(self.summary, summary)
         self.link_context_sources(summary, attempt["conversation_context"])
         answer = attempt["final_answer"]

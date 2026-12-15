@@ -43,10 +43,12 @@ def utc_now() -> str:
 
 
 def smoke(
-    workspace: Path, timeout: float, runner: Runner = run_codex
+    workspace: Path, timeout: float, runner: Runner = run_codex, *, settings_app: Path | None = None
 ) -> tuple[str, str]:
     workspace = workspace.resolve()
-    return new_task(workspace, workspace, PROMPT, timeout, runner)
+    behavior = load_behavior(settings_app or workspace)
+    ledger = settings_app if settings_app is not None and behavior.adaptive_execution else workspace
+    return new_task(ledger, workspace, PROMPT, timeout, runner, behavior=behavior)
 
 
 def run_edit(
@@ -61,15 +63,16 @@ def run_edit(
     selection: ModelSelection | None = None,
     on_started: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
+    behavior = load_behavior(app_root)
     pinned = selection is not None or model is not None
     if selection is None:
         selection = new_edit_model(app_root, model, complex_edit=complex_edit)
-        pinned = selection.model_id is not None
+        pinned = pinned or (selection.model_id is not None and behavior.adaptive_options.model_selection == "configured")
         if selection.model_id is None and runner is EDIT_RUNNER:
             selection = new_edit_model(app_root, model, complex_edit=complex_edit, catalog=available_models())
     return new_task(
         app_root, target.root, request, timeout, runner, target, selection,
-        on_started=on_started, desired_effort="high" if complex_edit else "low", pinned=pinned,
+        on_started=on_started, desired_effort="high" if complex_edit else "low", pinned=pinned, behavior=behavior,
     )
 
 
@@ -86,8 +89,9 @@ def new_task(
     on_started: Callable[[str], None] | None = None,
     desired_effort: str = "low",
     pinned: bool = False,
+    behavior=None,
 ) -> tuple[str, str]:
-    behavior = load_behavior(app_root)
+    behavior = behavior or load_behavior(app_root)
     task_id = uuid4().hex
     with closing(connect(app_root, create=True)) as connection:
         with connection:
@@ -142,6 +146,16 @@ def retry(
                 raise EditError(f"Retry blocked. {error}") from error
             number = latest["number"] + 1
             selection = retry_model(model, latest["requested_model"], latest["number"])
+            pinned = True
+            if behavior.adaptive_execution and model is None:
+                previous = connection.execute("""SELECT decision_json FROM model_calls
+                    WHERE task_id=? AND attempt_number=? ORDER BY call_id DESC LIMIT 1""",
+                                              (task_id, latest["number"])).fetchone()
+                if previous and previous["decision_json"]:
+                    try:
+                        pinned = bool(json.loads(previous["decision_json"]).get("pinned_model"))
+                    except (ValueError, AttributeError):
+                        pinned = False
             start_attempt(connection, task_id, number, selection)
             feedback = latest["creator_note"] or latest["user_feedback"]
             if feedback:
@@ -154,7 +168,7 @@ def retry(
             request += "\n\nCreator feedback for this retry (the saved verification rule still applies):\n" + feedback
         outcome = execute_attempt(
             connection, task_id, number, project, request, timeout, runner, target, selection,
-            app_root=app_root, desired_effort="medium" if feedback else "low", behavior=behavior,
+            app_root=app_root, desired_effort="medium" if feedback else "low", behavior=behavior, pinned=pinned,
         )
     return number, outcome
 
@@ -209,9 +223,10 @@ def execute_attempt(
                                "AND model_calls IS NULL", (task_id, number))
     if runner is EDIT_RUNNER or runner is run_codex:
         available_models()
-        quota = current_quota()
-        quota_blocked = ExecutionBudget.for_scope("Edit", request, quota).exhausted
-        if not quota_blocked and not behavior.adaptive_execution:
+        if not behavior.adaptive_execution:
+            quota = current_quota()
+            quota_blocked = ExecutionBudget.for_scope("Edit", request, quota).exhausted
+        if not behavior.adaptive_execution and not quota_blocked:
             effort = configured_effort(selection.model_id, desired_effort, quota, behavior)
             allowance_reason = ExecutionBudget.for_scope("Edit", request, quota,
                                                         conserve=behavior.conserve_usage).allowance_reason
@@ -249,11 +264,12 @@ def execute_attempt(
                 result = ProcessResult(1, tool_failure="Codex reports that ordinary subscription usage is unavailable.")
             else:
                 budget = ExecutionBudget.for_scope("Edit", request, quota, files=3 if desired_effort == "high" else 0,
-                                                   conserve=behavior.conserve_usage)
+                                                   conserve=behavior.conserve_usage, adaptive=behavior.adaptive_execution)
                 dispatch = None
                 if behavior.adaptive_execution:
                     dispatch = Dispatch(behavior, budget, "CLI work", request, selection.model_id if pinned else None,
-                                        read_quota=current_quota if runner is EDIT_RUNNER or runner is run_codex else None)
+                                        read_quota=current_quota if runner is EDIT_RUNNER or runner is run_codex else None,
+                                        desired_effort=desired_effort)
                 problem = "" if dispatch else reserve_call(connection, task_id, number, "cli", "CLI work", budget, prompt)
                 if problem:
                     result = ProcessResult(1, tool_failure=problem)
@@ -360,7 +376,7 @@ def execute_attempt(
             """
             UPDATE attempts
             SET finished_at = ?, outcome = ?, exit_code = ?, final_answer = ?,
-                diagnostic = ?, token_usage = ?, verification = ?, diff = ?, actual_model = ?
+                diagnostic = ?, token_usage = ?, verification = ?, diff = ?, actual_model = ?, model_provider = ?
             WHERE task_id = ? AND number = ?
             """,
             (
@@ -373,6 +389,7 @@ def execute_attempt(
                 verification,
                 diff,
                 result.actual_model if result is not None else None,
+                "Codex",
                 task_id,
                 number,
             ),

@@ -904,6 +904,53 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.settings_page.everyday.get(), "")
         self.assertEqual(self.window.usage_tab.header_model.get(), "Astra (Default)")
 
+    def test_adaptive_settings_preview_dashboard_and_rollback(self):
+        from astral.codex_catalog import CatalogModel
+        from astral.preferences import load_behavior
+        from astral.resource_management import QUOTA_SCENARIOS
+
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.window.show_page(settings)
+        self.assertEqual(settings.profile.get(), "Balanced")
+        settings.switches["adaptive_execution"].set(True)
+        settings.profile.set("Custom")
+        settings.five_hour.set("60")
+        settings.save()
+        self.assertIn("0 to 50", settings.message.get())
+        self.assertFalse(load_behavior(self.app).adaptive_execution)
+        settings.five_hour.set("7")
+        settings.weekly.set("12")
+        settings.recoveries.set("0")
+        settings.model_selection.set("Choose automatically")
+        settings.escalation.set(False)
+        settings.save()
+        self.assertEqual(load_behavior(self.app).adaptive_options.weekly_reserve, 12)
+        self.destroy()
+        self.open_window(self.fail)
+        settings = self.window.settings_page
+        self.window.show_page(settings)
+        self.assertEqual((settings.profile.get(), settings.five_hour.get()), ("Custom", "7"))
+        settings.preview_quota.set(QUOTA_SCENARIOS[1])
+        settings.simulation.master.master.select(settings.simulation.master)
+        self.root.deiconify()
+        with patch("astral.settings_panel.cached_catalog", return_value=(CatalogModel("daily", ("low", "high")),)):
+            settings.simulate()
+            self.pump_until(lambda: "Adaptive proposal" in settings.simulation.body.get("1.0", "end"))
+        for size in ("1220x850", "900x730"):
+            self.root.geometry(size)
+            self.root.update()
+            self.assertTrue(settings.simulation.body.winfo_viewable())
+            self.assertGreater(settings.simulation.body.winfo_height(), 50)
+        with patch("astral.usage.current_quota", return_value=None):
+            usage = self.open_usage()
+            usage.adaptive_summary.master.select(usage.adaptive_summary)
+            self.pump_until(lambda: "Active profile · Custom" in usage.adaptive_summary.body.get("1.0", "end"))
+        settings.switches["adaptive_execution"].set(False)
+        settings.save()
+        self.assertFalse(load_behavior(self.app).adaptive_execution)
+        self.assertEqual(load_behavior(self.app).adaptive_options.five_hour_reserve, 7)
+
     def test_automation_form_rejects_invalid_interval_and_preserves_unsaved_edits(self):
         from astral.preferences import Behavior, load_behavior
         from astral.providers import load_supervisor

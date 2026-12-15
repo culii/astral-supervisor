@@ -133,6 +133,15 @@ def connect(workspace: Path, *, create: bool = False) -> sqlite3.Connection | No
     return connection
 
 
+def connect_readonly(workspace: Path) -> sqlite3.Connection | None:
+    database = workspace.resolve() / DATABASE
+    if not database.is_file():
+        return None
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
 PLAN_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS task_plans (
         task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -178,12 +187,13 @@ MODEL_CALL_SCHEMA = (
         cache_write_input_tokens INTEGER, output_tokens INTEGER,
         reasoning_tokens INTEGER, total_tokens INTEGER,
         exit_code INTEGER, execution_outcome TEXT NOT NULL,
-        validation_outcome TEXT, failure_class TEXT, owner_pid INTEGER,
+        validation_outcome TEXT, failure_class TEXT, owner_pid INTEGER, decision_json TEXT,
         FOREIGN KEY(task_id, attempt_number) REFERENCES attempts(task_id, number))""",
     """CREATE INDEX IF NOT EXISTS model_calls_attempt
         ON model_calls(task_id, attempt_number, call_id)""",
     """CREATE INDEX IF NOT EXISTS model_calls_pending
         ON model_calls(owner_pid) WHERE owner_pid IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS model_calls_started ON model_calls(started_at)""",
     """CREATE TABLE IF NOT EXISTS call_reservations (
         call_id INTEGER PRIMARY KEY REFERENCES model_calls(call_id) ON DELETE CASCADE,
         five_hour REAL NOT NULL, weekly REAL NOT NULL, measured INTEGER NOT NULL, correction_key TEXT UNIQUE)""",
@@ -197,7 +207,9 @@ def migrate(connection: sqlite3.Connection) -> None:
     if (set(ATTEMPT_COLUMNS).issubset(attempt_columns(connection))
             and connection.execute("""SELECT COUNT(*) FROM sqlite_master
                 WHERE type='table' AND name IN ('savi_schedule', 'model_calls', 'call_reservations',
-                                                'brief_checkpoints')""").fetchone()[0] == 4):
+                                                'brief_checkpoints')""").fetchone()[0] == 4
+            and "decision_json" in {row[1] for row in connection.execute("PRAGMA table_info(model_calls)")}
+            and connection.execute("SELECT 1 FROM sqlite_master WHERE name='model_calls_started'").fetchone()):
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -211,6 +223,8 @@ def migrate(connection: sqlite3.Connection) -> None:
                     connection.execute(f"ALTER TABLE attempts ADD COLUMN {column} {kind}")
         for statement in (*PLAN_SCHEMA, *MODEL_CALL_SCHEMA):
             connection.execute(statement)
+        if "decision_json" not in {row[1] for row in connection.execute("PRAGMA table_info(model_calls)")}:
+            connection.execute("ALTER TABLE model_calls ADD COLUMN decision_json TEXT")
 
 
 def attempt_columns(connection: sqlite3.Connection) -> set[str]:
@@ -311,7 +325,7 @@ def read_task_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def list_attempts(workspace: Path) -> list[sqlite3.Row]:
+def list_attempts(workspace: Path, *, limit: int | None = None) -> list[sqlite3.Row]:
     connection = connect(workspace)
     if connection is None:
         return []
@@ -320,10 +334,11 @@ def list_attempts(workspace: Path) -> list[sqlite3.Row]:
             """
             SELECT task_id, number, started_at, outcome, requested_model,
                    actual_model, model_reason, token_usage, objective_stage, model_provider, image_details, work_route,
-                   model_calls, prompt_chars
+                   model_calls, prompt_chars, diagnostic
             FROM attempts
             ORDER BY started_at DESC, number DESC, task_id
-            """
+            LIMIT ?
+            """, (-1 if limit is None else limit,),
         ).fetchall()
 
 

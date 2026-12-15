@@ -143,7 +143,7 @@ class ResourceScenario:
     """Prepare one consistent account history and clock for many alternatives."""
 
     def __init__(self, calls, *, now: datetime, quota: Quota | None = None,
-                 snapshots=(), five_hour=WindowPlan(), weekly=WindowPlan()):
+                 snapshots=(), five_hour=WindowPlan(), weekly=WindowPlan(), use_quota_for_calibration=True):
         if now.utcoffset() is None or (quota and quota.checked_at.utcoffset() is None):
             raise ValueError("Use timezone-aware timestamps")
         timestamp = now.timestamp()
@@ -153,6 +153,7 @@ class ResourceScenario:
         self.running = sum(call.in_flight for call in self.codex)
         self.awaiting = sum(call.finish is not None and call.finish + REPORT_GUARD > quota.checked_at.timestamp()
                             for call in self.codex) if quota else 0
+        snapshots = tuple(snapshots)
         reports = list(snapshots)
         self.allowed = None
         if quota:
@@ -163,7 +164,8 @@ class ResourceScenario:
         self.series = {}
         for name, plan in (("five_hour", five_hour), ("weekly", weekly)):
             series = readings(self.codex, reports, name, timestamp)
-            self.series[name] = series
+            self.series[name] = (series if use_quota_for_calibration else
+                                 readings(self.codex, snapshots, name, timestamp))
             self.windows[name] = _window(name, plan, self.codex, series, quota, timestamp,
                                          self.age, self.running + self.awaiting)
 

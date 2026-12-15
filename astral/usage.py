@@ -8,12 +8,16 @@ from tkinter import ttk
 from threading import Thread
 from queue import Empty, Queue
 
+from .background_text import BackgroundText
+from .decision_view import call_decision_text
 from .models import ModelSettingsError, load_models
+from .preferences import load_behavior_status
 from .providers import PROVIDERS, Supervisor, load_supervisor, save_supervisor, provider_availability
 from .codex_catalog import cached_models
 from .storage import list_attempts, requested_model_label
 from .routing import route_report, work_route_label
-from .quota import current_quota, quota_text
+from .quota import cached_quota, current_quota, quota_text
+from .resource_management import dashboard_text, recent_call_details
 
 
 UNKNOWN = "Unknown"
@@ -87,7 +91,8 @@ class UsageTab(ttk.Frame):
         self.settings_error = tk.StringVar(self)
         self.catalog = tk.StringVar(self, "Codex models have not been checked.")
         self.totals = tk.StringVar(self)
-        self.quota = tk.StringVar(self, quota_text(None))
+        self._quota_snapshot = cached_quota()
+        self.quota = tk.StringVar(self, quota_text(self._quota_snapshot))
         self._quota_updates = Queue()
         self._quota_loading = False
         self._quota_after = None
@@ -165,8 +170,10 @@ class UsageTab(ttk.Frame):
 
         summary = ttk.Frame(preferences, padding=12)
         summary.grid(row=0, column=1, sticky="nsew")
-        ttk.Label(summary, text="Reported token usage", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(summary, text="Reported tokens · last 150 attempts", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(summary, textvariable=self.totals, justify="left").pack(anchor="w", pady=(6, 0))
+        self.adaptive_summary = BackgroundText(top, padding=6, text="Loading usage history…")
+        top.add(self.adaptive_summary, text="Resource dashboard")
 
         panel = ttk.Frame(self, style="Card.TFrame", padding=10)
         panel.grid(row=2, column=0, columnspan=2, sticky="nsew")
@@ -362,6 +369,7 @@ class UsageTab(ttk.Frame):
         self.table.bind("<Return>", self.open_selected)
 
     def refresh(self):
+        self.refresh_dashboard()
         try:
             policy = route_report(self.app_root, self.discovered.get("codex") or ())
         except (ValueError, OSError) as error:
@@ -383,7 +391,7 @@ class UsageTab(ttk.Frame):
             self.stronger.set(f"Stronger: {stronger or 'Not configured'}")
             self.settings_error.set("")
         try:
-            attempts = list_attempts(self.app_root)
+            attempts = list_attempts(self.app_root, limit=150)
         except (OSError, sqlite3.Error) as error:
             self.detail.set(f"Could not refresh usage. {error}")
             return
@@ -426,6 +434,15 @@ class UsageTab(ttk.Frame):
             self.table.selection_set(next(iter(self.rows)))
         self.selection_changed()
 
+    def refresh_dashboard(self):
+        quota = self._quota_snapshot
+
+        def report():
+            behavior, warning = load_behavior_status(self.app_root)
+            return dashboard_text(self.app_root, behavior, quota) + (f"\n\n{warning}" if warning else "")
+
+        self.adaptive_summary.refresh(report)
+
     def refresh_quota(self):
         """Refresh the authoritative account windows off the Tk thread."""
         if self._quota_timer is not None:
@@ -447,7 +464,9 @@ class UsageTab(ttk.Frame):
             return
         self._quota_loading = False
         if self.winfo_exists():
+            self._quota_snapshot = snapshot
             self.quota.set(quota_text(snapshot))
+            self.refresh_dashboard()
             if self._quota_visible:
                 self._quota_timer = self.after(60000, self.refresh_quota)
 
@@ -474,7 +493,14 @@ class UsageTab(ttk.Frame):
             self.detail.set("Select an attempt to see its usage details." if self.rows else "No saved attempts yet.")
             self.open_button.configure(state="disabled")
             return
-        attempt, tokens = self.rows[selected[0]]
+        row = self.rows.get(selected[0])
+        if row is None:
+            return
+        attempt, tokens = row
+        try:
+            decisions = call_decision_text(recent_call_details(self.app_root, attempt["task_id"], attempt["number"]))
+        except (OSError, sqlite3.Error):
+            decisions = "Per-call history is unavailable."
         self.detail.set(
             f"Attempt {attempt['number']} · {attempt['objective_stage'] or UNKNOWN} · {attempt_worker(attempt)}\n"
             f"Requested: {self.table.set(selected[0], 'requested')} · Reported: {attempt['actual_model'] or UNKNOWN}\n"
@@ -491,6 +517,8 @@ class UsageTab(ttk.Frame):
                if attempt["model_calls"] is not None else "")
             + ("\nIncludes reported image-generation usage; see attempt details for each call."
                if attempt["image_details"] else "")
+            + (f"\n\nAttempt diagnostic · {attempt['diagnostic']}" if attempt["diagnostic"] else "")
+            + (f"\n\n{decisions}" if decisions else "")
         )
         self.open_button.configure(state="normal")
 

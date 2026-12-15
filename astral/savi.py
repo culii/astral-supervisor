@@ -809,7 +809,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
     budget = ExecutionBudget.for_scope("Savi handoff", request, quota,
                                        files=3 if complex_brief else 0, risk=bool(user_feedback or images),
                                        conserve=behavior.conserve_usage, adaptive=behavior.adaptive_execution)
-    pin = selection.model_id if selection else models[0]
+    pin = selection.model_id if selection else (
+        models[0] if behavior.adaptive_options.model_selection == "configured" else None)
     if selection is None:
         model = models[0] if writer else None
         if writer is run_codex and not model:
@@ -906,7 +907,8 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
 
     call_context = CallContext(Path(app), task_id, number, plan.current.phase_id, budget.tier)
     dispatch = (Dispatch(behavior, budget, "Savi handoff", construction_request, pin,
-                         mission=plan.mission, read_quota=current_quota if writer is run_codex else None)
+                         mission=plan.mission, read_quota=current_quota if writer is run_codex else None,
+                         desired_effort="low" if focused_brief(request) and not (user_feedback or complex_brief) else None)
                 if budget.adaptive else None)
 
     def reserve(prompt, retry=False):
@@ -1005,7 +1007,7 @@ def record_handoff(app, project, request, reason, connection_context, notify, *,
             options = {"images": visual_inputs} if visual_inputs else {}
             options["call_context"] = call_context
             if dispatch:
-                options["dispatch"] = replace(dispatch, pin=None, read_quota=current_quota)
+                options["dispatch"] = replace(dispatch, pin=None, read_quota=current_quota, desired_effort="low")
                 options["behavior"] = behavior
             elif writer is run_codex:
                 options["before_call"] = reserve

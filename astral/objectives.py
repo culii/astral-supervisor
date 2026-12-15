@@ -450,7 +450,7 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
         save_lock_in_balance(app, target[0][1:].split("/")[0].lower(), 0, source="Creator report in task")
     balance = lock_in_balance(app, target[0][1:].split("/")[0].lower()) if target and stage == "Inspect" else None
     resources = Resources(allowance=allowance_remaining(quota), prefer_savi=behavior.prefer_savi,
-                          conserve_usage=behavior.conserve_usage,
+                          conserve_usage=behavior.conserve_usage and not behavior.adaptive_execution,
                           lock_ins=balance.remaining if balance and (balance.fresh or not balance.remaining) else None)
     if stage == "Inspect" and not local_stage:
         facts = [*work_route.evidence, *resources.describe()]
@@ -815,13 +815,15 @@ def objective(app, project, request, runner=run_codex, notify=lambda message: No
                         call = ModelCall(context, category, provider=provider, recovery=recovery, quota=quota)
                         dispatch = None
                         if budget.adaptive:
+                            configured = behavior.adaptive_options.model_selection == "configured"
                             if stage in ("Inspect", "Review"):
                                 pin = supervisor.model if supervisor.provider == "codex" else None
-                                if (not pin and supervisor.provider == "codex" and not attachments.get("images")
+                                if (configured and not pin and supervisor.provider == "codex" and not attachments.get("images")
                                         and objective_route(stage, request, len(consumers)) == "focused"):
                                     pin = everyday
                             else:
-                                pin = stronger if stage == "Edit" and len(multi_names or []) >= 3 and stronger else everyday
+                                pin = ((stronger if stage == "Edit" and len(multi_names or []) >= 3 and stronger
+                                        else everyday) if configured else None)
                             correction = stage == "Inspect" and bool(repair)
                             dispatch = Dispatch(behavior, budget, stage, request, pin, files=len(multi_names or ()),
                                                 dependencies=len(consumers), mission=plan.mission,

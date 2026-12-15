@@ -63,6 +63,8 @@ class ExecutionBudget:
     @property
     def task_limit(self):
         index = ("simple", "standard", "complex").index(self.tier)
+        if self.adaptive:
+            return (7, 12, 22)[index] if None in (self.five_hour, self.weekly) else (9, 16, 32)[index]
         if self.tight:
             return (4, 7, 12)[index]
         if self.limited or (self.conserve and None in (self.five_hour, self.weekly)):

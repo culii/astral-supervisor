@@ -3,10 +3,14 @@
 import tkinter as tk
 from tkinter import ttk
 
-from .codex_catalog import cached_models
+from .background_text import BackgroundText
+from .codex_catalog import cached_catalog, cached_models
 from .effort import LABELS
-from .preferences import Behavior
-from .providers import PROVIDERS, provider_availability
+from .models import model_id
+from .preferences import AdaptiveOptions, Behavior, MAX_RESERVE, PROFILE_DESCRIPTIONS, load_behavior_status
+from .providers import PROVIDERS, provider_availability, validate_supervisor
+from .quota import cached_quota
+from .resource_management import PREVIEW_STAGES, QUOTA_SCENARIOS, preview_decision
 from .savi_monitor import Policy
 from .settings import execution_preview, load_configuration, save_execution
 
@@ -27,8 +31,17 @@ class SettingsPanel(ttk.Frame):
         self.catalog_status = tk.StringVar(self)
         self.switches = {name: tk.BooleanVar(self) for name in (
             "automatic_workers", "prefer_savi", "conserve_usage", "advance_phases", "monitor_savi",
-            "adaptive_execution", "automatic_recovery"
+            "adaptive_execution"
         )}
+        self.profile = tk.StringVar(self, "Balanced")
+        self.profile_help = tk.StringVar(self)
+        self.five_hour = tk.StringVar(self)
+        self.weekly = tk.StringVar(self)
+        self.ceiling = tk.StringVar(self)
+        self.recoveries = tk.StringVar(self)
+        self.model_selection = tk.StringVar(self)
+        self.escalation = tk.BooleanVar(self)
+        self.custom_widgets = []
         self.pickers = {}
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
@@ -61,13 +74,12 @@ class SettingsPanel(ttk.Frame):
 
         reasoning = self.card(form, 1, 1, "Reasoning effort")
         self.picker(reasoning, "Codex effort preference", self.effort, ("Automatic", *LABELS.values()))
-        self.description(reasoning, "Automatic adjusts to the work. Fixed effort is a preference. Astral uses levels advertised by the model and may lower effort to conserve allowance.")
+        self.description(reasoning, "Automatic adjusts to the work. Adaptive mode requires the chosen fixed effort. "
+                         "Legacy mode may lower it to conserve allowance. Both use model-supported levels.")
 
         usage = self.card(form, 2, 0, "Usage conservation")
-        self.toggle(usage, "conserve_usage", "Conserve subscription allowance")
-        self.toggle(usage, "adaptive_execution", "Adaptive Codex execution")
-        self.toggle(usage, "automatic_recovery", "Allow adaptive correction calls")
-        self.description(usage, "Adaptive execution uses local history and both allowances. Fixed effort becomes a requirement. Conservation raises the reserve. Local repairs always run first in adaptive mode.")
+        self.toggle(usage, "conserve_usage", "Conserve subscription allowance in Legacy mode")
+        self.description(usage, "Adaptive profiles set their own reserves in Adaptive resources.")
 
         workflow = self.card(form, 2, 1, "Workflow automation")
         self.toggle(workflow, "advance_phases", "Advance authorized saved phases")
@@ -84,6 +96,52 @@ class SettingsPanel(ttk.Frame):
         deployment = self.card(form, 3, 1, "Spawn dev deployment")
         self.description(deployment, "Astral automatically pushes eligible verified edits to the linked Spawn dev target. A local-only request skips deployment. Builders publish to live.")
         self.description(deployment, "New tasks and manually resumed phases read saved preferences at start. An active operation keeps its choices. Scheduled checks and later production passes read saved preferences again.")
+
+        adaptive = scroll_page(tabs)
+        tabs.add(adaptive, text="Adaptive resources")
+        adaptive.body.columnconfigure((0, 1), weight=1, uniform="adaptive")
+        profile = self.card(adaptive.body, 0, 0, "Resource management")
+        self.toggle(profile, "adaptive_execution", "Use adaptive Codex management")
+        self.description(profile, "Turn off and save to use Legacy for new work. Adaptive management uses both allowance windows and validated local history.")
+        self.profile_picker = self.picker(profile, "Management profile", self.profile,
+                                          tuple(name.title() for name in PROFILE_DESCRIPTIONS))
+        self.description(profile, textvariable=self.profile_help)
+        self.description(profile, "Use Decision preview to compare these settings with the Legacy route.")
+        custom = self.card(adaptive.body, 0, 1, "Custom controls")
+        for label, variable in (("5-hour reserve (%)", self.five_hour), ("Weekly reserve (%)", self.weekly)):
+            ttk.Label(custom, text=label).pack(anchor="w", pady=(5, 2))
+            field = ttk.Spinbox(custom, textvariable=variable, from_=0, to=MAX_RESERVE, width=10)
+            field.pack(anchor="w")
+            self.custom_widgets.append((field, "normal"))
+        self.custom_widgets.extend([
+            (self.picker(custom, "Maximum automatic effort", self.ceiling, tuple(LABELS.values())), "readonly"),
+            (self.picker(custom, "Automatic corrections per eligible failure", self.recoveries, ("0", "1")), "readonly"),
+            (self.picker(custom, "Worker model selection", self.model_selection,
+                         ("Use configured models", "Choose automatically")), "readonly"),
+        ])
+        self.description(custom, "Automatic selection can switch worker models. Explicit model overrides still apply.")
+        escalation = ttk.Checkbutton(custom, text="Allow effort above the scope default", variable=self.escalation)
+        escalation.pack(anchor="w", pady=(7, 0))
+        self.custom_widgets.append((escalation, "normal"))
+
+        simulator = ttk.Frame(tabs, style="Card.TFrame", padding=12)
+        tabs.add(simulator, text="Decision preview")
+        self.preview_stage = tk.StringVar(self, "Inspect")
+        self.preview_quota = tk.StringVar(self, QUOTA_SCENARIOS[0])
+        self.preview_request = tk.StringVar(self, "Inspect the menu layout for a duplicated heading.")
+        self.description(simulator, "Compare routes locally with zero model calls or allowance reservations.")
+        options = ttk.Frame(simulator, style="Card.TFrame")
+        options.pack(fill="x")
+        for label, variable, choices in (("Operation", self.preview_stage, PREVIEW_STAGES),
+                                         ("Allowance scenario", self.preview_quota, QUOTA_SCENARIOS)):
+            cell = ttk.Frame(options)
+            cell.pack(side="left", fill="x", expand=True, padx=(0, 8))
+            self.picker(cell, label, variable, tuple(choices))
+        ttk.Label(simulator, text="Sample request").pack(anchor="w", pady=(5, 2))
+        ttk.Entry(simulator, textvariable=self.preview_request).pack(fill="x")
+        ttk.Button(simulator, text="Preview decision", command=self.simulate).pack(anchor="w", pady=7)
+        self.simulation = BackgroundText(simulator, text="Uses your current form values and cached discovery.")
+        self.simulation.pack(fill="both", expand=True)
 
         preview = ttk.Frame(tabs, style="Card.TFrame", padding=12)
         tabs.add(preview, text="Routing examples")
@@ -111,6 +169,8 @@ class SettingsPanel(ttk.Frame):
         self.description(feedback, textvariable=self.message)
         self.provider.trace_add("write", lambda *_: self.refresh_choices())
         self.switches["automatic_workers"].trace_add("write", lambda *_: self.update_tie_control())
+        self.switches["adaptive_execution"].trace_add("write", self.update_profile_controls)
+        self.profile.trace_add("write", self.update_profile_controls)
         self.discard()
 
     def card(self, parent, row, column, title):
@@ -139,6 +199,14 @@ class SettingsPanel(ttk.Frame):
 
     def update_tie_control(self):
         self.tie_toggle.state(["!disabled" if self.switches["automatic_workers"].get() else "disabled"])
+
+    def update_profile_controls(self, *_):
+        enabled = self.switches["adaptive_execution"].get()
+        self.profile_picker.configure(state="readonly" if enabled else "disabled")
+        profile = self.profile.get().lower()
+        self.profile_help.set(PROFILE_DESCRIPTIONS.get(profile, ""))
+        for widget, state in self.custom_widgets:
+            widget.configure(state=state if enabled and profile == "custom" else "disabled")
 
     def refresh(self):
         self.refresh_choices()
@@ -175,8 +243,16 @@ class SettingsPanel(ttk.Frame):
             variable.set(getattr(behavior, key))
         self.effort.set("Automatic" if behavior.effort == "auto" else LABELS[behavior.effort])
         self.monitor_seconds.set(behavior.monitor_seconds if behavior.monitor_seconds is not None else "")
+        self.profile.set(behavior.profile.title())
+        custom = behavior.adaptive_options if behavior.profile == "custom" else behavior.adaptive_custom
+        self.five_hour.set(str(custom.five_hour_reserve))
+        self.weekly.set(str(custom.weekly_reserve))
+        self.ceiling.set(LABELS[custom.max_effort])
+        self.recoveries.set(str(custom.recovery_limit))
+        self.model_selection.set("Use configured models" if custom.model_selection == "configured" else "Choose automatically")
+        self.escalation.set(custom.automatic_escalation)
         self.refresh_choices()
-        self.message.set("Showing saved preferences.")
+        self.message.set(load_behavior_status(self.app)[1] or "Showing saved preferences.")
 
     def supervisor_changed(self):
         saved = self.refresh()
@@ -185,15 +261,48 @@ class SettingsPanel(ttk.Frame):
             self.supervisor_model.set(saved[0].model or "")
             self.refresh_choices()
 
+    def form_behavior(self):
+        seconds = self.monitor_seconds.get().strip()
+        if seconds and not seconds.isdecimal():
+            raise ValueError("Enter a whole number of seconds or leave the field blank.")
+        effort = {label: key for key, label in LABELS.items()}
+        saved, _ = load_behavior_status(self.app)
+        custom = saved.adaptive_options if saved.profile == "custom" else saved.adaptive_custom
+        profile = self.profile.get().lower()
+        if profile == "custom" and self.switches["adaptive_execution"].get():
+            reserves = tuple(variable.get().strip() for variable in (self.five_hour, self.weekly))
+            if any(not value.isdecimal() or len(value) > 2 for value in reserves):
+                raise ValueError(f"Enter a whole number from 0 to {MAX_RESERVE} for each reserve.")
+            custom = AdaptiveOptions(*(int(value) for value in reserves), max_effort=effort.get(self.ceiling.get()),
+                                     recovery_limit=int(self.recoveries.get()),
+                                     model_selection=("configured" if self.model_selection.get() == "Use configured models"
+                                                      else "automatic"), automatic_escalation=self.escalation.get())
+        return Behavior(**{key: variable.get() for key, variable in self.switches.items()},
+                        effort="auto" if self.effort.get() == "Automatic" else effort.get(self.effort.get()),
+                        monitor_seconds=int(seconds) if seconds else None, automatic_recovery=saved.automatic_recovery,
+                        adaptive_profile=profile, adaptive_custom=custom).validated()
+
+    def simulate(self):
+        try:
+            behavior = self.form_behavior()
+            supervisor = validate_supervisor(self.provider.get(), self.supervisor_model.get().strip())
+            models = tuple(model_id(value) if value else None
+                           for value in (self.everyday.get().strip(), self.stronger.get().strip()))
+            request = self.preview_request.get().strip()
+            if not request:
+                raise ValueError("Enter a sample request to preview.")
+        except (OSError, ValueError) as error:
+            self.simulation.set_text(str(error))
+            return
+        stage, scenario = self.preview_stage.get(), self.preview_quota.get()
+        quota = cached_quota()
+        self.simulation.set_text("Preparing local preview…")
+        self.simulation.refresh(lambda: preview_decision(self.app, (supervisor, models, behavior), cached_catalog(),
+                                                         quota, request=request, stage=stage, scenario=scenario))
+
     def save(self):
         try:
-            seconds = self.monitor_seconds.get().strip()
-            if seconds and not seconds.isdecimal():
-                raise ValueError("Enter a whole number of seconds or leave the field blank.")
-            effort = {label: key for key, label in LABELS.items()}
-            behavior = Behavior(**{key: variable.get() for key, variable in self.switches.items()},
-                                effort="auto" if self.effort.get() == "Automatic" else effort.get(self.effort.get()),
-                                monitor_seconds=int(seconds) if seconds else None)
+            behavior = self.form_behavior()
             save_execution(self.app, self.provider.get(), self.supervisor_model.get(),
                            self.everyday.get(), self.stronger.get(), behavior=behavior)
         except (OSError, ValueError) as error:

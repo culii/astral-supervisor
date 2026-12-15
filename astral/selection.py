@@ -25,9 +25,13 @@ class Policy:
     max_recoveries: int = 1
     quality_margin: float = .05
     minimum_success: float | None = None
+    automatic_escalation: bool = True
+    cautious_fallback: bool = True
+    automatic_ceiling: str | None = None
 
     def __post_init__(self):
-        if self.ceiling not in LEVELS or type(self.automatic_xhigh) is not bool:
+        if (self.ceiling not in LEVELS or self.automatic_ceiling not in (None, *LEVELS)
+                or type(self.automatic_xhigh) is not bool):
             raise ValueError("Invalid reasoning policy")
         if type(self.max_recoveries) is not int or self.max_recoveries not in (0, 1):
             raise ValueError("Plan zero or one targeted recovery")
@@ -146,6 +150,7 @@ def _eligible(task, catalog, policy, restrictions):
     required = {"text", *task.required}
     if task.images:
         required.add("image")
+    ceiling = (policy.automatic_ceiling or policy.ceiling) if op.effort is None else policy.ceiling
     if op.model is not None and op.model not in catalog:
         restrictions.append(f"Requested model {op.model} is unavailable in this catalogue.")
     for model in catalog.values():
@@ -166,8 +171,8 @@ def _eligible(task, catalog, policy, restrictions):
                 continue
             if level not in LEVELS:
                 restrictions.append(f"{name}/{level} is unsupported by the runner.")
-            elif not LEVELS.index(task.minimum_effort) <= LEVELS.index(level) <= LEVELS.index(policy.ceiling):
-                restrictions.append(f"{name}/{level} outside required range {task.minimum_effort}–{policy.ceiling}.")
+            elif not LEVELS.index(task.minimum_effort) <= LEVELS.index(level) <= LEVELS.index(ceiling):
+                restrictions.append(f"{name}/{level} outside required range {task.minimum_effort}–{ceiling}.")
             elif level == "xhigh" and not (policy.automatic_xhigh or op.effort):
                 restrictions.append(f"{name}/xhigh requires explicit opt-in.")
             else:
@@ -219,7 +224,8 @@ def _rank(task, plans, policy, pressure, legacy, budget):
             target = "high"
         elif task.images or task.dependencies or task.files > 1:
             target = "medium"
-        if budget.conserve and (budget.limited or None in pressure.values() or peak >= .5):
+        conserve = policy.cautious_fallback if budget.adaptive else budget.conserve
+        if conserve and (budget.limited or None in pressure.values() or peak >= .5):
             target = "low" if budget.tight else LEVELS[min(2, LEVELS.index(target))]
 
         def distance(plan):
@@ -256,7 +262,7 @@ def _rank(task, plans, policy, pressure, legacy, budget):
 
 
 def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=None, snapshots=(),
-            policy=BALANCED, behavior=Behavior(), legacy=None) -> Preview:
+            policy=BALANCED, behavior=Behavior(), legacy=None, scope=None, use_quota_for_calibration=True) -> Preview:
     """Compare a frozen Codex route with a recommendation. No live fallback is invoked."""
     behavior.validated()
     models = {entry.identifier: entry for entry in catalog}
@@ -267,11 +273,16 @@ def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=
         op = replace(op, effort=behavior.effort)
         task = replace(task, operation=op)
     scenario = ResourceScenario(calls, now=now, quota=quota, snapshots=snapshots,
-                                five_hour=policy.five_hour, weekly=policy.weekly)
+                                five_hour=policy.five_hour, weekly=policy.weekly,
+                                use_quota_for_calibration=use_quota_for_calibration)
     windows = allowance_state(quota, now=now) if quota and scenario.age >= 0 else (None, None, None)
     budget = ExecutionBudget(op.complexity, *windows, conserve=behavior.conserve_usage,
                              adaptive=behavior.adaptive_execution)
-    legacy = legacy or _legacy(task, models, budget)
+    legacy = legacy or _legacy(task, models, replace(budget, adaptive=False))
+    scope = scope or legacy
+    if not policy.automatic_escalation and scope.effort in LEVELS:
+        policy = replace(policy, automatic_ceiling=min((policy.automatic_ceiling or policy.ceiling, scope.effort),
+                                                       key=LEVELS.index))
     pressure = {name: window.pressure for name, window in scenario.windows.items()}
     restrictions = []
     plans = []
@@ -343,7 +354,7 @@ def preview(task: Task, catalog: tuple[CatalogModel, ...], calls, *, now, quota=
                 feasible.append(plan)
     if not feasible:
         return result("No path meets the resource and quality requirements.")
-    selected, reason = _rank(task, feasible, policy, pressure, legacy, budget)
+    selected, reason = _rank(task, feasible, policy, pressure, scope, budget)
     confidence = "medium"
     if (selected.tokens_per_success is None or selected.first_affordability == "unknown"
             or any(getattr(c.resources, name).operation_points.confidence != "medium"

@@ -228,15 +228,28 @@ Save preferences before starting an operation. Later passes can read updated set
 | **Automatically choose a worker** | Astral handles the request unless you assign Savi. |
 | **Advance authorized saved phases** | Reply *Continue* at the checkpoint before a follow-on brief or the next production pass. Eligible edits can still deploy to dev. |
 | **Automatically check Spawn dev** | Use the manual delivery controls after sending the brief. |
-| **Conserve subscription allowance** | Standard call limits apply. Reported exhaustion still stops dispatch. |
+| **Conserve subscription allowance in Legacy mode** | Standard Legacy call limits apply. Reported exhaustion still stops dispatch. |
 
 ### Adaptive execution (opt-in)
 
-**Settings → Execution preferences → Usage conservation → Adaptive Codex execution** enables the new route when you save changes. Existing installations and missing settings use the legacy route. Clear the same switch and save to roll back for new operations. Let any running step finish. No history deletion, database rollback or model reconfiguration is needed. Turning off **Allow adaptive correction calls** keeps adaptive selection and deterministic repairs but prevents automatic correction calls in this mode.
+Open **Settings → Adaptive resources**, turn on **Use adaptive Codex management**, and select **Save changes**. Start with **Balanced** and **Automatic** reasoning effort. Refresh available models from **Settings → Execution preferences** if discovery is empty or a saved model has become unavailable. Take a look at **Decision preview** before starting a new task.
 
-The planner considers the final prompt, operation, task scope, discovered capabilities, confirmed results from comparable tasks and available points in each window. It can choose a different model or effort between inspection, implementation, review and recovery. Explicit model choices and fixed effort are binding. If discovery cannot confirm a compatible combination, refresh available models or update your preferences. The attempt records the chosen route and the reason for it.
+| Profile | What Astral prioritizes |
+| --- | --- |
+| **Balanced** | Keeps a 5-percentage-point reserve in each window and weighs validated completion against usage. Automatic effort reaches High when supported. |
+| **Economy** | Keeps 10 points in each window, favors cheaper routes with comparable results, and caps automatic effort at Medium. |
+| **Performance** | Keeps 5 points in each window, prioritizes the strongest validated completion score, and allows High automatic effort under uncertain allowance. |
+| **Custom** | Sets each reserve from 0 to 50 points, the maximum automatic effort, and zero or one correction per eligible failure. Use configured worker models or let Astral choose among compatible models. Turning off effort escalation caps automatic reasoning at the scope default as well as your ceiling. |
 
-Adaptive execution keeps the standard 9/16/32 call ceilings. With conservation enabled it reserves five percentage points per window and uses 7/12/22 calls for unknown allowance. With conservation disabled the extra five-point reserve is zero. Both settings preserve rounding margin, pending commitments, provider stops, timeouts, phase limits and the immediate review slot. Neither 40% nor 15% is a decision boundary in adaptive mode.
+The desktop and CLI share preferences. A first opt-in preselects Balanced. Previously enabled configurations with zero reserve or corrections disabled open as Custom so those choices survive. Other older or missing settings start in Legacy unless adaptive management was already enabled. Invalid saved behavior values fall back to Legacy while retaining readable choices. Settings reports which values need attention. If `.astral/behavior.json` has malformed JSON, repair it or move it aside before saving a new copy.
+
+To return to Legacy for new operations, turn off **Use adaptive Codex management** and save, or run `python -m astral management legacy`. Let active work finish under the settings it started with. Saved tasks, call history, model preferences and the last profile remain available.
+
+The planner considers the assembled prompt, operation, scope, discovered capabilities, validated outcomes and headroom in each window. Choices can differ between inspection, implementation, review and recovery. An explicit CLI model override, an explicit Codex supervisor on its own route and fixed effort are binding. Presets also honor applicable configured worker models. Custom automatic selection uses compatible alternatives and can reconsider a previously automatic choice on retry. An unsupported pin stops before dispatch and shows the restriction.
+
+Adaptive uses 9/16/32 task call ceilings by scope and 7/12/22 when either allowance is unknown. The same phase caps and immediate review slot apply. Profile reserves, a rounding margin and pending calls reduce headroom independently in each window. Legacy's 40% and 15% cutoffs apply only in Legacy mode. Fresh provider stops still prevent dispatch.
+
+**Decision preview** compares the form's selected adaptive profile with the Legacy route. It uses cached discovery and allowance, or a simulated healthy, low-weekly or stale report. It reads local history, launches zero model calls and reserves zero allowance. The preview uses sample request length. Actual dispatch checks the assembled prompt, attachments, provider availability, phase limits and latest quota. A CLI preview runs in a fresh process and can use explicitly supplied hypothetical candidates.
 
 **Recovery and continuation**
 
@@ -248,7 +261,7 @@ Adaptive execution keeps the standard 9/16/32 call ceilings. With conservation e
 
 ### Legacy allowance rules (default)
 
-Astral selects reasoning effort from the task scope, active phase, approved file set and scope of verification. It sends an effort setting only when the selected model advertises it. Lightweight questions normally use low effort. A complex task can use high effort when both windows have room. A reported window at 40% or less favours a focused automatic route. At 15% or less, Astral also skips automatic recovery calls. Unknown or stale allowance uses conservative limits. A fresh report that usage is unavailable stops Codex dispatch. A fresh zero balance also stops dispatch unless the provider explicitly reports ordinary usage is available.
+In Legacy mode, Astral selects reasoning effort from the task scope, active phase, approved file set and scope of verification. It sends an effort setting only when the selected model advertises it. Lightweight questions normally use low effort. A complex task can use high effort when both windows have room. With Legacy conservation enabled, a reported window at 40% or less favours a focused automatic route. At 15% or less, Astral also skips automatic recovery calls. Unknown or stale allowance uses conservative limits. A fresh report that usage is unavailable stops Codex dispatch. A fresh zero balance also stops Legacy dispatch unless the provider explicitly reports ordinary usage is available.
 
 | Allowance | Simple task | Standard task | Complex task |
 | --- | ---: | ---: | ---: |
@@ -274,7 +287,8 @@ In **Agents**, select an attempt and choose **Open task & attempt** for the orig
 
 - **Workforce and routing** distinguish saved preferences, discovered models and models reported by runs. **Codex CLI default** means the CLI chose the model. **Unknown** means the actual value wasn't reported.
 - **Five-hour and weekly allowances** show remaining percentages, reset times and stale status from the last Codex report. They refresh on opening Agents, every minute while visible and after a task. Routing treats a snapshot older than two minutes, a failed refresh, or an elapsed reset as unknown for the affected windows.
-- **Attempt usage** shows reported input, output, cached and reasoning tokens. New runs also record worker dispatches and the number of characters Astral handed to those workers. Missing provider figures remain unknown. Prompt characters, provider token counts and subscription windows are independent measurements.
+- **Resource dashboard** shows the active mode, estimated pressure in each window, seven days of dispatch counts, model and effort distributions, recovery frequency and observed validation results. Pressure is Elevated when projected demand reaches the available headroom and High when it reaches about three times that headroom. A stale balance or unknown reset can leave pressure unknown. The validation rate uses calls with a pass or fail result. Calls without a resolved validation are shown separately. The dashboard includes the latest estimate confidence when available.
+- **Recent attempts and routing decisions** shows per-attempt reported tokens and, for tracked calls, the requested and provider-reported model and effort. Adaptive calls also show scope, selection rationale, comparable evidence, reserves, pending holds, planning ranges and restrictions. Scroll the selected attempt's details to read each call. A blocked attempt shows the reason even when no call was made. The table and its token totals cover the most recent 150 attempts. Prompt characters, tokens and account allowance are independent measurements.
 
 ## CLI
 
@@ -286,6 +300,9 @@ Run commands from the Astral folder in PowerShell. The desktop app and CLI share
 | `python -m astral smoke` | Make a read-only Codex test call. Success requires exit code 0 and the answer `ASTRAL_OK`. |
 | `python -m astral show TASK_ID` | Read saved attempts, verification and diffs without starting Codex. |
 | `python -m astral retry TASK_ID` | Retry an eligible failed edit with its saved verification rule. |
+| `python -m astral management balanced` | Enable Balanced. Other choices are `economy`, `performance`, `custom` and `legacy`. Omit the choice to show the current mode. Edit Custom controls in Settings. |
+| `python -m astral resources` | Read the active mode and local seven-day dashboard without polling the account. |
+| `python -m astral preview --scenario healthy --candidate example-model:low,medium "Check the menu"` | Simulate an inspection using an explicitly hypothetical model and compare the Legacy route. `--operation 'CLI work'` also accepts `--complex` and `--model`. |
 
 <details>
 <summary><strong>Run a verified single-file edit</strong></summary>
@@ -440,14 +457,16 @@ These are policy choices. The margin halves for demanding work and scales by 1.5
 | Workflow | Resource handling |
 | --- | --- |
 | Objective planning, answers, inspection, verification, single and multi-file edits, integration, review, feedback and production passes | `objectives.py` resolves ownership and permissions first. Each Codex operation is selected independently. A focused investigation of a new unresolved finding is a separate inspection. |
-| CLI edit, smoke and eligible retries | `tasks.py` preserves explicit model choices, the saved verification rule and the four-call CLI phase limit. Smoke uses the current directory’s history and settings. |
+| CLI edit, smoke and eligible retries | `tasks.py` preserves explicit model choices, the saved verification rule and the four-call CLI phase limit. CLI smoke uses the application preferences. Adaptive smoke shares the application ledger and reservations. Legacy smoke records to the current directory. |
 | Savi drafting, revision, correction and reference images | `savi.py` and `savi_image.py` share the task and five-call handoff phase limit. Reference generation needs an image-capable catalogue entry. The actual built-in image tool can still be unavailable. |
 | Claude Code | The separately signed-in supervisor keeps its model, provider limits and token accounting. Its dispatches count against Astral’s call ceilings. Its spending is excluded from Codex forecasts. |
 | Savi construction, Lock-ins, Spawn and local work | Copying a brief and spending a Lock-in remain creator actions. The reported Lock-in balance is independent. Git, Spawn refreshes and probes, syntax checks, sign-off, cached results and local rendering use no model slots. |
 
 `ModelCall.run` invokes `astral.adaptive.Dispatch.reserve` after prompt assembly. The gate uses the latest cached catalogue and quota reader, requesting a fresh allowance for automatic corrections. In one SQLite `BEGIN IMMEDIATE` transaction it checks the running attempt, plan hold, phase and task slots, outstanding usage and correction identity. It commits the attempt counters, start row and `call_reservations` row together before launching the provider. The workspace lock still serializes checkout work. A pause stops the next dispatch and does not terminate an in-progress write. Legacy dispatch continues through `reserve_call`. Both use the same slot calculation.
 
-Each Codex window holds the upper estimate with a one-point minimum or a provisional point if unmeasured. Unmeasured work cannot overlap another running Codex call. A finished call stays reserved until a report at least 60 seconds after completion. These holds replace the estimator’s generic pending-call deduction. They are planning estimates, never additional token charges. Reservations cover processes sharing this history database. Other installations, outside activity, reporting delays and account changes remain outside that guarantee.
+Each Codex window holds the upper estimate with a one-point minimum or a provisional point if unmeasured. Unmeasured work cannot overlap another running Codex call. A finished call stays reserved until a usable report at least 60 seconds after completion. These planning holds replace the estimator’s generic pending-call deduction. Reservations cover processes sharing the history database. Other installations, outside activity, reporting delays and account changes remain outside that guarantee.
+
+Adaptive routing uses 90 days of local call history plus outstanding dispatches. A decision stores a bounded summary alongside the existing call row. Forecast and preview inputs stay local. Call rows store metadata, prompt lengths and usage figures. The existing history database also stores task text, answers and eligible local draft checkpoints. Keep `.astral` private. Preview requests and hypothetical model entries are held in memory. Older call records remain available through task history.
 
 A bounded `brief_checkpoints` row in the same local database holds a partially validated draft, failure and SHA-256 fingerprint. The key includes the drafting contract, actual scope and context, plan phase, available revision evidence and input image digests. Drafts with unknown fields or detected credentials are ineligible. A checkpoint is untrusted and cannot establish delivery. Successful adaptive drafting clears it. Keep the local database private. Disabling adaptive execution leaves existing history intact.
 
