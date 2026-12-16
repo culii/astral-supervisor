@@ -4,6 +4,10 @@ Astral is a Windows desktop app for working on Git projects and Spawn worlds wit
 
 [Quick start](#quick-start) · [Example requests](#example-requests) · [Spawn setup](#spawn-setup) · [Savi handoffs](#savi-handoffs) · [Feedback and retries](#feedback-and-retries) · [Execution plans](#execution-plans) · [Memory](#memory) · [Models and usage](#models-and-usage) · [CLI](#cli) · [Troubleshooting](#troubleshooting)
 
+## Development status
+
+Standalone Astral Supervisor development is paused. This repository preserves the Windows desktop app and CLI, including private Savi handoffs, change reports and dev verification. Savi prompts still travel through private chat by manual transfer. See [the Phase 2 record](ASTRAL_DEVELOPMENT_PROGRESS.md) for delivered and deferred work and [the migration notes](SPAWN_CODEX_SKILL_MIGRATION.md) for components a future Spawn Codex skill can reuse.
+
 ## Quick start
 
 You'll need **Windows**, **Python 3.10+ with Tkinter**, **Git** and a **signed-in Codex CLI** on your PATH. No third-party Python packages are required. JavaScript syntax checks also need Node.js.

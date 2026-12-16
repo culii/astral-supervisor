@@ -664,7 +664,12 @@ class DesktopTests(unittest.TestCase):
             with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
                 page.copy_prompt.invoke()
                 page.copy_prompt.invoke()
-                self.assertEqual([call.args[0] for call in copy.call_args_list], [page.prompts[1]] * 2)
+                copied = [call.args[0] for call in copy.call_args_list]
+                self.assertEqual(copied, [page.prompt_text(1)] * 2)
+                self.assertTrue(copied[0].startswith(page.prompts[1] + "\n\n"))
+                self.assertIn("Prompt 2 of 2", copied[0])
+                self.assertIn(f"ASTRAL RETURN {page.phase.handoff.return_id}", copied[0])
+                self.assertNotIn("ASTRAL RETURN ", page.prompts[1])
                 self.assertEqual(page.brief_status.get(), "Draft ready to copy · Delivery unconfirmed")
                 page.references.selection_set("0")
                 page.show_preview()
